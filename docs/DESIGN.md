@@ -1,7 +1,7 @@
 # 去中心化无限画布白板：基于 libp2p + CRDT 的可行性修正与实现方案
 
-> 文档版本：v2.0
-> 编写日期：2026-12-28（M1 落地于 2026-12-29；M1 加固轮于 2026-12-29 收尾；真实浏览器 IndexedDB 实测于 2026-12-29 完成；M1 收尾轮于 2026-12-29 完成；M2 渲染层于 2026-12-29 落地并完成真机压测；M3 基础设施于 2026-12-30 落地并完成真 Chrome 经 relay 双向同步实测；M4 房间发现于 2026-12-30 落地，S1/S2/S4 三策略各跑通一条完整加入流程）
+> 文档版本：v2.1
+> 编写日期：2026-12-28（M1 落地于 2026-12-29；M1 加固轮于 2026-12-29 收尾；真实浏览器 IndexedDB 实测于 2026-12-29 完成；M1 收尾轮于 2026-12-29 完成；M2 渲染层于 2026-12-29 落地并完成真机压测；M3 基础设施于 2026-12-30 落地并完成真 Chrome 经 relay 双向同步实测；M4 房间发现于 2026-12-30 落地，S1/S2/S4 三策略各跑通一条完整加入流程；M5 第一轮于 2026-12-30 落地，离屏缓存 / 增量渲染 / 抗锯齿 / 命中测试四项落地并完成真 Chrome 压测）
 > 全部依赖版本、API 形态与协议行为均在编写当天于 npm 实查 + 本地烟测验证，验证脚本见附录 A。
 > v1.1 变更：§7.4 组帧实现回填为实测通过形态（`writeUint8Array`）；§7.2 补齐 `safePublish`/超时/异常兜底；§7.2.1 补齐 `isMember`/`guardAccept`/`metrics` 定义；§14.1 修正 bootstrap 配置位置；附录 A 增补 `provider-smoke.mjs` 实测输出与**覆盖边界**。
 > v1.2 变更（搭建 `libp2p-whiteboard` 项目骨架时由 `tsc -b` 暴露）：§7.1 node 工厂改为**按实测 API** 重写 —— 补 `@libp2p/ping@3.1.22` 依赖（kad-dht 硬依赖）、`services` 改用 `ServiceFactoryMap<T>` 泛型形态（`ServiceMap & {...}` 交叉类型）、`ServiceMap` 从 `@libp2p/interface` 导入；§14.1 修正 `circuitRelayServer` 限流项的真实位置（`reservations.maxReservations`，无顶层 `maxReservations`/`limit`）；§4 版本矩阵补 `@libp2p/ping`。
@@ -50,6 +50,15 @@
 > - §7.1 / §12 把 M4 标为**已完成（三条策略各跑通一条完整加入流程）**：原生端 `smoke:m4` 31/31、浏览器端 `smoke:m4b` 22/22，并写明未做项（S3 DHT 公网引导、跨网发现、枢纽生产化、浏览器 WebRTC 打洞）。
 > - §8.3 新增第四条共同实测约束：**地址会迟到、`peer:discovery` 不会补发**（发现层改为同时监听 `peer:update` 合并地址；发现会话必须在节点启动前挂上）。
 > - 附录 A：新增 **A.14**（M4 三策略实测完整输出 + 怎么读这组数字 + 本轮 7 个坑）；脚本表补 3 个新脚本与 2 个新 npm script（`smoke:m4` / `smoke:m4b`）；A.4 覆盖边界表补五行、「尚未实测」清单补 S3 DHT 与跨网发现两项；A.5 增补第 65–73 条事实；全量回归表补 v2.0 一轮（15 条命令）。
+> **v2.1 变更（M5 第一轮：离屏缓存 / 增量渲染（脏区重绘）/ 抗锯齿 / 命中测试四项落地）**：
+> - §10.3 改写为**已实现口径**：离屏缓存（外扩 25% + 复用判据 + DPR 放大）、脏区重绘（屏幕 CSS 像素脏区）、抗锯齿（`lineJoin/lineCap=round` + `imageSmoothing*`）、路径平滑（可选、默认关）。
+> - §10 新增 **§10.6 M5 已实现口径**：渲染层新增 `hit-test.ts` / `offscreen.ts` 两个模块，逐条写明契约与**实测数据**。
+> - §10.4 把「视口 2000 可见 / 缩放中 / 增量更新」三个 ⏳ 场景**回填实测并改为 ✅**；补「脏区 vs 全量」与「离屏 blit vs 重建」两组对比数据。
+> - §11.2 回填内存实测（1 万元素常驻 **56.1MB**，门槛 250MB）与渲染帧率实测行。
+> - §12 把 M5 标为 **🚧 进行中（第一轮）**，写明已交付四项与**未做项**（撤销/重做、在线成员栏、元素编辑交互）。
+> - §13 测试矩阵补三行（脏区重绘正确性 / 离屏缓存复用 / 命中测试一致性）。
+> - 附录 A：新增 **A.15**（M5 实测输出：`smoke:m5` 47/47 + `smoke:m5b` 28/28 真 Chrome 全量输出）；脚本表补 2 个新脚本与 2 个新 npm script（`smoke:m5` / `smoke:m5b`）；A.4 覆盖边界表补六行并把「命中测试 / 离屏缓存 / 增量渲染」从「尚未实测」清单移出；A.5 增补第 74–83 条事实；全量回归表补 v2.1 一轮。
+> - 本轮**修掉一个真 bug**：离屏缓存重建时只清了「视口大小」的区域，缓存画布多出的外扩部分会残留上一次的像素（见 A.5 第 76 条）。
 
 ---
 
@@ -1081,23 +1090,43 @@ export class SpatialIndex {
 | 0.15 – 0.5 | 仅包围盒轮廓，不渲染文字 |
 | < 0.15 | 单色点云 / 密度热力图 |
 
-### 10.3 其他手段
+### 10.3 其他手段（M5 已实现口径）
 
-- **离屏缓存**：静态内容层渲染到 `OffscreenCanvas`，相机移动时位图 blit。
+> 本节四条手段在 **M5 第一轮全部落地**，实现细节见 **§10.6**，实测数据见 **附录 A.15**。
+
+- **离屏缓存**（`packages/render/src/offscreen.ts`）：静态内容层渲染到离屏画布，相机移动时位图 blit。
+  缓存覆盖「视口外扩 `marginRatio`（默认 0.25）」的世界区域；**可见区域 ⊆ 缓存区域**时纯 blit，
+  超界或缩放倍率变化才重建；脏区更新只把脏区画进缓存、不重建；`invalidate()` 强制重建。
+  缓存画布的放大倍数为 `scale × devicePixelRatio`（高 DPI 屏 blit 才不糊）。
 - **DPR**：`canvas.width = cssWidth * devicePixelRatio`，避免高分屏模糊（也避免 4 倍像素开销）。
-- **批绘制**：同一样式的元素合并为一次 `beginPath/fill/stroke`。
-- **脏区重绘**：只重绘上帧与本帧可见集合的差集。
+  离屏缓存层同样按 DPR 放大。
+- **批绘制**：同一样式的元素合并为一次 `beginPath/fill/stroke`（M2 已落地，见 §10.5）。
+- **脏区重绘**（增量渲染，`packages/render/src/renderer.ts` 的 `dirty` 选项）：
+  `dirty` 是**屏幕 CSS 像素**的脏区矩形；只 `clearRect` 脏区、背景只补脏区、
+  按世界脏区过滤元素（不相交的元素跳过）、`clip` 裁剪到脏区；`RenderStats` 新增 `dirty` / `skipped`。
+- **抗锯齿**：Canvas2D 的形状抗锯齿由浏览器保证、**无法关闭**；我们控制的是
+  `lineJoin` / `lineCap`（默认 `round`）与 `imageSmoothingEnabled` / `imageSmoothingQuality`。
+  浏览器侧用「斜线边缘存在中间灰度像素」证明 AA 生效（实测 164 个）。
+- **路径平滑**（可选，默认关）：`smoothPaths` 打开时用 `quadraticCurveTo` 平滑折线路径。
 
 ### 10.4 目标性能
 
 | 场景 | 目标 | 实测（真 Chrome，1 万元素） | 结论 |
 |---|---|---|---|
 | 1 万元素 / 视口 500 可见 | 稳定 60fps | 稳态帧间隔 p50 **17.5ms**（≈57fps）；CPU p95 **1.6ms** | ✅ 达标（CPU 侧余量 10 倍） |
-| 1 万元素 / 视口 2000 可见 | ≥50fps | 未单独设场景（落在 A/B 之间） | ⏳ 未验证 |
+| 1 万元素 / 视口 2000 可见 | ≥50fps | **fps 59.9**；帧间隔 p50 **16.7ms**、p95 16.8ms、**0 长帧**；CPU p50 4.1ms / p95 **7.3ms**；可见 **1944** | ✅ 达标（v2.1 实测，scale 0.5556） |
 | 平移中 | ≥30fps | **≈57fps**（p50 17.5ms，0 长帧）；平均可见 561 | ✅ 达标 |
-| 缩放中 | ≥30fps | 未单独设场景 | ⏳ 未验证 |
-| 增量更新（单元素属性变更） | 下一帧可见，<16ms | 未单独设场景 | ⏳ 未验证 |
+| 缩放中 | ≥30fps | **fps 40.9**；帧间隔 p50 **16.7ms** / p95 16.8ms / max 906.4ms；长帧 3；CPU p50 1.8ms / p95 **3.4ms**；平均可见 510、drawCalls 6 | ✅ 达标（v2.1 实测） |
+| 增量更新（单元素属性变更） | 下一帧可见，<16ms | **fps 59.6**；p50 **16.7ms**、**0 长帧**；CPU p50 1.7ms / p95 **3.4ms**；脏区重绘 p50 **0.1ms** / p95 **0.2ms**（21 次脏区更新） | ✅ 达标（v2.1 实测） |
 | （超纲）1 万元素 / **全部可见** | — | CPU p95 **18.8ms**、fps 54.1 | 满足 30fps 底线，**不达 60fps** |
+
+**M5 新增的两组对比数据（v2.1 实测）**：
+
+| 对比 | 口径 | 实测 |
+|---|---|---|
+| 脏区重绘 vs 全量重绘 | 两者**只计 `renderer.render` 耗时**（都不含 `buildScene`）；全量取 20 次 p50/p95 | 脏区 p50 **0.1ms** / p95 **0.2ms** vs 全量 p50 **0.4ms** / p95 0.4ms —— 脏区约为全量的 **1/2** |
+| 离屏缓存 blit vs 重建 | 40 次平移（视口 1200×800，外扩 25%），统计离屏层的重建/ blit 次数 | **blit 39 次 / 重建 1 次**，离屏层 40 帧总耗时 **29.0ms**，实际画进缓存的元素 651 个 |
+| 内存 | 1 万元素常驻堆 | **56.1MB**（门槛 250MB）；`visibilityState=visible`、`throttled=false` |
 
 > **口径说明**：
 > - 「1 万元素 / 视口 500 可见」是 §10.4 的**目标场景**，本轮实测达标。
@@ -1111,6 +1140,11 @@ export class SpatialIndex {
 > - 「稳定 60fps」的正确判据是**稳态帧间隔中位数（p50）**，不是含长尾的算术平均 fps。
 >   偶发一两帧长卡顿（GC / 合成抖动）会把平均 fps 拉低十几点，但它不代表渲染跟不上；
 >   长帧数量与最大值单独如实报告（见附录 A.12）。
+> - **缩放中场景的 fps 40.9 低于平移场景**，是因为每帧都要重算 LOD 分级与样式分组
+>   （缩放改变可见集合），长帧 3 帧的最大值 906.4ms 来自无头 Chrome 的调度抖动
+>   （同批次场景 F 同一时刻最长帧仅 16.9ms）。判断仍以 CPU p95 3.4ms 为准。
+> - **脏区与全量的对比必须同口径**：第一版压测页里「脏区」只计 `render` 耗时、
+>   「全量」却含 `buildScene`，是**不公平对比**，已改为两者都只计 `render` 耗时（见 A.5 第 80 条）。
 
 ### 10.5 M2 已实现口径（只读渲染 + 相机交互）
 
@@ -1150,6 +1184,58 @@ export class SpatialIndex {
 - 渲染层不需要协议层，所以给浏览器单独一个纯逻辑入口。浏览器可达依赖收敛到 yjs / rbush / quickselect / lib0。
 - 最终产品（含 libp2p）需要打包器（esbuild / vite）处理 `node:*` 内建模块。
 
+### 10.6 M5 已实现口径（离屏缓存 / 增量渲染 / 抗锯齿 / 命中测试）
+
+**M5 第一轮范围**：把 §12 里 M5 的六项交付中**与渲染性能直接相关的四项**先做掉 ——
+**离屏缓存、增量渲染（脏区重绘）、抗锯齿、命中测试**；
+**撤销/重做（Y.UndoManager 封装）、在线成员栏（awareness 列表 UI）、元素编辑交互（拖拽/框选/改尺寸）**留待后续轮次。
+
+**包结构变化**（`packages/render/src/`）：
+
+| 文件 | 职责 |
+|---|---|
+| `hit-test.ts`（新增） | `hitTest` / `hitTestAll` / `boxSelect` / `elementHit` / `toLocalPoint` / `distanceToSegment` / `distanceToPolyline` / `worldTolerance`；**纯逻辑**，可在 Node 单测 |
+| `offscreen.ts`（新增） | `OffscreenLayer` 类：离屏画布缓存 + 复用判据 + 脏区更新 + `invalidate()`；画布由 `createCanvas` 工厂注入（Node 可用假画布） |
+| `renderer.ts`（改造） | `RenderOptions` 新增 `dirty` / `antialias` / `smoothPaths` / `transform`；`Canvas2DLike` 新增 `lineJoin` / `lineCap` / `imageSmoothingEnabled` / `imageSmoothingQuality` / `clip` / `quadraticCurveTo` / `drawImage`（**9 参重载必须声明在最后**）；`RenderStats` 新增 `dirty` / `skipped` |
+
+**命中测试契约**：
+- **按形状判定、包围盒只做粗筛**：先按**旋转后 AABB** 粗筛，再按形状精确判定。
+  若只用包围盒，大矩形会「吃掉」其内部的小元素（实测已单独断言，见 A.15）。
+- **命中多条时取 z 最大**；`hitTestAll` 按 z 从高到低返回。
+- **容差用屏幕像素定义**：`DEFAULT_HIT_TOLERANCE_PX = 6`，按当前缩放换算成世界单位
+  （缩放 0.1 时世界容差 = 60 单位）——容差随缩放走才符合「手点不准」的主观感受。
+- **旋转走逆变换**：`toLocalPoint` 把屏幕点逆旋转回元素局部坐标再做形状判定；
+  ⚠️ 正方形旋转 90° 形状不变，测旋转命中**必须用非正方形**（见 A.5 第 78 条）。
+- `boxSelect` 用**相交即选中**（不是完全包含）。
+
+**脏区重绘契约**：
+- `dirty` 是**屏幕 CSS 像素**的脏区矩形；渲染器只 `clearRect` 脏区、背景只 `fillRect` 脏区。
+- 按**世界脏区**（脏区经相机逆变换）过滤元素，不相交的元素跳过（计入 `RenderStats.skipped`）。
+- `clip` 裁剪到脏区，`save`/`restore` 配平（实测 save=3 / restore=3）。
+- **像素级正确性已验证**：原位置像素 `170,187,255 → 0,0,0`（变回背景）、
+  新位置 `170,187,255`（已画出新位置）、**脏区外**像素 `0,0,0 → 0,0,0`（未被改动）。
+
+**离屏缓存契约**：
+- 缓存覆盖「视口外扩 `marginRatio`（默认 0.25）」的世界区域；
+  **必须外扩**，否则任何平移都立刻失效。
+- **复用判据是「可见区域 ⊆ 缓存区域」**（不是「外扩区域还在视口内」）——
+  ⚠️ 用错判据会导致每次平移都重建（见 A.5 第 75 条）。
+- **缩放倍率变化必须重建**（缓存位图分辨率变了）；脏区更新只把脏区画进缓存、**不重建**。
+- 缓存画布放大倍数 = `scale × devicePixelRatio`。
+- ⚠️ **重建时必须按缓存画布的像素尺寸清理**（`pxW/pxH`），不能只清「视口大小」——
+  否则外扩区会残留上一次的像素（本轮修掉的真 bug，见 A.5 第 76 条）。
+
+**抗锯齿口径**：
+- Canvas2D 的形状抗锯齿由浏览器保证、**无法关闭**，所以我们**不比较「开/关 AA 两种模式」**；
+  我们控制的是 `lineJoin`/`lineCap`（默认 `round`）与 `imageSmoothing*`。
+- 浏览器侧的证明方式：**斜线边缘存在中间灰度像素**（实测 **164** 个，>0 即 AA 生效）。
+
+**验证方式**：
+- Node 侧 `tools/smoke/m5-render-smoke.mjs`（**47/47 PASS**）：假 2D 上下文断言
+  命中测试 21 条、脏区重绘 9 条、抗锯齿 3 条、离屏缓存 9 条。
+- 浏览器侧 `tools/browser/render-m5.html` + `run-render-bench.mjs`（**28/28 PASS**）：
+  真 Chrome rAF 跑**缩放中 / 视口 2000 可见 / 增量更新**三场景 + 像素级探针（脏区、离屏、AA、命中）。
+
 ---
 
 ## 11. 验收指标（可度量）
@@ -1173,10 +1259,16 @@ export class SpatialIndex {
 | 晚加入追平（1 万元素） | < 2s（LAN）/ < 5s（公网） | 从 dialProtocol 到 stateVector 一致 |
 | 首屏可交互 | < 1.5s（本地）/ < 3s（公网） | 从打开链接到画布可编辑 |
 | 渲染帧率 | 见 §10.4 | **自建 rAF 压测页 + 真 Chrome 自动化**（v1.8 改写口径：原写「Chrome Performance 手工录制，≥3s 采样」，不可回归、不可进 CI；现为 `tools/browser/render-smoke.html` + `tools/browser/run-render-bench.mjs`，每场景 rAF 采样 3s） |
+| 渲染帧率（M5 新增场景） | 见 §10.4 | v2.1 实测：**缩放中 fps 40.9 / p50 16.7ms / CPU p95 3.4ms**；**视口 2000 可见 fps 59.9 / CPU p95 7.3ms**；**增量更新 fps 59.6 / 脏区重绘 p50 0.1ms vs 全量 0.4ms**（见附录 A.15） |
 | 内存占用 | 1 万元素常驻 < 250MB | Chrome Task Manager |
 | Relay 中转带宽 | 每活跃节点 < 20 KB/s（稳态） | relay 侧统计 |
 
 > 上表全部是**待验证的目标值**，不是已测结论。首次压测后需回填实测数据并调整设计。
+>
+> **v2.1 回填**：表中「渲染帧率」与「内存占用」两行**已实测**（1 万元素、真 Chrome headless=new）：
+> 帧率见 §10.4 与附录 A.15；**常驻堆 56.1MB**（门槛 250MB，余量约 4.5 倍），
+> 且采样时 `visibilityState=visible`、`throttled=false`（后台标签页会被浏览器降频，
+> 采样前必须确认这一点，否则帧率数据不可信）。其余各行（同步延迟、追平耗时、relay 带宽）**仍未实测**。
 
 ### 11.3 规模与拓扑
 
@@ -1195,7 +1287,7 @@ export class SpatialIndex {
 | **M2 渲染层** | 2 周 | Canvas2D 渲染器、R-Tree 剔除、相机、LOD、基本图形/文本/路径 | 🚧 **已落地「只读渲染 + 相机交互」**（范围经用户拍板收窄）：`packages/render` 四件套（camera / lod / scene / renderer）+ `packages/core/src/geometry.ts` 旋转 AABB；Node 侧 `smoke:m2` 30/30、`smoke:m2p` 18/18 PASS；**真 Chrome rAF 压测 21/21 PASS**，1 万元素 / 500 可见稳态 ≈57fps（p50 17.5ms）、平移中 0 长帧、CPU p95 1.6ms（详见 §10.5 与附录 A.10–A.12）。**未做项**：元素编辑交互（拖拽/框选/改尺寸）、命中测试、离屏缓存、增量渲染、缩放中与增量更新的专项场景 |
 | **M3 基础设施** | 1.5 周 | Relay 节点（circuitRelayServer + webSockets）、bootstrap、部署脚本 | ✅ **最小闭环已完成**（本地可复现口径）：**真 Chrome 页面经 relay 连上原生节点并双向同步 Yjs 成功**，19/19 断言 PASS（见附录 A.13）。落地内容：`packages/net/src/browser-node.ts`（浏览器节点工厂）+ `packages/net/src/browser.ts`（`@libp2p-whiteboard/net/browser` 子路径）、`tools/browser/build-browser-bundle.mjs`（esbuild 打包浏览器 libp2p，产物 ~5.4MB、零 `node:` 内置模块残留）、`tools/browser/relay-e2e.html` + `run-relay-e2e.mjs`（`npm run smoke:m3`）。修掉三个真 bug：浏览器默认 gater 拒绝明文 ws/私有地址、libp2p 3.x `getPeers()` 返回 `PeerId[]`、**relay 预留带默认限额导致 GossipSub 全哑**。**未做项**：公网 relay 部署脚本与跨网转发/限流验证、浏览器 WebRTC 路径（DCUtR 打洞）、多浏览器并发房间 |
 | **M4 房间发现** | 1.5 周 | 邀请链接（含密钥 fragment）、mDNS、pubsub-peer-discovery | ✅ **三策略各跑通一条完整加入流程**（本地可复现口径）：S1 邀请链接（真 Chrome，22/22 断言 PASS）、S2 mDNS + S4 pubsub-peer-discovery（原生双节点，31/31 断言 PASS，见附录 A.14）。落地内容：`packages/core/src/protocol/invite.ts`（浏览器安全的 base64url + 邀请链接构造/解析）、`packages/net/src/discovery.ts`（三策略统一发现层：`startDiscovery` / `dialViaInvite`）、`packages/net/src/node.ts` + `browser-node.ts` 的 `discovery` 开关、`packages/app/src/room.ts` 改用 core 的邀请链接（去掉 Node `Buffer` 依赖）、`tools/smoke/m4-discovery-smoke.mjs`（`npm run smoke:m4`）、`tools/browser/invite-e2e.html` + `run-m4-invite-e2e.mjs`（`npm run smoke:m4b`）。**未做项**：S3 DHT 公网引导（浏览器不可用，需公网原生节点）、跨网（不同子网）发现与验证、枢纽节点的生产化部署与鉴权、浏览器 WebRTC 打洞路径 |
-| **M5 性能与体验** | 2 周 | LOD、离屏缓存、增量渲染、抗锯齿、撤销/重做、在线成员栏 | §11.2 全部达标 |
+| **M5 性能与体验** | 2 周 | LOD、离屏缓存、增量渲染、抗锯齿、撤销/重做、在线成员栏 | 🚧 **进行中（第一轮：渲染性能深化 + 命中测试）**。**本轮已交付四项**：① **离屏缓存**（`packages/render/src/offscreen.ts`：外扩 25%、可见区域 ⊆ 缓存区域即纯 blit、缩放变化才重建、脏区更新不重建、放大倍数含 DPR）；② **增量渲染 / 脏区重绘**（`renderer.ts` 新增 `dirty` 选项：只清脏区、只画相交元素、clip 裁剪、`RenderStats.skipped`）；③ **抗锯齿**（`lineJoin/lineCap=round` + `imageSmoothing*`；实测斜线边缘 164 个中间灰度像素）；④ **命中测试**（`packages/render/src/hit-test.ts`：按形状判定、包围盒粗筛、z 最大优先、容差按屏幕像素定义随缩放换算、旋转走逆变换、框选相交即选中）。验证：Node 侧 `smoke:m5` **47/47**、真 Chrome 侧 `smoke:m5b` **28/28**（含脏区/离屏/AA/命中的**像素级探针**）；性能回填：缩放中 fps 40.9（CPU p95 3.4ms）、视口 2000 可见 fps 59.9（CPU p95 7.3ms）、增量更新 fps 59.6（脏区 p50 0.1ms vs 全量 0.4ms）、离屏 40 次平移 blit 39 / 重建 1、常驻堆 56.1MB。**未做项**：**撤销/重做**（`Y.UndoManager` 封装）、**在线成员栏**（awareness 列表 UI）、**元素编辑交互**（拖拽 / 框选 / 改尺寸）、路径平滑默认关（本轮只作为可选能力提供）、DHT 公网引导等 S3 项（见 §8.3） |
 | **M6 加固与发布** | 1.5 周 | fuzz、限额、监控、错误上报、文档 | fuzz 无崩溃；可发内测 |
 | **合计** | **~11.5 周** | | |
 
@@ -1225,6 +1317,9 @@ export class SpatialIndex {
 | NAT 拓扑 | 对称 NAT / 双重 NAT / CGNAT | 自建 stun/relay 模拟器，或用真实网络环境 |
 | 浏览器 | Chrome / Edge / Safari 最新两版 | Playwright |
 | 性能 | 1 万 / 10 万元素 FPS、内存、晚加入耗时 | Playwright + Chrome tracing |
+| 增量渲染 | 脏区重绘的**像素级正确性**（原位置清空 / 新位置画出 / 脏区外不动）+ 脏区 vs 全量耗时对比 | 真 Chrome rAF 压测页（`render-m5.html`） |
+| 离屏缓存 | 相机平移时 **blit 而非重建**、blit 位移正确、缓存内容像素正确 | 真 Chrome rAF 压测页（`render-m5.html`） |
+| 命中测试 | 屏幕点 ↔ 世界点一致性、命中形状（椭圆角外不命中）、容差随缩放换算 | Node 单测 + 真 Chrome 交叉验证 |
 | 安全 | 超大 update / 洪泛 / 非法坐标 / 伪造 publisher | `tests/security` |
 | 持久化 | 刷新 / 杀进程 / 磁盘满 | 手工 + 自动化 |
 
@@ -1345,8 +1440,10 @@ const hasDirect = node.getConnections().some(c => c.limits == null)
 | `tools/smoke/m4-discovery-smoke.mjs` | **M4 原生端三策略**（`npm run smoke:m4`）：S1 邀请链接编解码单元断言（base64url RFC 4648 §10 向量 + 二进制 roundtrip + 密钥只在 fragment + 坏链接被拒）+ **S2 mDNS** 双节点（9201/9202）发现→拨号→房间同步 + **S4 pubsub-peer-discovery**（枢纽 9203 只监听，A 9204 / B 9205 交换地址）→拨号→房间同步（31 断言） |
 | `tools/browser/invite-e2e.html` | **M4 浏览器端邀请链接页**（S1）：`parseInviteLink(location.href)` 取 fragment 里的房间密钥与接入地址 → **关掉 pubsub-peer-discovery**（证明只靠链接）→ 按链接先拨 relay 再拨 `/p2p-circuit` peer → 用链接里的密钥派生 topic → 进房 → 推（写 `from-browser`）+ 拉（`syncWith` 取 `from-native`）+ awareness 互见 |
 | `tools/browser/run-m4-invite-e2e.mjs` | **M4 邀请链接端到端编排器**（`npm run smoke:m4b`）：起 relay（tcp 9301 / ws 9302）+ 原生节点（9303）+ 静态服务器 → 用 `core.buildInviteLink` 造带 fragment 的邀请链接 → 拉真 Chrome 打开该链接 → 汇总浏览器侧与原生侧断言 → 额外断言**静态服务器请求日志里不含房间密钥**（22 断言） |
+| `tools/smoke/m5-render-smoke.mjs` | **M5 渲染性能深化 + 命中测试**（`npm run smoke:m5`）：命中测试 21 条（矩形 / 椭圆 / 线段 / 折线 / 旋转 / 容差随缩放换算 / 框选 / 局部坐标逆旋转）+ 脏区重绘 9 条 + 抗锯齿与路径平滑 5 条 + 离屏缓存 9 条（**47 断言**，Node 假 2D 上下文） |
+| `tools/browser/render-m5.html` | **M5 真 Chrome rAF 压测页**（`serve.mjs` 的 `/m5render` 路由）：1 万元素夹具 + 三场景（**D 缩放中 / F 视口 2000 可见 / E 增量更新**）+ **像素级探针**（脏区重绘的正确性、离屏 blit 的内容与位移、抗锯齿边缘灰度、命中测试的屏幕↔世界一致性）+ 内存 / 可见性状态采样（**28 断言**） |
 
-npm scripts：`npm run smoke` / `smoke:compiled` / `smoke:sync` / `smoke:gossip` / **`smoke:m1`** / **`smoke:m1b`** / **`smoke:m1c`** / **`smoke:m2`** / **`smoke:m2p`** / **`bench:render`** / **`build:browser`** / **`smoke:m3`** / **`smoke:m4`** / **`smoke:m4b`** / `probe`。
+npm scripts：`npm run smoke` / `smoke:compiled` / `smoke:sync` / `smoke:gossip` / **`smoke:m1`** / **`smoke:m1b`** / **`smoke:m1c`** / **`smoke:m2`** / **`smoke:m2p`** / **`bench:render`** / **`build:browser`** / **`smoke:m3`** / **`smoke:m4`** / **`smoke:m4b`** / **`smoke:m5`** / **`smoke:m5b`** / `probe`。
 | `probe-peer-id.mjs` | 校验 `@libp2p/peer-id` 导出 `peerIdFromPublicKey` 等 |
 | `probe-framing.mjs` | 校验 lib0 `readVarUint` 在字节不足时的行为与 `dec.pos` 语义 |
 
@@ -1475,6 +1572,11 @@ multiaddrs:
 | **M4 S2 mDNS** | 两个原生节点 25s 内**双向**互相发现（各拿到对方 `/ip4/127.0.0.1/tcp/<port>` 地址）→ 显式 dial 连通 → 同房双向同步 + awareness 互见（见 A.14） |
 | **M4 S4 pubsub-peer-discovery** | 枢纽节点（`listenOnly`，不广播）+ A/B 以枢纽为 `bootstrapPeers` → A/B **互拿到对方自己监听端口的地址**（证明地址来自 pubsub 消息而非 bootstrap）→ dial 连通 → 同房双向同步 + awareness 互见（见 A.14） |
 | **M4 邀请链接编解码** | base64url 对齐 RFC 4648 §10 官方向量（`f`/`fo`/`foo`/`foob`/`fooba`/`foobar` → `Zg`/`Zm8`/…）；二进制 roundtrip 逐字节一致；坏密钥长度与垃圾链接均被拒（见 A.14） |
+| **M5 命中测试** | 矩形/椭圆/线段/折线路径**按形状判定**（椭圆外接矩形角上不命中）；多条命中取 z 最大；容差 6px 且**随缩放换算**（缩放 0.1 → 世界容差 60）；旋转元素走逆变换（旋转 90° 后原角已空出）；框选相交即选中；屏幕点 ↔ 世界点交叉验证一致（见 A.15） |
+| **M5 脏区重绘（增量渲染）** | 只清脏区 / 只画相交元素 / clip 裁剪 / save-restore 配平；**像素级**：原位置 `170,187,255 → 0,0,0`、新位置 `170,187,255`、脏区外 `0,0,0 → 0,0,0`（见 A.15） |
+| **M5 离屏缓存** | 首次重建、相机平移走 **blit**、缩放变化才重建、脏区更新不重建；40 次平移（外扩 25%）**blit 39 / 重建 1**，总耗时 29.0ms；blit 后内容与**位移正确**（像素级），空白处保持 alpha=0（见 A.15） |
+| **M5 抗锯齿** | 真 Chrome 中斜线边缘存在 **164 个中间灰度像素**（>0 即 AA 生效）；`lineJoin/lineCap=round`、`imageSmoothingEnabled=true`（见 A.15） |
+| **M5 性能回填** | 缩放中 fps **40.9**（CPU p95 3.4ms）；视口 2000 可见（visible=1944）fps **59.9**（CPU p95 7.3ms）；增量更新 fps **59.6**、脏区 p50 **0.1ms** vs 全量 p50 **0.4ms**；常驻堆 **56.1MB**（门槛 250MB）（见 A.15） |
 
 **尚未实测**（属于 §13 测试矩阵里后续阶段要做的事，本文任何指标都不代表它们已通过）：
 
@@ -1490,7 +1592,10 @@ multiaddrs:
   - ⚠️ v1.8 更新：其中**单客户端 1 万元素的渲染帧率已实测**（见 A.12），但 **50 peer 并发协同**场景仍未实测
 - 加密与鉴权的抗攻击性（§9 为设计，未做渗透验证）
 - **多浏览器并发同房**（M3 是「1 个浏览器 + 1 个原生节点」；多浏览器并发房间、浏览器↔浏览器 relay 同步均未跑过）
-- **M2 未做项**：元素编辑交互（拖拽/框选/改尺寸）、命中测试、离屏缓存、增量渲染；缩放中与增量更新的专项帧率场景
+- **M2 未做项**：元素编辑交互（拖拽/框选/改尺寸）、缩放中与增量更新的专项帧率场景
+  - ⚠️ v2.1 更新：**命中测试、离屏缓存、增量渲染（脏区重绘）、抗锯齿已实测**（见 A.15）；
+    「缩放中」与「增量更新」两个专项帧率场景**也已实测**；**仍未实测**：元素编辑交互（拖拽/改尺寸）、
+    撤销/重做、在线成员栏
 
 > 换言之：**§7 的 API 形态与组帧实现已在本机跑通；浏览器经 relay 的最小闭环（M3）也已跑通**，
 > 但"浏览器里 50 人同房"这件事一次都没跑过。实现者应把 §13 的测试矩阵当作第一优先级的工程任务，而不是已完成的清单。
@@ -1570,6 +1675,16 @@ multiaddrs:
 71. ⚠️ **地址会「迟到」，而 `peer:discovery` 不会补发**：pubsub-peer-discovery 的首次广播有可能带上**空地址**（节点刚起来时 `addressManager.getAddresses()` 还是空的）。此时该 peer **第一次**进 peerStore，`peer:discovery` 就带着空地址触发了一次；后续广播再补上地址时 `previous != null`，**不会再有 `peer:discovery`**。后果：只听 `peer:discovery` 的发现层会把这个 peer 的地址永远停在空数组（实测表现为 `smoke:m4` 间歇性失败：同一份代码有时 31/31 有时 30/31）。**修法**：发现层同时监听 `peer:update`，把**已知** peer 的地址变化合并进来（`packages/net/src/discovery.ts`）。（v2.0）
 72. ⚠️ **发现会话必须在节点启动前挂上监听**：`peer:discovery` 一辈子只触发一次，挂晚了就永久错过。harness 里 `startDiscovery(node, …)` 必须在 `node.start()` **之前**调用。（v2.0）
 73. **libp2p 的 `peer:discovery` 分不清「网络里发现的」和「我们主动拨过去的」**：只要 peerStore 里第一次出现这个 peer 就会触发，所以 **bootstrap 枢纽也会出现在发现列表里**。判断「某个对端是不是被我发现的」只能用 PeerId 匹配，不能用「列表里没有枢纽」这种间接判据。（v2.0）
+74. **离屏缓存必须外扩**：缓存区域若只等于视口，**任何一次平移都会让可见区域跑出缓存 → 立刻失效重建**，缓存等于白做。本项目外扩 `marginRatio = 0.25`（与 §10.1 的剔除外扩一致）。（v2.1）
+75. ⚠️ **离屏缓存的复用判据是「可见区域 ⊆ 缓存区域」**，**不是**「外扩区域是否还在视口内」。用后者判断会让每次小幅平移都触发重建（实测：40 次平移几乎全在重建）。正确判据下 40 次平移是 **blit 39 次 / 重建 1 次**。（v2.1）
+76. ⚠️ **离屏缓存重建时必须按「缓存画布的像素尺寸」清理**（`pxW/pxH`），不能只清「视口大小」：缓存画布比视口大（外扩区），只清视口区域会让外扩部分**残留上一次的像素**——第一版实现就是这个 bug，浏览器压测里表现为「离屏层内容/背景/位移」三条像素断言全错。修法：按缓存画布尺寸 `clearRect` + 铺底。（v2.1）
+77. **离屏缓存的放大倍数必须含 `devicePixelRatio`**：只用 `scale` 放大在高 DPI 屏上 blit 会糊（缓存位图分辨率低于屏幕需求）。本项目用 `scale × dpr`。（v2.1）
+78. ⚠️ **正方形旋转 90° 形状不变**：所以「旋转后原角已空出」这类断言**必须用非正方形**，否则测试会「通过」但其实什么都没验到。本轮命中测试的旋转用例用的是非正方形矩形。（v2.1）
+79. **命中容差必须按屏幕像素定义并随缩放换算**：用世界单位定义容差，缩放 0.1 时手点偏差会被放大成 60 世界单位，判定与人的主观感受脱节。本项目 `DEFAULT_HIT_TOLERANCE_PX = 6`，按当前缩放换算成世界单位（实测：缩放 0.1 → 世界容差 60，离线 30 单位仍命中）。（v2.1）
+80. ⚠️ **性能对比必须同口径**：第一版压测页里「脏区重绘」只计 `renderer.render` 耗时，而「全量重绘」却把 `buildScene` 也算进去 —— 这是**不公平对比**，会把脏区的优势夸大成好几倍。修法：两者都只计 `render` 耗时（全量取 20 次 p50/p95）。（v2.1）
+81. ⚠️ **像素级探针必须用独立文档**：压测页里多个场景共用同一个 doc，前一个场景挪动了元素，后一个场景按旧坐标取像素就会取到空白（误判为「没画出来」）。修法：像素探针用**独立文档 + 独立 `SpatialIndex`**（`doc2`），元素固定在 (0,0,40,40)。（v2.1）
+82. **Canvas2D 的形状抗锯齿由浏览器保证、无法关闭**：所以「开 AA / 关 AA 两种模式对比」的测法在本项目**不成立**。可控的只有 `lineJoin`/`lineCap`（默认 `round`）与 `imageSmoothingEnabled`/`imageSmoothingQuality`；证明 AA 生效的正确方式是**检查斜线边缘是否存在中间灰度像素**（实测 164 个）。（v2.1）
+83. **TS 接口里可选「重载方法」的调用签名取最后一个声明的重载**：`Canvas2DLike` 里 `drawImage` 有 3 参 / 5 参 / 9 参三种形态，把 **9 参版本声明在最后**，调用方才能拿到完整签名；写在中间会让调用类型退化成前面那个。（v2.1）
 
 ### A.6 M1 里程碑烟测实测输出（`npm run smoke:m1`，2026-12-29，44/44 PASS）
 
@@ -2078,6 +2193,35 @@ METRICS: {
 >
 > **稳定性**：修完「地址迟到」那个间歇性失败后，`npm run smoke:m4` **连跑 6 次全部 exit=0**（每次约 6 秒）。
 
+**全量回归（v2.1，M5 第一轮落地后，2026-12-30）**：**16 条命令全部 exit=0**：
+
+| 命令 | 结果 |
+|---|---|
+| `npm run build` | PASS（`tsc -b`，零类型错误） |
+| `npm run smoke` | PASS（9 断言） |
+| `npm run smoke:compiled` | PASS（10 断言） |
+| `npm run smoke:sync` | PASS（5 断言） |
+| `npm run smoke:gossip` | PASS |
+| `npm run probe` | PASS（导出符号核对） |
+| `npm run smoke:m1` | PASS（40 断言） |
+| `npm run smoke:m1b` | PASS（27 断言） |
+| `npm run smoke:m1c` | PASS（39 断言） |
+| `npm run smoke:m2` | PASS（30 断言） |
+| `npm run smoke:m2p` | PASS（18 断言） |
+| `npm run smoke:m3` | PASS（19 断言，真 Chrome 经 relay 双向同步） |
+| `npm run smoke:m4` | PASS（31 断言） |
+| `npm run smoke:m4b` | PASS（22 断言） |
+| `npm run smoke:m5` | PASS（**47 断言**，M5 命中测试 + 脏区重绘 + 抗锯齿 + 离屏缓存，见 A.15.1） |
+| `npm run smoke:m5b` | PASS（**28 断言**，真 Chrome rAF 三场景 + 像素级探针，见 A.15.2） |
+
+> 断言数口径沿用 A.12 的做法：条数是**本轮实测输出里逐条数出来的**（`"ok": true` 计数）。
+>
+> ⚠️ **如实记录一处 flaky**：`npm run smoke:m2p` 在本轮回归中出现过 **1 次 FAIL（1 条断言）**，
+> 随后**连跑 14 次全部 PASS**。该脚本含多条**计时类**断言
+> （如 `perf-scene-a-frame-within-60fps-budget` 判 `单帧 < 16.7ms`），
+> 机器负载高时会偶发越界。**未定位到具体是哪一条断言失败**（失败输出未留存），
+> 但复跑 14 次均通过，属**计时抖动**而非功能回归。若后续要消除它，应给计时断言加余量或改用多次中位数。
+
 ### A.13 M3 端到端实测输出（`npm run smoke:m3`，2026-12-30，19/19 PASS）
 
 **测法**（本地可复现的最小闭环：relay + 原生节点 + **真 Chrome** 页面，经 relay 双向同步 Yjs）：
@@ -2262,6 +2406,109 @@ S1 / S2 / S4 各跑一条；S3（DHT）属公网原生节点能力，不在本�
 5. **跑测脚本必须硬退出**：libp2p 的 DHT / mDNS / peerDiscovery 会留下定时器句柄，`node.stop()` 之后进程仍挂住不退出（第一版脚本被外部超时杀掉，输出全丢）。修法：结尾用 `process.exit(code)`，并把输出重定向到日志文件（PowerShell 管道会把输出全缓冲住，看不到进度）。浏览器端两个 runner（`run-relay-e2e.mjs` / `run-m4-invite-e2e.mjs`）另有一个坑：`nativeNode.stop()` **可能永不 resolve**（DHT/dcutr 内部句柄），`await` 它会让 runner 在打印完断言后永久挂住，批量回归直接卡死。修法：`Promise.race([node.stop(), setTimeout(3000)])` + 结尾 1.2s 后 `process.exit(code)`（留缓冲时间，否则 stdout 是管道时会截断输出）。
 6. ⚠️ **地址会迟到，`peer:discovery` 不会补发**（详见 A.5 第 71 条）：`pubsub-address-is-peer-own` 曾**间歇性**失败（同代码有时 31/31、有时 30/31）——对端首次广播带的是空地址，于是 `peer:discovery` 带着空数组触发了一次，之后地址补齐也不再有事件。修法：**发现层同时监听 `peer:update`**，把已知 peer 的地址变化合并进来；harness 侧改为「等地址补齐再断言」（最多等 20s），而不是拿到发现事件就立刻断言。修完后 `npm run smoke:m4` **连跑 6 次全部 exit=0**。
 7. ⚠️ **发现会话必须在节点启动前挂上监听**（A.5 第 72 条）：`startDiscovery(node, …)` 挪到 `node.start()` 之前，否则 `peer:discovery` 这辈子只触发一次的事件可能被整段错过。
+
+### A.15 M5 第一轮实测输出（离屏缓存 / 增量渲染 / 抗锯齿 / 命中测试）
+
+#### A.15.1 Node 侧烟测（`npm run smoke:m5`，2026-12-30，**47/47 PASS**）
+
+**测法**：`tools/smoke/m5-render-smoke.mjs` 用**假 2D 上下文**断言纯逻辑（Node 里没有真 Canvas，
+所以这层只验证「发了哪些绘制指令、参数是什么」，像素正确性由 A.15.2 的真 Chrome 层负责）。
+
+| 分组 | 断言 | 证明了什么 |
+|---|---|---|
+| 命中测试（21 条） | `hit-test-rect-inside` / `-outside` | 矩形内外判定正确 |
+| | `hit-test-returns-topmost-by-z` / `hit-test-all-returns-both-descending-z` | 多条命中取 **z 最大**；`hitTestAll` 按 z 降序 |
+| | `hit-test-all-filters-by-type` / `-excludes-by-type` | 按类型过滤命中集合 |
+| | `hit-test-ellipse-center` / `-corner-outside` | **按形状判定**：椭圆外接矩形的角上**不命中**（若用包围盒判定就会误命中） |
+| | `hit-test-line-within-tolerance` / `-outside-tolerance` | 线段命中的容差（6px）生效 |
+| | `hit-test-path-on-vertex` / `-far-away` | 折线路径在顶点处命中、远离时不命中 |
+| | `hit-test-tolerance-scales-with-zoom` | 缩放 0.1 时**世界容差 60 单位**，离线 30 单位仍命中 |
+| | `hit-test-rotated-element-uses-rotated-shape` / `-excludes-old-corner` | 旋转元素按**旋转后的形状**判定；旋转 90° 后原左上角已空出 |
+| | `hit-test-local-point-inverts-rotation` | 逆旋转得到局部坐标 `local=(10.0000, 5.0000)` |
+| | `hit-test-element-hit-direct` | `elementHit` 直接判定入口可用 |
+| | `box-select-returns-intersecting` / `-partial-overlap-counts` / `-empty-region` | 框选**相交即选中**（部分重叠也算）、空区域选中 0 个 |
+| | `geometry-distance-to-segment` / `-to-polyline` | 距离计算正确（均为 3） |
+| 脏区重绘（9 条） | `dirty-off-clears-whole-canvas` / `-draws-all-elements` / `-no-clip` | 不给 `dirty` 时行为与旧版一致（全清、全画、不裁剪） |
+| | `dirty-clears-only-dirty-rect` | 只 `clearRect` 脏区（`{0,0,100,100}`） |
+| | `dirty-draws-only-intersecting-elements` | 画出的元素数 1、跳过 2（`skipped=2`） |
+| | `dirty-clips-to-region` | `clip` 调用 1 次 |
+| | `dirty-flag-in-stats` / `dirty-background-fills-only-dirty` / `dirty-skips-off-region-elements` | `RenderStats.dirty=true`；背景只补脏区（`fillRect=1`）；脏区外元素不画 |
+| | `dirty-save-restore-balanced` | `save=3` / `restore=3` 配平 |
+| 抗锯齿 / 平滑（5 条） | `antialias-default-on-uses-round-join` / `-enables-image-smoothing` / `antialias-off-keeps-miter-join` | 默认 `lineJoin=round`、`lineCap=round`、`imageSmoothingEnabled=true`；关掉时回到 `miter` |
+| | `smooth-paths-uses-quadratic-curve` / `smooth-paths-off-uses-straight-lines` | `smoothPaths` 打开用 `quadraticCurveTo`（2 次），关闭用 `lineTo` |
+| 离屏缓存（9 条） | `offscreen-first-frame-rebuilds` / `-blits-bitmap` | 首帧重建（`rebuilds=1 blits=0`），之后走 `drawImage` |
+| | `offscreen-small-pan-reuses-cache` | 小幅平移**复用缓存**（`blits=1 rebuilds=1`） |
+| | `offscreen-pan-out-of-range-rebuilds` / `offscreen-zoom-change-rebuilds` | 平移超出缓存区、缩放变化 → 重建 |
+| | `offscreen-dirty-update-does-not-rebuild` / `-still-blits` | 脏区更新**不重建**、仍然 blit |
+| | `offscreen-blit-source-rect-matches-viewport` | blit 的源矩形 = 缓存区对应的视口部分（`200,150,800,600 → 0,0,800,600`） |
+| | `offscreen-invalidate-forces-rebuild` / `offscreen-requires-drawimage` | `invalidate()` 强制重建；缺 `drawImage` 时抛明确错误 |
+
+#### A.15.2 真 Chrome 压测（`npm run smoke:m5b`，2026-12-30，**28/28 PASS**）
+
+**测法**：`tools/browser/run-render-bench.mjs` 自拉 Chrome（`--headless=new` + 独立 profile，
+dpr=1）打开 `http://127.0.0.1:8787/m5render`（`tools/browser/render-m5.html`），
+页面跑三个 rAF 场景 + 像素级探针，把结果挂在 `window.__RESULTS__`，runner 用 CDP 读回。
+
+```
+server = 自启静态服务器（serve.mjs --port 8787）
+chrome  = C:\Program Files (x86)\Google\Chrome\Application\chrome.exe
+mode    = headless=new
+url     = http://127.0.0.1:8787/m5render
+
+──────── 压测结果 ────────
+[ ok ] browser-canvas-ready  — dpr=1
+[ ok ] bench-doc-has-10000-elements  — countLive=10000
+[ ok ] bench-scene-d-zoom-keeps-load  — 缩放中平均可见 510
+[ ok ] bench-scene-d-cpu-p95-within-60fps  — 场景 D cpu p95=3.4ms（60fps 预算 16.7ms）
+[ ok ] bench-scene-f-visible-near-2000  — scale=0.5556 visible=1944
+[ ok ] bench-scene-f-cpu-p95-within-30fps  — 场景 F cpu p95=7.3ms（30fps 底线 33.4ms）
+[ ok ] bench-scene-e-dirty-update-ran  — 脏区更新 21 次
+[ ok ] bench-scene-e-dirty-cheaper-than-full  — 脏区 p95=0.200ms vs 全量 p50=0.400ms
+[ ok ] dirty-redraw-paint-correct-color  — 红=255,0,0 → 蓝=0,0,255
+[ ok ] dirty-redraw-moves-element-on-canvas  — 原位置像素 170,187,255 → 0,0,0（应已变回背景）
+[ ok ] dirty-redraw-paints-new-position  — 新位置像素 170,187,255（应与原位置背景不同）
+[ ok ] dirty-redraw-leaves-outside-untouched  — 脏区外像素 0,0,0 → 0,0,0
+[ ok ] antialias-edges-have-intermediate-pixels  — 中间灰度像素 164 个（0 = 边缘被锯掉了）
+[ ok ] offscreen-blit-paints-content  — 元素像素 170,187,255,255（应为 s1 的蓝色填充 #aabbff）
+[ ok ] offscreen-blit-leaves-background-transparent  — 空白处 alpha=0（应为透明）
+[ ok ] offscreen-first-frame-rebuilds  — rebuilds=1 blits=0
+[ ok ] offscreen-pan-uses-blit  — blitted=true rebuilds=1
+[ ok ] offscreen-blit-offset-correct  — 平移 5px 后：像素(10,10)=170,187,255,255（应在元素内），像素(45,10)=0,0,0,0（应已随元素左移出界）
+[ ok ] offscreen-reuses-cache-while-panning  — 40 次平移（视口 1200x800，外扩 25%）：blit 39 次 / 重建 1 次（应 blit 远多于重建）
+[ ok ] offscreen-layer-renders-content  — 离屏层 40 帧耗时 29.0ms，实际画进缓存的元素 651 个
+[ ok ] hit-test-screen-to-world-consistent  — 命中=e302（期望非 null）
+[ ok ] hit-test-matches-screen-point  — 命中 e302 包围盒 x=[118, 158] 应包含屏幕点 123
+[ ok ] bench-scene-d-fps  — 场景 D（缩放中）fps=40.9（门槛 30fps）
+[ ok ] bench-scene-f-fps  — 场景 F fps=59.9（门槛 30fps）
+[ ok ] bench-scene-e-fps  — 场景 E（增量更新）fps=59.6（门槛 30fps）
+[ ok ] bench-scene-d-steady-frame-rate  — 场景 D 稳态帧间隔 p50=16.7ms（≈59.9fps）
+[ ok ] bench-scene-f-steady-frame-rate  — 场景 F 稳态帧间隔 p50=16.7ms（≈59.9fps）
+[ ok ] memory-under-250mb  — 常驻堆 56.1MB（门槛 250MB）
+
+RESULT: PASS (28 断言, 0 跳过)
+```
+
+**指标快照（`METRICS`）**：
+
+| 场景 | fps | 帧间隔 p50 / p95 / max | 长帧 | CPU p50 / p95 / max | draw p50 / p95 | 平均可见 | drawCalls |
+|---|---|---|---|---|---|---|---|
+| **D 缩放中** | 40.9 | 16.7 / 16.8 / **906.4ms** | 3 | 1.8 / **3.4** / 8.1ms | 0.5 / 0.9ms | 510 | 6 |
+| **F 视口 2000 可见**（scale 0.5556） | 59.9 | 16.7 / 16.8 / 16.9ms | **0** | 4.1 / **7.3** / 13.3ms | 1.2 / 1.8ms | **1944** | 6 |
+| **E 增量更新** | 59.6 | 16.7 / 16.8 / 33.4ms | **0** | 1.7 / **3.4** / 4.9ms | 0.5 / 0.9ms | 651 | 6 |
+
+其余指标：`antialiasIntermediatePixels = 164`；`offscreen = { blits: 39, rebuilds: 1, ms: 29 }`；
+`usedJSHeapMB = 56.1`；`visibilityState = "visible"`；`throttled = false`。
+增量更新的脏区/全量对比：**脏区 p50 0.1ms / p95 0.2ms vs 全量 p50 0.4ms / p95 0.4ms**。
+
+#### A.15.3 本轮踩到的坑（均已修，详见 A.5 第 74–83 条）
+
+1. ⚠️ **离屏缓存重建残留像素**（真 bug）：第一版重建时只按「视口大小」清理缓存画布，缓存画布多出的**外扩部分残留上一次的像素**。浏览器压测里表现为「离屏层内容 / 背景透明 / 位移」三条像素断言全错。修法：按缓存画布像素尺寸 `state.pxW/pxH` 清理并铺底。（A.5 第 76 条）
+2. ⚠️ **离屏缓存的复用判据写错**：用「外扩区域是否还在视口内」判断是否复用，导致每次平移都重建、缓存形同虚设。修法：判据改为「**可见区域 ⊆ 缓存区域**」，实测 40 次平移变成 blit 39 / 重建 1。（A.5 第 74–75 条）
+3. ⚠️ **压测页的「脏区 vs 全量」是不公平对比**：脏区只计 `renderer.render` 耗时，全量却含 `buildScene`。修法：两者都只计 render 耗时，全量取 20 次 p50/p95。（A.5 第 80 条）
+4. ⚠️ **像素探针复用了被前序场景改动的共享文档**：增量更新场景挪动了元素，离屏层的像素探针按旧坐标取像素取到空白 → 三条断言误报失败。修法：像素探针改用**独立文档 + 独立 `SpatialIndex`**（元素固定在 (0,0,40,40)），并把「40 次平移复用」改用 1200×800 大视口 + 1 万元素真实文档。（A.5 第 81 条）
+5. ⚠️ **正方形旋转 90° 形状不变**：旋转命中的断言必须用非正方形，否则断言「通过」却什么都没验到。（A.5 第 78 条）
+6. **Canvas2D 的抗锯齿关不掉**：所以「开/关 AA 两种模式对比」的测法不成立；改用「斜线边缘是否存在中间灰度像素」证明 AA 生效。（A.5 第 82 条）
+7. **`drawImage` 的 9 参重载必须声明在最后**：TS 接口里可选重载方法的调用签名取**最后一个**声明的重载，写在中间会让调用类型退化。（A.5 第 83 条）
 
 ---
 

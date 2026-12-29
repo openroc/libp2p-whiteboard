@@ -7,6 +7,9 @@
  *   - **DPR**：`canvas.width = cssWidth * devicePixelRatio`，
  *     由宿主（浏览器页）负责，这里只负责按 CSS 像素绘制。
  *   - **LOD**：由 Scene 决定每个元素画到什么精细度（§10.2）。
+ *   - **增量渲染（脏区重绘）**：给出 `dirty` 矩形时只清、只画那一块，
+ *     元素级变更（拖一个矩形、改个颜色）不必重画整屏（M5）。
+ *   - **抗锯齿**：圆角连接 + 图像平滑（M5）。
  *
  * 本模块**不依赖浏览器全局对象**：只依赖一个结构化的 2D 上下文接口，
  * 因此既能在浏览器里用真 Canvas，也能在 Node 里用假上下文做单测。
@@ -17,6 +20,11 @@ import type { Scene, SceneElement } from './scene.js'
 /**
  * 渲染器用到的 2D 上下文能力（真实 CanvasRenderingContext2D 满足这个结构）。
  * `ellipse` 标为可选——老浏览器/假上下文可能没有。
+ *
+ * M5 新增的可选能力（缺省即「不支持」，调用前一律判空）：
+ *   - `clip` / `quadraticCurveTo`：脏区裁剪与路径平滑；
+ *   - `drawImage`：离屏缓存层的位图搬运；
+ *   - `lineJoin` / `lineCap` / `imageSmoothingEnabled`：抗锯齿。
  */
 export interface Canvas2DLike {
   save(): void
@@ -46,6 +54,20 @@ export interface Canvas2DLike {
     endAngle: number,
     counterclockwise?: boolean,
   ): void
+  quadraticCurveTo?(cpx: number, cpy: number, x: number, y: number): void
+  clip?(): void
+  drawImage?(source: unknown, dx: number, dy: number): void
+  drawImage?(
+    source: unknown,
+    sx: number,
+    sy: number,
+    sw: number,
+    sh: number,
+    dx: number,
+    dy: number,
+    dw: number,
+    dh: number,
+  ): void
   fill(): void
   stroke(): void
   fillRect(x: number, y: number, w: number, h: number): void
@@ -64,6 +86,32 @@ export interface Canvas2DLike {
   shadowBlur: number
   shadowOffsetX: number
   shadowOffsetY: number
+  lineJoin?: string
+  lineCap?: string
+  imageSmoothingEnabled?: boolean
+  imageSmoothingQuality?: string
+}
+
+/** 屏幕矩形（CSS 像素，相对画布左上角） */
+export interface ScreenRect {
+  x: number
+  y: number
+  w: number
+  h: number
+}
+
+/**
+ * 世界→画布的变换覆盖（离屏缓存层用）。
+ *
+ * 默认用 `scene.camera`（相机左上角 = 画布左上角）；离屏缓存把同一批元素
+ * 画进一张更大的离屏画布时，世界原点不是相机原点，必须显式覆盖。
+ */
+export interface TransformOverride {
+  /** 画布左上角对应的世界坐标 */
+  originX: number
+  originY: number
+  /** 像素 / 世界单位 */
+  scale: number
 }
 
 export interface RenderOptions {
@@ -74,10 +122,33 @@ export interface RenderOptions {
   /** 视口尺寸（CSS 像素），用于背景铺满 */
   canvasWidth?: number
   canvasHeight?: number
+  /**
+   * 脏区（屏幕 CSS 像素）。
+   *
+   * 给了就**只**清这一块、**只**画与这一块相交的元素 —— 元素级增量更新
+   * 不必重画整屏（§10.3「脏区重绘」）。
+   */
+  dirty?: ScreenRect
+  /**
+   * 抗锯齿，默认 true。
+   *
+   * 做两件事：① 线段/路径用 round 连接（消除尖角处的锯齿）；
+   * ② 打开图像平滑（离屏缓存缩放 blit 时不出现硬边）。
+   */
+  antialias?: boolean
+  /**
+   * 路径平滑（二次贝塞尔穿过折线中点），默认 false。
+   *
+   * 折线是「原始采样点」，直接连线会看到折角；平滑后更像手绘曲线。
+   * 只对 `type === 'path'` 生效。
+   */
+  smoothPaths?: boolean
+  /** 覆盖世界→画布变换（离屏缓存层用） */
+  transform?: TransformOverride
 }
 
 export interface RenderStats {
-  /** 本帧绘制的元素数 */
+  /** 本帧参与渲染的元素数（脏区模式下 = 实际画了的） */
   elements: number
   /** fill/stroke 调用次数（批绘制的收益就看这个） */
   drawCalls: number
@@ -86,6 +157,10 @@ export interface RenderStats {
   byLod: Record<LodTier, number>
   /** 渲染耗时（毫秒） */
   ms: number
+  /** 是否走了脏区增量重绘 */
+  dirty: boolean
+  /** 因落在脏区之外而被跳过的元素数 */
+  skipped: number
 }
 
 const DEFAULT_STYLE = {
@@ -119,28 +194,89 @@ export class WhiteboardRenderer {
   render(scene: Scene, options: RenderOptions = {}): RenderStats {
     const started = nowMs()
     const ctx = this.ctx
-    const scale = scene.camera.scale
+    const antialias = options.antialias !== false
+
+    // 有效变换：默认跟随相机；离屏缓存层会覆盖成「离屏画布自己的原点」
+    const originX = options.transform?.originX ?? scene.camera.x
+    const originY = options.transform?.originY ?? scene.camera.y
+    const scale = options.transform?.scale ?? scene.camera.scale
+
     let drawCalls = 0
     let textCalls = 0
+    let skipped = 0
 
-    if (options.clear !== false) {
-      ctx.clearRect(0, 0, options.canvasWidth ?? Infinity, options.canvasHeight ?? Infinity)
+    // 抗锯齿：图像平滑（影响 drawImage 的缩放质量）+ 圆角连接
+    if (antialias) {
+      if ('imageSmoothingEnabled' in ctx) ctx.imageSmoothingEnabled = true
+      if ('imageSmoothingQuality' in ctx) ctx.imageSmoothingQuality = 'high'
+    }
+
+    const dirty = options.dirty
+    if (dirty) {
+      // 脏区重绘：只清这一块
+      ctx.clearRect(dirty.x, dirty.y, dirty.w, dirty.h)
+    } else {
+      if (options.clear !== false) {
+        ctx.clearRect(0, 0, options.canvasWidth ?? Infinity, options.canvasHeight ?? Infinity)
+      }
     }
     if (options.background) {
       ctx.save()
       ctx.fillStyle = options.background
-      ctx.fillRect(0, 0, options.canvasWidth ?? 0, options.canvasHeight ?? 0)
+      if (dirty) {
+        // 脏区模式：背景只补这一块，别把整屏重铺一遍
+        ctx.fillRect(dirty.x, dirty.y, dirty.w, dirty.h)
+      } else {
+        ctx.fillRect(0, 0, options.canvasWidth ?? 0, options.canvasHeight ?? 0)
+      }
       ctx.restore()
     }
 
-    // 世界坐标 → 屏幕坐标：整体平移 + 缩放一次，后续都用世界坐标画
+    // 脏区对应的世界矩形（用于筛掉不相交的元素）
+    let worldDirty: { minX: number; minY: number; maxX: number; maxY: number } | null = null
+    if (dirty) {
+      worldDirty = {
+        minX: originX + dirty.x / scale,
+        minY: originY + dirty.y / scale,
+        maxX: originX + (dirty.x + dirty.w) / scale,
+        maxY: originY + (dirty.y + dirty.h) / scale,
+      }
+    }
+
+    // 可见元素：脏区模式下按包围盒过滤
+    const visible: SceneElement[] = []
+    for (const el of scene.elements) {
+      if (worldDirty) {
+        const b = el.bounds
+        if (
+          b.maxX < worldDirty.minX ||
+          b.minX > worldDirty.maxX ||
+          b.maxY < worldDirty.minY ||
+          b.minY > worldDirty.maxY
+        ) {
+          skipped += 1
+          continue
+        }
+      }
+      visible.push(el)
+    }
+
+    // 脏区裁剪（在**画布空间**裁，随后再切世界变换）
+    if (dirty && ctx.clip) {
+      ctx.save()
+      ctx.beginPath()
+      ctx.rect(dirty.x, dirty.y, dirty.w, dirty.h)
+      ctx.clip()
+    }
+
+    // 世界坐标 → 画布坐标：整体平移 + 缩放一次，后续都用世界坐标画
     ctx.save()
-    ctx.translate(-scene.camera.x * scale, -scene.camera.y * scale)
+    ctx.translate(-originX * scale, -originY * scale)
     ctx.scale(scale, scale)
 
     // 批绘制：同样式分组，一次 fill/stroke 画一堆
     const groups = new Map<string, SceneElement[]>()
-    for (const el of scene.elements) {
+    for (const el of visible) {
       const key = styleKey(el)
       const bucket = groups.get(key)
       if (bucket) bucket.push(el)
@@ -170,6 +306,10 @@ export class WhiteboardRenderer {
       ctx.strokeStyle = style?.stroke ?? DEFAULT_STYLE.stroke
       ctx.fillStyle = style?.fill ?? DEFAULT_STYLE.fill
       ctx.lineWidth = style?.strokeWidth ?? DEFAULT_STYLE.strokeWidth
+      if (antialias) {
+        if ('lineJoin' in ctx) ctx.lineJoin = 'round'
+        if ('lineCap' in ctx) ctx.lineCap = 'round'
+      }
       if (style?.dash && ctx.setLineDash) ctx.setLineDash(style.dash)
       if (tier === 'full') {
         ctx.shadowColor = 'rgba(0,0,0,0.25)'
@@ -182,13 +322,13 @@ export class WhiteboardRenderer {
       const fillable = bucket.filter((el) => el.type !== 'line' && el.type !== 'path')
       if (fillable.length > 0) {
         ctx.beginPath()
-        for (const el of fillable) this.appendShape(el, scale)
+        for (const el of fillable) this.appendShape(el, scale, options.smoothPaths === true)
         ctx.fill()
         drawCalls += 1
       }
 
       ctx.beginPath()
-      for (const el of bucket) this.appendShape(el, scale)
+      for (const el of bucket) this.appendShape(el, scale, options.smoothPaths === true)
       ctx.stroke()
       drawCalls += 1
 
@@ -197,7 +337,7 @@ export class WhiteboardRenderer {
     }
 
     // 文字单独画（无法批）
-    for (const el of scene.elements) {
+    for (const el of visible) {
       if (el.lod !== 'full' && el.lod !== 'simple') continue
       if (!el.text) continue
       const style = el.style
@@ -215,17 +355,21 @@ export class WhiteboardRenderer {
 
     ctx.restore()
 
+    if (dirty && ctx.clip) ctx.restore()
+
     return {
-      elements: scene.elements.length,
+      elements: visible.length,
       drawCalls,
       textCalls,
       byLod: { ...scene.stats.byLod },
       ms: nowMs() - started,
+      dirty: Boolean(dirty),
+      skipped,
     }
   }
 
   /** 把元素的几何追加到当前路径（世界坐标） */
-  private appendShape(el: SceneElement, scale: number): void {
+  private appendShape(el: SceneElement, scale: number, smoothPaths: boolean): void {
     const ctx = this.ctx
     const rotated = el.rotation !== 0
     if (rotated) {
@@ -256,8 +400,21 @@ export class WhiteboardRenderer {
         const pts = el.points
         if (pts && pts.length >= 4) {
           ctx.moveTo(pts[0]!, pts[1]!)
-          for (let i = 2; i + 1 < pts.length; i += 2) {
-            ctx.lineTo(pts[i]!, pts[i + 1]!)
+          if (smoothPaths && ctx.quadraticCurveTo && pts.length >= 6) {
+            // 二次贝塞尔穿过相邻点的中点：折线被抹平成平滑曲线
+            for (let i = 2; i + 1 < pts.length; i += 2) {
+              const x0 = pts[i]!
+              const y0 = pts[i + 1]!
+              const x1 = i + 3 < pts.length ? pts[i + 2]! : x0
+              const y1 = i + 3 < pts.length ? pts[i + 3]! : y0
+              const mx = (x0 + x1) / 2
+              const my = (y0 + y1) / 2
+              ctx.quadraticCurveTo(x0, y0, mx, my)
+            }
+          } else {
+            for (let i = 2; i + 1 < pts.length; i += 2) {
+              ctx.lineTo(pts[i]!, pts[i + 1]!)
+            }
           }
         }
         break

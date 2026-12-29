@@ -29,6 +29,8 @@
     "smoke:m3": "node tools/browser/build-browser-bundle.mjs && node tools/browser/run-relay-e2e.mjs --headless",
     "smoke:m4": "node tools/smoke/m4-discovery-smoke.mjs",
     "smoke:m4b": "node tools/browser/build-browser-bundle.mjs && node tools/browser/run-m4-invite-e2e.mjs --headless",
+    "smoke:m5": "node tools/smoke/m5-render-smoke.mjs",
+    "smoke:m5b": "node tools/browser/run-render-bench.mjs --headless --url http://127.0.0.1:8787/m5render",
     "probe": "node tools/smoke/probe-exports.mjs",
     "relay": "node packages/relay/dist/index.js"
   },

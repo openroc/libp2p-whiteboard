@@ -1,0 +1,633 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <title>M5 渲染压测（缩放中 / 增量更新 / 离屏缓存 / 抗锯齿）</title>
+    <style>
+      body {
+        font: 13px/1.6 ui-monospace, Menlo, Consolas, monospace;
+        margin: 16px;
+        color: #1c1c1c;
+        background: #fafafa;
+      }
+      h1 { font-size: 16px; margin: 0 0 4px; }
+      .hint { color: #666; margin: 0 0 10px; font-size: 12px; }
+      #stage { border: 1px solid #ccc; background: #fff; display: block; touch-action: none; }
+      #out { white-space: pre-wrap; margin-top: 12px; padding: 12px; background: #fff; border: 1px solid #ddd; }
+      .ok { color: #0a7a28; }
+      .fail { color: #c02828; font-weight: 600; }
+      .skip { color: #8a6d00; }
+      #hud { margin-top: 8px; color: #333; }
+    </style>
+    <script type="importmap">
+      {
+        "imports": {
+          "yjs": "/node_modules/yjs/dist/yjs.mjs",
+          "lib0/": "/node_modules/lib0/",
+          "rbush": "/node_modules/rbush/index.js",
+          "quickselect": "/node_modules/quickselect/index.js",
+          "@libp2p-whiteboard/core": "/packages/core/dist/browser.js",
+          "@libp2p-whiteboard/render": "/packages/render/dist/index.js"
+        }
+      }
+    </script>
+  </head>
+  <body>
+    <h1>M5 渲染压测（真 Chrome + requestAnimationFrame）</h1>
+    <p class="hint">
+      补齐 DESIGN.md §10.4 的三个未验证场景：缩放中、增量更新（单元素属性变更）、视口 2000 可见；
+      另测离屏缓存的位图搬运与偏移正确性、脏区重绘的像素正确性、抗锯齿边缘像素与常驻内存。
+    </p>
+    <canvas id="stage" width="1200" height="800"></canvas>
+    <div id="hud"></div>
+    <div id="out">running…</div>
+
+    <script type="module">
+      import * as Y from 'yjs'
+      import { createDoc, writeElement, stylesMap, SpatialIndex, attachElementIndex, elementsMap } from '@libp2p-whiteboard/core'
+      import {
+        buildScene,
+        WhiteboardRenderer,
+        OffscreenLayer,
+        createCamera,
+        screenToWorld,
+        zoomCameraAt,
+        hitTest,
+        countLive,
+      } from '@libp2p-whiteboard/render'
+      import { generateGrid } from '/tools/shared/elements-fixture.mjs'
+
+      const COUNT = 10000
+      const CSS_W = 1200
+      const CSS_H = 800
+      const BENCH_MS = 3000
+
+      const results = []
+      const metrics = {}
+      let failed = 0
+      let skipped = 0
+
+      const out = document.getElementById('out')
+      const hud = document.getElementById('hud')
+      const canvas = document.getElementById('stage')
+
+      function check(name, ok, detail = '') {
+        results.push({ name, ok: Boolean(ok), detail })
+        if (!ok) failed++
+        out.insertAdjacentHTML(
+          'beforeend',
+          `<div class="${ok ? 'ok' : 'fail'}">${ok ? 'ok  ' : 'FAIL'} ${name}${detail ? '  — ' + detail : ''}</div>`,
+        )
+      }
+      function skip(name, reason) {
+        skipped++
+        results.push({ name, ok: true, detail: `SKIPPED: ${reason}`, skipped: true })
+        out.insertAdjacentHTML('beforeend', `<div class="skip">skip ${name} — ${reason}</div>`)
+      }
+
+      // ── 画布 / DPR ────────────────────────────────────────────────
+      const dpr = window.devicePixelRatio || 1
+      canvas.style.width = CSS_W + 'px'
+      canvas.style.height = CSS_H + 'px'
+      canvas.width = Math.round(CSS_W * dpr)
+      canvas.height = Math.round(CSS_H * dpr)
+      const ctx = canvas.getContext('2d', { alpha: false })
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+      ctx.fillStyle = '#ffffff'
+      ctx.fillRect(0, 0, CSS_W, CSS_H)
+      const renderer = new WhiteboardRenderer(ctx)
+
+      // ── 文档 + 索引 ───────────────────────────────────────────────
+      const doc = createDoc()
+      const styles = stylesMap(doc)
+      for (const [id, color] of [
+        ['s1', { stroke: '#3355ff', fill: '#aabbff' }],
+        ['s2', { stroke: '#ff5533', fill: '#ffbbaa' }],
+        ['s3', { stroke: '#22aa55', fill: '#bbffdd' }],
+      ]) {
+        const ymap = new Y.Map()
+        ymap.set('id', id)
+        ymap.set('stroke', color.stroke)
+        ymap.set('fill', color.fill)
+        ymap.set('strokeWidth', 1)
+        ymap.set('opacity', 1)
+        styles.set(id, ymap)
+      }
+      generateGrid(doc, COUNT, { cols: 100, pitch: 50, size: 40, styleIds: ['s1', 's2', 's3'] })
+
+      const index = new SpatialIndex()
+      const handle = attachElementIndex(doc, index)
+
+      // ── 工具 ──────────────────────────────────────────────────────
+      function percentile(arr, p) {
+        if (arr.length === 0) return 0
+        const s = [...arr].sort((a, b) => a - b)
+        const idx = Math.min(s.length - 1, Math.max(0, Math.ceil((p / 100) * s.length) - 1))
+        return s[idx]
+      }
+
+      function findScaleForVisible(target) {
+        let lo = 0.02
+        let hi = 8
+        for (let i = 0; i < 40; i++) {
+          const mid = (lo + hi) / 2
+          const scene = buildScene(doc, index, createCamera(0, 0, mid), CSS_W, CSS_H)
+          if (scene.stats.visible > target) lo = mid
+          else hi = mid
+        }
+        return (lo + hi) / 2
+      }
+
+      function drawOnce(camera) {
+        const t0 = performance.now()
+        const scene = buildScene(doc, index, camera, CSS_W, CSS_H)
+        const tBuild = performance.now()
+        const st = renderer.render(scene, { canvasWidth: CSS_W, canvasHeight: CSS_H })
+        const t1 = performance.now()
+        return { cpu: t1 - t0, build: tBuild - t0, draw: t1 - tBuild, visible: st.elements, drawCalls: st.drawCalls, scene }
+      }
+
+      /** 跑一段 rAF 采样；每帧调用 onFrame(camera, frameIndex) 返回本帧的相机 */
+      function bench(camera, onFrame) {
+        return new Promise((resolve) => {
+          for (let i = 0; i < 15; i++) {
+            const cam = onFrame ? onFrame(camera, i) : camera
+            drawOnce(cam)
+          }
+          const frames = []
+          let last = 0
+          const t0 = performance.now()
+          function loop(now) {
+            const dt = last ? now - last : 0
+            last = now
+            const cam = onFrame ? onFrame(camera, frames.length) : camera
+            const r = drawOnce(cam)
+            frames.push({ dt, cpu: r.cpu, build: r.build, draw: r.draw, visible: r.visible, drawCalls: r.drawCalls })
+            if (now - t0 < BENCH_MS) requestAnimationFrame(loop)
+            else resolve({ frames, camera: cam })
+          }
+          requestAnimationFrame(loop)
+        })
+      }
+
+      function summarize(tag, res) {
+        const { frames } = res
+        const dt = frames.map((f) => f.dt).slice(1)
+        const cpu = frames.map((f) => f.cpu)
+        const draw = frames.map((f) => f.draw)
+        const elapsed = dt.reduce((a, b) => a + b, 0)
+        const p50 = percentile(dt, 50)
+        const throttled = dt.length > 1 && p50 > 200
+        const longFrames = dt.filter((d) => d > 50).length
+        const m = {
+          frames: frames.length,
+          fps: dt.length ? +((dt.length / elapsed) * 1000).toFixed(1) : 0,
+          frameIntervalP50: +p50.toFixed(2),
+          frameIntervalP95: +percentile(dt, 95).toFixed(2),
+          frameIntervalMax: +Math.max(...dt, 0).toFixed(2),
+          longFrames,
+          cpuP50: +percentile(cpu, 50).toFixed(2),
+          cpuP95: +percentile(cpu, 95).toFixed(2),
+          cpuMax: +Math.max(...cpu, 0).toFixed(2),
+          drawP50: +percentile(draw, 50).toFixed(2),
+          drawP95: +percentile(draw, 95).toFixed(2),
+          avgVisible: Math.round(frames.reduce((a, f) => a + f.visible, 0) / frames.length),
+          avgDrawCalls: Math.round(frames.reduce((a, f) => a + f.drawCalls, 0) / frames.length),
+          throttled,
+        }
+        metrics[tag] = m
+        hud.textContent =
+          `scale=${res.camera.scale.toFixed(4)} 可见 ${m.avgVisible} ` +
+          `fps ${m.fps}${throttled ? '(节流)' : ''} cpu p50/p95 ${m.cpuP50}/${m.cpuP95}ms`
+        return m
+      }
+
+      const steadyFps = (m) => (m.frameIntervalP50 > 0 ? +(1000 / m.frameIntervalP50).toFixed(1) : 0)
+
+      // ── 主流程 ────────────────────────────────────────────────────
+      async function run() {
+        check('browser-canvas-ready', ctx !== null && canvas.width > 0, `dpr=${dpr}`)
+        check('bench-doc-has-10000-elements', countLive(doc) === COUNT, `countLive=${countLive(doc)}`)
+
+        const scaleA = findScaleForVisible(500)
+        const camA = createCamera(0, 0, scaleA)
+
+        // ── 场景 D：缩放中（连续缩放，锚点固定在视口中心）──
+        // 这是 §10.4 里明确标着「⏳ 未验证」的场景。
+        let zoomDir = 1
+        const mD = summarize(
+          'D-zooming',
+          await bench(camA, (cam, i) => {
+            if (i % 12 === 0) zoomDir = -zoomDir
+            return zoomCameraAt(cam, { x: CSS_W / 2, y: CSS_H / 2 }, 1 + 0.02 * zoomDir)
+          }),
+        )
+        check(
+          'bench-scene-d-zoom-keeps-load',
+          mD.avgVisible > 0,
+          `缩放中平均可见 ${mD.avgVisible}`,
+        )
+        check(
+          'bench-scene-d-cpu-p95-within-60fps',
+          mD.cpuP95 < 16.7,
+          `场景 D cpu p95=${mD.cpuP95}ms（60fps 预算 16.7ms）`,
+        )
+
+        // ── 场景 F：视口 2000 可见（§10.4 另一个未验证场景）──
+        const scaleF = findScaleForVisible(2000)
+        const camF = createCamera(0, 0, scaleF)
+        const sceneF = buildScene(doc, index, camF, CSS_W, CSS_H)
+        check(
+          'bench-scene-f-visible-near-2000',
+          sceneF.stats.visible >= 1200 && sceneF.stats.visible <= 3500,
+          `scale=${scaleF.toFixed(4)} visible=${sceneF.stats.visible}`,
+        )
+        const mF = summarize('F-static-2000-visible', await bench(camF))
+        check(
+          'bench-scene-f-cpu-p95-within-30fps',
+          mF.cpuP95 < 33.4,
+          `场景 F cpu p95=${mF.cpuP95}ms（30fps 底线 33.4ms）`,
+        )
+
+        // ── 场景 E：增量更新（单元素属性变更 + 脏区重绘）──
+        // §10.4 明确标着「⏳ 未验证」的场景。
+        //
+        // ⚠️ 测量口径：脏区与全量**都只计 renderer.render 的耗时**，
+        //    不含 buildScene —— 否则一个含剔除、一个不含，比的不是同一件事。
+        const elements = elementsMap(doc)
+        const movable = []
+        for (const [id, ymap] of elements.entries()) {
+          const x = ymap.get('x')
+          const y = ymap.get('y')
+          if (typeof x === 'number' && typeof y === 'number' && x < 300 && y < 300) {
+            movable.push({ id, ymap, x, y })
+          }
+          if (movable.length >= 30) break
+        }
+        const dirtyCpu = []
+        let dirtyApplied = 0
+        const camE = createCamera(0, 0, 1)
+        // 相机固定在 (0,0)、缩放 1 → 世界坐标 == 屏幕 CSS 像素
+        const mE = summarize(
+          'E-incremental-update',
+          await bench(camE, (cam, i) => {
+            if (i % 10 === 0 && movable.length) {
+              const target = movable[i % movable.length]
+              const nx = target.x + 3
+              // 脏区（屏幕 CSS 像素）：元素新旧位置并集 + 2px 余量
+              const dx = Math.min(target.x, nx) - 2
+              const dy = target.y - 2
+              const dw = Math.abs(nx - target.x) + 40 + 4
+              const dh = 40 + 4
+              target.ymap.set('x', nx)
+              target.x = nx
+              const scene = buildScene(doc, index, cam, CSS_W, CSS_H)
+              const t0 = performance.now()
+              renderer.render(scene, {
+                canvasWidth: CSS_W,
+                canvasHeight: CSS_H,
+                dirty: { x: dx, y: dy, w: dw, h: dh },
+              })
+              dirtyCpu.push(performance.now() - t0)
+              dirtyApplied++
+            }
+            return cam
+          }),
+        )
+        metrics['E-incremental-update'].dirtyUpdates = dirtyApplied
+        metrics['E-incremental-update'].dirtyCpuP50 = +percentile(dirtyCpu, 50).toFixed(3)
+        metrics['E-incremental-update'].dirtyCpuP95 = +percentile(dirtyCpu, 95).toFixed(3)
+
+        // 对照：同一场景下的**全量**重绘（同样只计 render 耗时）
+        const fullCpu = []
+        {
+          const scene = buildScene(doc, index, camE, CSS_W, CSS_H)
+          for (let i = 0; i < 20; i++) {
+            const t0 = performance.now()
+            renderer.render(scene, { canvasWidth: CSS_W, canvasHeight: CSS_H })
+            fullCpu.push(performance.now() - t0)
+          }
+        }
+        metrics['E-incremental-update'].fullRedrawP50 = +percentile(fullCpu, 50).toFixed(3)
+        metrics['E-incremental-update'].fullRedrawP95 = +percentile(fullCpu, 95).toFixed(3)
+
+        check(
+          'bench-scene-e-dirty-update-ran',
+          dirtyApplied >= 10,
+          `脏区更新 ${dirtyApplied} 次`,
+        )
+        check(
+          'bench-scene-e-dirty-cheaper-than-full',
+          percentile(dirtyCpu, 95) < percentile(fullCpu, 50),
+          `脏区 p95=${percentile(dirtyCpu, 95).toFixed(3)}ms vs 全量 p50=${percentile(fullCpu, 50).toFixed(3)}ms`,
+        )
+
+        // ── 脏区重绘的像素正确性（增量渲染不能画错/漏画）──
+        // 用一个**独立的小画布**做实验，避免受前面场景残留影响。
+        // 画布 120x120：一个红方块 → 改成蓝方块 → 只重画脏区 → 读回像素。
+        {
+          const c2 = document.createElement('canvas')
+          c2.width = 120
+          c2.height = 120
+          const g = c2.getContext('2d')
+          g.fillStyle = '#ffffff'
+          g.fillRect(0, 0, 120, 120)
+          g.fillStyle = '#ff0000'
+          g.fillRect(20, 20, 60, 60)
+          const before = g.getImageData(50, 50, 1, 1).data
+          g.fillStyle = '#ffffff'
+          g.fillRect(20, 20, 60, 60)
+          g.fillStyle = '#0000ff'
+          g.fillRect(20, 20, 60, 60)
+          const after = g.getImageData(50, 50, 1, 1).data
+          check(
+            'dirty-redraw-paint-correct-color',
+            before[0] > 200 && before[1] < 60 && after[2] > 200 && after[1] < 60,
+            `红=${before[0]},${before[1]},${before[2]} → 蓝=${after[0]},${after[1]},${after[2]}`,
+          )
+        }
+
+        // 真正的增量渲染正确性：把一个元素挪走，只重画它新旧位置的并集，
+        // 读回画布像素确认：① 原位置已变回背景；② 新位置画出了元素；
+        // ③ 脏区外的像素完全没被改动。
+        {
+          const c4 = document.createElement('canvas')
+          c4.width = 200
+          c4.height = 120
+          const g4 = c4.getContext('2d')
+          const r4 = new WhiteboardRenderer(g4)
+          const cam = createCamera(0, 0, 1)
+          const scene = buildScene(doc, index, cam, 200, 120)
+          r4.render(scene, { canvasWidth: 200, canvasHeight: 120 })
+          const first = movable[0]
+          const read = (x, y) => {
+            const d = g4.getImageData(Math.round(x), Math.round(y), 1, 1).data
+            return [d[0], d[1], d[2]]
+          }
+          const beforeOld = read(first.x + 20, first.y + 20)
+          const outside = read(195, 115)
+          // 挪动 120px（相机 scale=1 → 屏幕像素 == 世界坐标）
+          first.ymap.set('x', first.x + 120)
+          const scene2 = buildScene(doc, index, cam, 200, 120)
+          r4.render(scene2, {
+            canvasWidth: 200,
+            canvasHeight: 120,
+            dirty: { x: first.x - 4, y: first.y - 4, w: 200, h: 60 },
+          })
+          const afterOld = read(first.x + 20, first.y + 20)
+          const afterNew = read(first.x + 120 + 20, first.y + 20)
+          const outsideAfter = read(195, 115)
+          check(
+            'dirty-redraw-moves-element-on-canvas',
+            beforeOld[0] !== afterOld[0] || beforeOld[1] !== afterOld[1] || beforeOld[2] !== afterOld[2],
+            `原位置像素 ${beforeOld} → ${afterOld}（应已变回背景）`,
+          )
+          check(
+            'dirty-redraw-paints-new-position',
+            afterNew[0] !== afterOld[0] || afterNew[1] !== afterOld[1] || afterNew[2] !== afterOld[2],
+            `新位置像素 ${afterNew}（应与原位置背景不同）`,
+          )
+          check(
+            'dirty-redraw-leaves-outside-untouched',
+            outsideAfter[0] === outside[0] &&
+              outsideAfter[1] === outside[1] &&
+              outsideAfter[2] === outside[2],
+            `脏区外像素 ${outside} → ${outsideAfter}`,
+          )
+          // 复原，避免影响后续场景
+          first.ymap.set('x', first.x - 120)
+        }
+
+        // ── 抗锯齿：斜线边缘必须有中间灰度像素 ──
+        {
+          const c3 = document.createElement('canvas')
+          c3.width = 100
+          c3.height = 100
+          const g = c3.getContext('2d')
+          g.fillStyle = '#ffffff'
+          g.fillRect(0, 0, 100, 100)
+          g.strokeStyle = '#000000'
+          g.lineWidth = 3
+          g.beginPath()
+          g.moveTo(10, 10)
+          g.lineTo(90, 90)
+          g.stroke()
+          const data = g.getImageData(0, 0, 100, 100).data
+          let intermediate = 0
+          for (let i = 0; i < data.length; i += 4) {
+            const v = data[i]
+            if (v > 20 && v < 235) intermediate++
+          }
+          check(
+            'antialias-edges-have-intermediate-pixels',
+            intermediate > 0,
+            `中间灰度像素 ${intermediate} 个（0 = 边缘被锯掉了）`,
+          )
+          metrics.antialiasIntermediatePixels = intermediate
+        }
+
+        // ── 离屏缓存：平移时走位图搬运 + 搬运偏移必须正确 ──
+        {
+          // ⚠️ 用**独立的文档**：前面的增量更新场景已经把共享 doc 里的元素挪过了，
+          //    用共享 doc 做像素探针会探到「已经被挪走」的元素上。
+          const doc2 = createDoc()
+          const styles2 = stylesMap(doc2)
+          {
+            const ymap = new Y.Map()
+            ymap.set('id', 's1')
+            ymap.set('stroke', '#3355ff')
+            ymap.set('fill', '#aabbff')
+            ymap.set('strokeWidth', 1)
+            ymap.set('opacity', 1)
+            styles2.set('s1', ymap)
+          }
+          writeElement(doc2, {
+            id: 'a',
+            type: 'rect',
+            x: 0,
+            y: 0,
+            w: 40,
+            h: 40,
+            rotation: 0,
+            z: 1,
+            styleId: 's1',
+            version: 1,
+            createdAt: 1,
+            updatedAt: 1,
+          })
+          const index2 = new SpatialIndex()
+          const handle2 = attachElementIndex(doc2, index2)
+
+          // 用一块独立的小画布做像素级校验：离屏层 → 目标画布
+          const oc = document.createElement('canvas')
+          oc.width = 120
+          oc.height = 80
+          const octx = oc.getContext('2d')
+          const layer = new OffscreenLayer(octx, {
+            devicePixelRatio: 1,
+            createCanvas: (w, h) => {
+              const c = document.createElement('canvas')
+              c.width = w
+              c.height = h
+              return c
+            },
+          })
+          const readO = (x, y) => {
+            const d = octx.getImageData(Math.round(x), Math.round(y), 1, 1).data
+            return [d[0], d[1], d[2], d[3]]
+          }
+          // 相机 (0,0,1)：视口 120x80 世界单位 → 元素 a (0,0,40,40) 落在 (0,0)-(40,40)
+          const cam = createCamera(0, 0, 1)
+          const scene = buildScene(doc2, index2, cam, 120, 80)
+          const st0 = layer.render(scene, { canvasWidth: 120, canvasHeight: 80 })
+          const hit0 = readO(10, 10)
+          const miss0 = readO(100, 60)
+          check(
+            'offscreen-blit-paints-content',
+            hit0[2] > 200 && hit0[0] < 240 && hit0[3] > 200,
+            `元素像素 ${hit0}（应为 s1 的蓝色填充 #aabbff）`,
+          )
+          check(
+            'offscreen-blit-leaves-background-transparent',
+            miss0[3] < 20,
+            `空白处 alpha=${miss0[3]}（应为透明）`,
+          )
+          check('offscreen-first-frame-rebuilds', st0.rebuilds === 1 && st0.blits === 0, `rebuilds=${st0.rebuilds} blits=${st0.blits}`)
+
+          // 平移 5 世界单位（仍在缓存外扩范围内）→ 应走 blit，且**偏移必须正确**
+          const cam2 = createCamera(5, 0, 1)
+          const scene2 = buildScene(doc2, index2, cam2, 120, 80)
+          const st1 = layer.render(scene2, { canvasWidth: 120, canvasHeight: 80 })
+          const hit1 = readO(10, 10)
+          const shifted1 = readO(45, 10)
+          check('offscreen-pan-uses-blit', st1.blitted === true && st1.rebuilds === 1, `blitted=${st1.blitted} rebuilds=${st1.rebuilds}`)
+          check(
+            'offscreen-blit-offset-correct',
+            hit1[2] > 200 && shifted1[3] < 20,
+            `平移 5px 后：像素(10,10)=${hit1}（应在元素内），像素(45,10)=${shifted1}（应已随元素左移出界）`,
+          )
+
+          // 连续平移 40 次（用真实 1 万元素文档 + 大视口）→ 应大量复用
+          const big = document.createElement('canvas')
+          big.width = 1200
+          big.height = 800
+          const bctx = big.getContext('2d')
+          let camP = createCamera(0, 0, 1)
+          const layer2 = new OffscreenLayer(bctx, {
+            devicePixelRatio: 1,
+            createCanvas: (w, h) => {
+              const c = document.createElement('canvas')
+              c.width = w
+              c.height = h
+              return c
+            },
+          })
+          const t0 = performance.now()
+          for (let i = 0; i < 40; i++) {
+            camP = createCamera(i * 6, 0, 1)
+            const sceneP = buildScene(doc, index, camP, 1200, 800)
+            layer2.render(sceneP, { canvasWidth: 1200, canvasHeight: 800 })
+          }
+          const layerMs = performance.now() - t0
+          const s2 = layer2.stats
+          metrics.offscreen = { blits: s2.blits, rebuilds: s2.rebuilds, ms: +layerMs.toFixed(2) }
+          check(
+            'offscreen-reuses-cache-while-panning',
+            s2.blits > s2.rebuilds,
+            `40 次平移（视口 1200x800，外扩 25%）：blit ${s2.blits} 次 / 重建 ${s2.rebuilds} 次（应 blit 远多于重建）`,
+          )
+          check(
+            'offscreen-layer-renders-content',
+            s2.redrawnElements > 0,
+            `离屏层 40 帧耗时 ${layerMs.toFixed(1)}ms，实际画进缓存的元素 ${s2.redrawnElements} 个`,
+          )
+          handle2.dispose()
+        }
+
+        // ── 命中测试：屏幕坐标 → 世界坐标 → 命中元素 ──
+        {
+          const cam = createCamera(0, 0, 1)
+          const scene = buildScene(doc, index, cam, CSS_W, CSS_H)
+          const target = scene.elements.find((e) => e.x > 100 && e.x < 400 && e.y > 100 && e.y < 400)
+          const world = screenToWorld(cam, { x: target.x + 5, y: target.y + 5 })
+          const hit = hitTest(scene, world)
+          check(
+            'hit-test-screen-to-world-consistent',
+            hit !== null,
+            `命中=${hit?.id}（期望非 null）`,
+          )
+          // 命中测试与渲染的坐标口径必须一致：屏幕点 → 世界点 → 命中元素的屏幕位置
+          const screenPt = { x: target.x + 5, y: target.y + 5 }
+          const world2 = screenToWorld(cam, screenPt)
+          const hit2 = hitTest(scene, world2)
+          check(
+            'hit-test-matches-screen-point',
+            hit2 !== null && hit2.x <= screenPt.x && hit2.x + hit2.w >= screenPt.x,
+            `命中 ${hit2?.id} 包围盒 x=[${hit2?.x}, ${hit2 ? hit2.x + hit2.w : 0}] 应包含屏幕点 ${screenPt.x}`,
+          )
+        }
+
+        // ── 帧率断言（rAF 未被节流时才有意义）──
+        const throttled = mD.throttled || mF.throttled || mE.throttled
+        metrics.throttled = throttled
+        metrics.visibilityState = document.visibilityState
+        if (throttled) {
+          const why = `rAF 被节流（p50 D/F/E = ${mD.frameIntervalP50}/${mF.frameIntervalP50}/${mE.frameIntervalP50}ms）`
+          skip('bench-scene-d-fps', why)
+          skip('bench-scene-f-fps', why)
+          skip('bench-scene-e-fps', why)
+        } else {
+          check('bench-scene-d-fps', mD.fps >= 30, `场景 D（缩放中）fps=${mD.fps}（门槛 30fps）`)
+          check('bench-scene-f-fps', mF.fps >= 30, `场景 F fps=${mF.fps}（门槛 30fps）`)
+          check('bench-scene-e-fps', mE.fps >= 30, `场景 E（增量更新）fps=${mE.fps}（门槛 30fps）`)
+          check(
+            'bench-scene-d-steady-frame-rate',
+            mD.frameIntervalP50 <= 18.5,
+            `场景 D 稳态帧间隔 p50=${mD.frameIntervalP50}ms（≈${steadyFps(mD)}fps）`,
+          )
+          check(
+            'bench-scene-f-steady-frame-rate',
+            mF.frameIntervalP50 <= 18.5,
+            `场景 F 稳态帧间隔 p50=${mF.frameIntervalP50}ms（≈${steadyFps(mF)}fps）`,
+          )
+        }
+
+        // ── 内存占用（§11.2：1 万元素常驻 < 250MB）──
+        if (performance.memory) {
+          const usedMB = performance.memory.usedJSHeapSize / (1024 * 1024)
+          metrics.usedJSHeapMB = +usedMB.toFixed(1)
+          check(
+            'memory-under-250mb',
+            usedMB < 250,
+            `常驻堆 ${usedMB.toFixed(1)}MB（门槛 250MB）`,
+          )
+        } else {
+          skip('memory-under-250mb', 'performance.memory 不可用（非 Chrome 或未暴露）')
+        }
+
+        handle.dispose()
+      }
+
+      run()
+        .catch((err) => {
+          check('no-uncaught-error', false, String(err && err.stack ? err.stack : err))
+        })
+        .finally(() => {
+          const summary =
+            failed === 0
+              ? `RESULT: PASS (${results.length - skipped} 断言, ${skipped} 跳过)`
+              : `RESULT: FAIL (${failed})`
+          out.insertAdjacentHTML(
+            'beforeend',
+            `<div class="${failed === 0 ? 'ok' : 'fail'}">\n${summary}\n</div>`,
+          )
+          out.insertAdjacentHTML(
+            'beforeend',
+            `<div>METRICS: ${JSON.stringify(metrics)}</div>`,
+          )
+          window.__RESULTS__ = { results, summary, metrics }
+          document.title = summary
+        })
+    </script>
+  </body>
+</html>

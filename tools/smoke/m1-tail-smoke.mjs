@@ -22,6 +22,7 @@ import {
   SpatialIndex,
   attachElementIndex,
   collectSpatialEntries,
+  rotatedAABB,
 } from '@libp2p-whiteboard/core'
 import { openSqlitePersistence, MemoryPersistence } from '@libp2p-whiteboard/app'
 
@@ -374,10 +375,83 @@ async function compactionKeepsSemantics() {
 }
 
 // ─────────────────────────────────────────────────────────────────
+// 第 2.5 组：旋转元素的包围盒（M2 渲染层的前置依赖）
+//
+// 问题：Element 有 rotation 字段，但索引若只按 x/y/w/h 建盒，
+//       旋转过的元素可能「已在视口内、原始矩形却在视口外」→ 被剔除 → 漏画。
+// ─────────────────────────────────────────────────────────────────
+function rotatedBounds() {
+  // 未旋转：包围盒应等于原矩形
+  const plain = rotatedAABB({ x: 10, y: 20, w: 30, h: 40 }, 0)
+  check(
+    'geometry-plain-aabb',
+    plain.minX === 10 && plain.minY === 20 && plain.maxX === 40 && plain.maxY === 60,
+    `min(${plain.minX},${plain.minY}) max(${plain.maxX},${plain.maxY})`,
+  )
+
+  // 旋转 90°（绕中心）：30×40 的矩形变成 40×30
+  const quarter = rotatedAABB({ x: 0, y: 0, w: 30, h: 40 }, Math.PI / 2)
+  check(
+    'geometry-90deg-aabb-swaps-sides',
+    Math.abs(quarter.maxX - quarter.minX - 40) < 1e-9 &&
+      Math.abs(quarter.maxY - quarter.minY - 30) < 1e-9,
+    `宽=${(quarter.maxX - quarter.minX).toFixed(3)} 高=${(quarter.maxY - quarter.minY).toFixed(3)}（期望 40×30）`,
+  )
+
+  // 旋转后的包围盒必须**包住**原矩形（只增不减，绝不漏画）
+  const angle = Math.PI / 6
+  const rot = rotatedAABB({ x: 10, y: 20, w: 30, h: 40 }, angle)
+  check(
+    'geometry-rotated-aabb-encloses-original',
+    rot.minX <= 10 + 1e-9 &&
+      rot.minY <= 20 + 1e-9 &&
+      rot.maxX >= 40 - 1e-9 &&
+      rot.maxY >= 60 - 1e-9,
+    `rot(min(${rot.minX.toFixed(2)},${rot.minY.toFixed(2)}) max(${rot.maxX.toFixed(2)},${rot.maxY.toFixed(2)}))`,
+  )
+
+  // 负 w/h（用户拖反了）也要能规整
+  const flipped = rotatedAABB({ x: 40, y: 60, w: -30, h: -40 }, 0)
+  check(
+    'geometry-negative-size-normalized',
+    flipped.minX === 10 && flipped.minY === 20 && flipped.maxX === 40 && flipped.maxY === 60,
+    `min(${flipped.minX},${flipped.minY}) max(${flipped.maxX},${flipped.maxY})`,
+  )
+
+  // 索引侧：旋转元素必须能被视口查到（漏画回归守卫）
+  const doc = createDoc()
+  const index = new SpatialIndex()
+  const handle = attachElementIndex(doc, index)
+  // 元素本体在 (0,0)-(10,10)，绕中心旋转 45° 后 AABB 外扩到 (-2.07,-2.07)-(12.07,12.07)。
+  // 取一个「只在旋转后才够得着」的角落视口 x/y ∈ [-2.5,-0.5]。
+  writeElement(doc, el('r1', { x: 0, y: 0, w: 10, h: 10, rotation: Math.PI / 4 }))
+  const nearCorner = index.search({ x: -2.5, y: -2.5, w: 2, h: 2 })
+  check(
+    'element-index-uses-rotated-bounds',
+    nearCorner.some((i) => i.id === 'r1'),
+    `旋转后角部命中 ${nearCorner.map((i) => i.id).join('|') || '无'}`,
+  )
+  // 未旋转时同一视口不该命中（说明上面确实是因为旋转外扩，而不是视口本身覆盖了本体）
+  const doc2 = createDoc()
+  const index2 = new SpatialIndex()
+  const handle2 = attachElementIndex(doc2, index2)
+  writeElement(doc2, el('r2', { x: 0, y: 0, w: 10, h: 10, rotation: 0 }))
+  const noRot = index2.search({ x: -2.5, y: -2.5, w: 2, h: 2 })
+  check(
+    'element-index-unrotated-not-at-corner',
+    !noRot.some((i) => i.id === 'r2'),
+    `未旋转命中 ${noRot.map((i) => i.id).join('|') || '无'}`,
+  )
+  handle.dispose()
+  handle2.dispose()
+}
+
+// ─────────────────────────────────────────────────────────────────
 async function main() {
   spatialIndexCorrectness()
   spatialIndexPerformance()
   elementIndexWiring()
+  rotatedBounds()
   await sqliteCompaction()
   await memoryCompaction()
   await compactionKeepsSemantics()

@@ -128,6 +128,32 @@ export function writeElement(doc: Y.Doc, element: Element): void {
   })
 }
 
+/** 读取一个样式子 map */
+export function readStyle(ymap: Y.Map<unknown>): Style | null {
+  const id = ymap.get('id')
+  if (typeof id !== 'string') return null
+  return {
+    id,
+    stroke: (ymap.get('stroke') as string) ?? '#000000',
+    fill: (ymap.get('fill') as string) ?? 'transparent',
+    strokeWidth: (ymap.get('strokeWidth') as number) ?? 1,
+    opacity: (ymap.get('opacity') as number) ?? 1,
+    ...(ymap.get('fontSize') !== undefined ? { fontSize: ymap.get('fontSize') as number } : {}),
+    ...(ymap.get('fontFamily') !== undefined
+      ? { fontFamily: ymap.get('fontFamily') as string }
+      : {}),
+    ...(ymap.get('dash') !== undefined ? { dash: ymap.get('dash') as number[] } : {}),
+  }
+}
+
+/** 按 styleId 取样式；找不到返回 null（渲染层应回退到默认样式） */
+export function styleOf(doc: Y.Doc, styleId: string): Style | null {
+  if (!styleId) return null
+  const ymap = stylesMap(doc).get(styleId)
+  if (!ymap) return null
+  return readStyle(ymap)
+}
+
 /** 读取元素（不含 points / text 的内部结构） */
 export function readElement(ymap: Y.Map<unknown>): Element | null {
   const id = ymap.get('id')

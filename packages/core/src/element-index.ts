@@ -14,6 +14,7 @@
 import * as Y from 'yjs'
 import { elementsMap, readElement } from './schema.js'
 import { SpatialIndex, type Rect } from './spatial-index.js'
+import { boxToRect, elementBounds } from './geometry.js'
 
 export interface ElementIndexHandle {
   /** 当前索引中的元素数 */
@@ -52,7 +53,9 @@ export function attachElementIndex(doc: Y.Doc, index: SpatialIndex): ElementInde
     }
     index.upsert(
       id,
-      { x: element.x, y: element.y, w: element.w, h: element.h },
+      // ⚠️ 必须用**含旋转**的包围盒：只按 x/y/w/h 建盒的话，
+      // 旋转过的元素可能「已经在视口里、但原始矩形还在视口外」→ 被剔除 → 漏画。
+      boxToRect(elementBounds(element)),
       element.z,
     )
   }
@@ -106,7 +109,7 @@ export function collectSpatialEntries(doc: Y.Doc): { id: string; rect: Rect; z: 
     if (!element || element.deleted) continue
     out.push({
       id,
-      rect: { x: element.x, y: element.y, w: element.w, h: element.h },
+      rect: boxToRect(elementBounds(element)),
       z: element.z,
     })
   }

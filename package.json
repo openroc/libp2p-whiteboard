@@ -22,6 +22,7 @@
     "smoke:m1": "node tools/smoke/m1-smoke.mjs",
     "smoke:m1b": "node tools/smoke/m1-hardening-smoke.mjs",
     "smoke:m1c": "node tools/smoke/m1-tail-smoke.mjs",
+    "smoke:m2": "node tools/smoke/m2-smoke.mjs",
     "probe": "node tools/smoke/probe-exports.mjs",
     "relay": "node packages/relay/dist/index.js"
   },

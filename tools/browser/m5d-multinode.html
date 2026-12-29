@@ -1,0 +1,262 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>M5 第三轮：浏览器侧多节点（撤销隔离 + 成员互见）</title>
+<style>
+  body { font: 13px/1.6 ui-monospace, Consolas, monospace; margin: 16px; background: #111; color: #ddd; }
+  h1 { font-size: 15px; }
+  li { list-style: none; }
+  .ok { color: #6f6; } .fail { color: #f66; }
+  pre { white-space: pre-wrap; word-break: break-all; }
+</style>
+</head>
+<body>
+<h1>M5 第三轮 · 浏览器侧节点</h1>
+<ul id="out"></ul>
+<pre id="detail">connecting…</pre>
+<script type="module">
+/**
+ * 浏览器侧多节点页面（M5 第三轮）。
+ *
+ * 与 M4 的 invite-e2e.html 的差别：这次页面**不自己跑完整个场景**，
+ * 而是把控制权交给 Node 侧的 runner（通过 window.__WBAPI__），
+ * 因为要验证的是「浏览器节点 ↔ 原生节点」**双向**的撤销隔离，
+ * 两侧动作必须严格交错（谁先写、谁后撤销），各自跑各的场景对不上账。
+ *
+ * ⚠️ 关键约束：所有 yjs 相关代码必须来自**同一个 bundle**
+ *    （/tools/browser/dist/wb-app.js）。如果页面再 import 一份
+ *    /packages/core/dist/browser.js，就会出现两份 yjs 实例，
+ *    Provider 的 doc 与撤销栈的 doc 不属于同一个类，撤销会静默失效。
+ */
+import {
+  createBrowserNode,
+  Libp2pYjsProvider,
+  createDoc,
+  elementsMap,
+  writeElement,
+  readElement,
+  Awareness,
+  multiaddr,
+  deriveRoomMaterial,
+  base64UrlDecode,
+  createUndoController,
+  LOCAL_ORIGIN,
+  readMembers,
+  setLocalMember,
+  applyElementPatches,
+} from '/tools/browser/dist/wb-app.js'
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+
+const state = {
+  phase: 'boot',
+  error: null,
+  node: null,
+  doc: null,
+  awareness: null,
+  provider: null,
+  undo: null,
+  material: null,
+  roomPeer: null,
+}
+
+const log = (name, ok, detail) => {
+  const li = document.createElement('li')
+  li.className = ok ? 'ok' : 'fail'
+  li.textContent = `[${ok ? ' ok ' : 'FAIL'}] ${name}${detail ? '  — ' + detail : ''}`
+  document.getElementById('out').appendChild(li)
+}
+
+function snapshot() {
+  const { doc, awareness, undo, provider } = state
+  const elements = {}
+  if (doc) {
+    for (const [id, ymap] of elementsMap(doc).entries()) {
+      const el = readElement(ymap)
+      if (!el) continue
+      elements[id] = { x: el.x, y: el.y, w: el.w, h: el.h, version: el.version, deleted: !!el.deleted }
+    }
+  }
+  const members = awareness
+    ? readMembers(awareness, { localClientId: awareness.clientID }).map((m) => ({
+        clientId: m.clientId,
+        name: m.name,
+        color: m.color,
+        isLocal: m.isLocal,
+        cursor: m.cursor,
+        selection: m.selection,
+      }))
+    : []
+  return {
+    phase: state.phase,
+    error: state.error,
+    peerId: state.node ? state.node.peerId.toString() : null,
+    localClientId: awareness ? awareness.clientID : null,
+    undoDepth: undo ? undo.undoDepth() : -1,
+    redoDepth: undo ? undo.redoDepth() : -1,
+    canUndo: undo ? undo.canUndo() : false,
+    canRedo: undo ? undo.canRedo() : false,
+    elements,
+    members,
+    topic: state.material ? state.material.topic : null,
+    metrics: provider
+      ? {
+          appliedUpdates: provider.metrics.appliedUpdates,
+          peerSyncs: provider.metrics.peerSyncs,
+          publishErrors: provider.metrics.publishErrors,
+          awarenessExchanges: provider.metrics.awarenessExchanges,
+          rejected: provider.metrics.rejected,
+        }
+      : null,
+  }
+}
+
+window.__WBAPI__ = {
+  snapshot,
+  /** 浏览器本地写一个元素（带 LOCAL_ORIGIN → 进本地撤销栈） */
+  writeLocal(id, x, y) {
+    const { doc } = state
+    writeElement(
+      doc,
+      {
+        id, type: 'rect', x, y, w: 120, h: 80,
+        rotation: 0, z: 1, styleId: 's1', version: 1,
+        createdAt: Date.now(), updatedAt: Date.now(),
+      },
+      LOCAL_ORIGIN,
+    )
+    return snapshot()
+  },
+  /** 浏览器本地移动一个已有元素（走 app/editor.ts 的补丁通道） */
+  moveLocal(id, x, y) {
+    const { doc } = state
+    const ymap = elementsMap(doc).get(id)
+    const el = ymap ? readElement(ymap) : null
+    if (!el) return { applied: 0, snapshot: snapshot() }
+    const applied = applyElementPatches(doc, [{ id, x, y, w: el.w, h: el.h }])
+    return { applied, snapshot: snapshot() }
+  },
+  undo() {
+    const ok = state.undo.undo()
+    return { ok, snapshot: snapshot() }
+  },
+  redo() {
+    const ok = state.undo.redo()
+    return { ok, snapshot: snapshot() }
+  },
+  stopCapturing() {
+    state.undo.stopCapturing()
+    return snapshot()
+  },
+  /** 清空撤销栈（用于把「远端写入进不进栈」的断言与本地历史隔离开） */
+  clearUndo() {
+    state.undo.clear()
+    return snapshot()
+  },
+  /** 广播本地成员状态（名字 / 光标） */
+  setMember(state0) {
+    setLocalMember(state.awareness, state0)
+    return snapshot()
+  },
+}
+
+async function main() {
+  const params = new URLSearchParams(location.hash.replace(/^#/, ''))
+  const keyB64 = params.get('k')
+  const relayAddr = params.get('relay')
+  const peerId = params.get('peer')
+  if (!keyB64 || !relayAddr || !peerId) {
+    state.phase = 'failed'
+    state.error = `fragment 参数不全：${location.hash}`
+    log('fragment-parsed', false, state.error)
+    return
+  }
+  log('fragment-parsed', true, `relay=${relayAddr} peer=${peerId}`)
+
+  const roomKey = base64UrlDecode(keyB64)
+  state.material = deriveRoomMaterial(roomKey)
+  log('topic-derived', state.material.topic.startsWith('/whiteboard/v1/'), state.material.topic)
+
+  state.phase = 'connecting'
+  const node = await createBrowserNode({
+    webRTC: false,
+    allowInsecureDial: true,
+    discovery: { pubsubPeerDiscovery: false },
+  })
+  state.node = node
+  await node.start()
+  log('browser-node-started', true, `peerId=${node.peerId.toString()}`)
+
+  // 先连 relay，再经 relay 拨原生节点（浏览器没有 tcp 传输）
+  let relayOk = false
+  let relayDetail = ''
+  for (let attempt = 0; attempt < 5 && !relayOk; attempt++) {
+    try {
+      const conn = await node.dial(multiaddr(relayAddr))
+      relayOk = true
+      relayDetail = `${relayAddr} → ${conn.remotePeer?.toString?.()}`
+      break
+    } catch (err) {
+      relayDetail = String(err?.message ?? err)
+      await sleep(800)
+    }
+  }
+  log('relay-connected', relayOk, relayDetail)
+
+  const circuitAddr = `${relayAddr}/p2p-circuit/p2p/${peerId}`
+  let peerOk = false
+  let peerDetail = ''
+  for (let attempt = 0; attempt < 10 && !peerOk; attempt++) {
+    try {
+      const conn = await node.dial(multiaddr(circuitAddr))
+      peerOk = true
+      peerDetail = `${circuitAddr} → ${conn.remotePeer?.toString?.()}`
+      break
+    } catch (err) {
+      peerDetail = String(err?.message ?? err)
+      await sleep(800)
+    }
+  }
+  log('room-peer-connected', peerOk, peerDetail)
+
+  state.phase = 'joining'
+  const doc = createDoc()
+  state.doc = doc
+  const awareness = new Awareness(doc)
+  state.awareness = awareness
+  setLocalMember(awareness, { name: 'browser-side', cursor: { x: 12, y: 24 } })
+  const provider = new Libp2pYjsProvider(node, doc, awareness, { topic: state.material.topic })
+  state.provider = provider
+  await provider.start()
+  log('provider-started', true, `topic=${state.material.topic}`)
+
+  // 撤销控制器：只抓 LOCAL_ORIGIN → 远端写入不会进本地栈
+  state.undo = createUndoController(doc, { scope: 'elements' })
+
+  const pubsub = node.services.pubsub
+  const deadline = Date.now() + 30000
+  while (Date.now() < deadline) {
+    const subs = pubsub.getSubscribers?.(state.material.topic) ?? []
+    const self = String(node.peerId)
+    const peer = subs.find((p) => String(p) !== self)
+    if (peer) {
+      state.roomPeer = peer
+      break
+    }
+    await sleep(400)
+  }
+  log('room-peer-subscribed', !!state.roomPeer, state.roomPeer ? String(state.roomPeer) : '超时未发现订阅者')
+
+  state.phase = 'ready'
+  document.getElementById('detail').textContent = JSON.stringify(snapshot(), null, 2)
+}
+
+main().catch((err) => {
+  state.phase = 'failed'
+  state.error = String(err?.stack ?? err)
+  log('uncaught-error', false, state.error)
+})
+</script>
+</body>
+</html>

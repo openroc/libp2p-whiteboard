@@ -1,7 +1,7 @@
 # 去中心化无限画布白板：基于 libp2p + CRDT 的可行性修正与实现方案
 
-> 文档版本：v2.2
-> 编写日期：2026-12-28（M1 落地于 2026-12-29；M1 加固轮于 2026-12-29 收尾；真实浏览器 IndexedDB 实测于 2026-12-29 完成；M1 收尾轮于 2026-12-29 完成；M2 渲染层于 2026-12-29 落地并完成真机压测；M3 基础设施于 2026-12-30 落地并完成真 Chrome 经 relay 双向同步实测；M4 房间发现于 2026-12-30 落地，S1/S2/S4 三策略各跑通一条完整加入流程；M5 第一轮于 2026-12-30 落地，离屏缓存 / 增量渲染 / 抗锯齿 / 命中测试四项落地并完成真 Chrome 压测；M5 第二轮于 2026-12-30 落地，撤销/重做 / 在线成员栏 / 元素编辑交互三项落地并完成真 Chrome 端到端实测）
+> 文档版本：v2.3
+> 编写日期：2026-12-28（M1 落地于 2026-12-29；M1 加固轮于 2026-12-29 收尾；真实浏览器 IndexedDB 实测于 2026-12-29 完成；M1 收尾轮于 2026-12-29 完成；M2 渲染层于 2026-12-29 落地并完成真机压测；M3 基础设施于 2026-12-30 落地并完成真 Chrome 经 relay 双向同步实测；M4 房间发现于 2026-12-30 落地，S1/S2/S4 三策略各跑通一条完整加入流程；M5 第一轮于 2026-12-30 落地，离屏缓存 / 增量渲染 / 抗锯齿 / 命中测试四项落地并完成真 Chrome 压测；M5 第二轮于 2026-12-30 落地，撤销/重做 / 在线成员栏 / 元素编辑交互三项落地并完成真 Chrome 端到端实测；M5 第三轮于 2026-12-30 落地，撤销/重做与成员栏完成**真多节点**联调：Node 侧双节点烟测 + 真 Chrome（浏览器节点 ↔ 原生节点）端到端）
 > 全部依赖版本、API 形态与协议行为均在编写当天于 npm 实查 + 本地烟测验证，验证脚本见附录 A。
 > v1.1 变更：§7.4 组帧实现回填为实测通过形态（`writeUint8Array`）；§7.2 补齐 `safePublish`/超时/异常兜底；§7.2.1 补齐 `isMember`/`guardAccept`/`metrics` 定义；§14.1 修正 bootstrap 配置位置；附录 A 增补 `provider-smoke.mjs` 实测输出与**覆盖边界**。
 > v1.2 变更（搭建 `libp2p-whiteboard` 项目骨架时由 `tsc -b` 暴露）：§7.1 node 工厂改为**按实测 API** 重写 —— 补 `@libp2p/ping@3.1.22` 依赖（kad-dht 硬依赖）、`services` 改用 `ServiceFactoryMap<T>` 泛型形态（`ServiceMap & {...}` 交叉类型）、`ServiceMap` 从 `@libp2p/interface` 导入；§14.1 修正 `circuitRelayServer` 限流项的真实位置（`reservations.maxReservations`，无顶层 `maxReservations`/`limit`）；§4 版本矩阵补 `@libp2p/ping`。
@@ -65,6 +65,12 @@
 > - §13 测试矩阵补三行（撤销/重做一致性 / 在线成员栏 / 元素编辑交互与改尺寸锚点不变）。
 > - 附录 A：新增 **A.16**（M5 第二轮实测输出：`smoke:m5c` **47/47** + `smoke:m5c-e2e` **19/19** 真 Chrome 完整输出）；脚本表补 3 个新脚本与 2 个新 npm script（`smoke:m5c` / `smoke:m5c-e2e`）；A.4 覆盖边界表补五行并把「撤销/重做 / 在线成员栏 / 元素编辑交互」移出「尚未实测」清单；A.5 增补第 84–89 条事实；全量回归表补 v2.2 一轮（**18 条命令，17 条 exit=0**，1 条计时类断言 flaky，见 A.16.4）。
 > - 本轮**修掉三个真问题**：① 页面 import map 漏 `rbush` / `quickselect` → 模块图加载失败、E2E 一直等不到 ready；② 画布 1px CSS 边框未扣除 → 世界坐标整体偏 1px、改尺寸算出的宽高差 1；③ 成员颜色按随机 clientId 可能撞色（≈1/360）→ E2E 间歇性失败。
+> **v2.3 变更（M5 第三轮：撤销/重做与成员栏接到**真多节点**上验证）**：
+> - §10 新增 **§10.8 M5 第三轮已实现口径**：① **跨节点 origin 隔离**契约（远端写入不进本地撤销栈、本地编辑进栈、撤销/重做双向广播）；② **浏览器单 bundle 收口**契约（页面必须只加载一份 yjs，否则撤销**静默失效**）；③ **两侧动作严格交错**的编排口径（页面只提供 API，动作由 Node 驱动下发）。
+> - §12 把 M5 标为 **🚧 进行中（第三轮：多节点联调已交付）**，并把「撤销/重做与成员栏的真多节点联调」从**未做项**移出；剩余未做项收敛为「多浏览器并发同房」「路径平滑默认关」「S3 DHT 公网引导」。
+> - §13 测试矩阵补两行（**跨节点 origin 隔离** / **跨节点 awareness 互见**）。
+> - 附录 A：新增 **A.17**（M5 第三轮实测输出：Node 侧多节点烟测 `smoke:m5d` **38/38** + 真 Chrome 多节点端到端 `smoke:m5d-e2e` **36/36** 完整输出）；脚本表补 4 个新脚本与 3 个新 npm script（`smoke:m5d` / `build:app` / `smoke:m5d-e2e`）；A.4 覆盖边界表补四行并把「撤销/重做与成员栏的真多节点联调」移出「尚未实测」清单；A.5 增补第 90–94 条事实；全量回归表补 v2.3 一轮（**19 条命令，19 条 exit=0**，0 条 flaky，见 A.17.4）。
+> - 本轮**新增的工程约束**：`packages/app` 与 `packages/core` 都要有 **`./browser` 子路径导出**，浏览器侧只允许从**同一个 bundle** 入口取全部 yjs 相关代码；`tools/browser/build-app-bundle.mjs` 内置 **yjs 副本数自检**（数 `metafile.inputs` 里的 `node_modules/yjs/` 条目，必须恰为 1，否则构建失败）。
 
 ---
 
@@ -1318,6 +1324,72 @@ export class SpatialIndex {
   真 Chrome 页面 + **CDP 真鼠标事件**（`Input.dispatchMouseEvent` → Chrome 派生出 pointer 事件）驱动拖拽 / 点选 / 拉手柄 / 框选，
   并断言「一次拖拽 = 一步撤销」、改尺寸后对面角世界坐标不动、成员栏 DOM 与颜色互异。
 
+### 10.8 M5 第三轮已实现口径（多节点联调：跨节点 origin 隔离 + awareness 互见）
+
+**M5 第三轮范围**：第二轮的撤销/重做与成员栏只在**单节点**里验过（本地 origin 隔离、
+awareness 状态读写）。这一轮把两件事接到**真多节点**上：
+
+- **crux ① 跨节点 origin 隔离** —— 对端的写入**不能**进本地的撤销栈；
+  本地编辑必须进栈；本地撤销/重做的结果要能广播给对端；对端的撤销也不能污染本地栈。
+- **crux ② 跨节点 awareness 互见** —— 两端互相看到对方的成员（名字 / 光标 / 颜色）。
+
+**包结构变化**：
+
+| 文件 | 职责 |
+|---|---|
+| `packages/core/package.json`（改造） | 新增 `"./browser"` 子路径导出（原先只有 `"."`），为浏览器 bundle 提供 core 的浏览器入口 |
+| `packages/app/src/browser.ts`（新增） | app 的**浏览器安全入口**：转出 `members.js` / `editor.js` + core/browser 的撤销控制器 + net/browser 的节点 / Provider / Awareness / multiaddr / 房间材料 |
+| `packages/app/package.json`（改造） | 新增 `"./browser"` 子路径导出 |
+| `tools/browser/build-app-bundle.mjs`（新增） | esbuild（`platform: 'browser'`）把 `packages/app/dist/browser.js` 打成 `tools/browser/dist/wb-app.js`，并**自检 yjs 副本数 = 1** |
+| `tools/browser/m5d-multinode.html`（新增） | 浏览器侧多节点页面：只负责「连上 + 暴露 `window.__WBAPI__`」，动作由 Node 驱动下发 |
+| `tools/browser/run-m5d-e2e.mjs`（新增） | 真 Chrome 多节点端到端驱动（relay + 原生节点 + 浏览器节点，36 条断言） |
+| `tools/smoke/m5d-multinode-smoke.mjs`（新增） | Node 侧双节点多节点烟测（38 条断言） |
+
+#### 10.8.1 跨节点 origin 隔离契约
+
+- **远端更新的三种 origin 一律不进本地撤销栈**：`ORIGIN.GOSSIPSUB` / `ORIGIN.SYNC` /
+  `ORIGIN.SNAPSHOT` 都不在 `trackedOrigins` 里；`trackedOrigins` 只有 `LOCAL_ORIGIN`。
+  这条在单节点里是「设计意图」，在多节点里才被**真正验证**：对端写一个元素后，
+  本端 `undoDepth()` 必须仍是 0、`canUndo()` 必须是 `false`。
+- **撤销/重做本身也要能跨节点传播**：撤销产生的是一次普通 doc 更新（origin 是 UndoManager 自己，
+  **不是** GOSSIPSUB），所以 provider 的「跳过回声」逻辑**不会**把它吞掉 → 对端确实能看到元素被删/被恢复。
+- **对端的撤销不是本地编辑**：对端撤销到达本端时 origin 是 GOSSIPSUB → 本地栈深度不变。
+- ⚠️ **断言前要先清栈**：多节点场景里「本地栈深度」是**累积量**（本地编辑 + 重做都会留下痕迹），
+  直接断言「深度 = 0」会被前序步骤污染。正确口径是「断言前 `clear()`，再断言远端写入后深度仍为 0」
+  （`UndoController.clear()` 就是为此准备的）。
+
+#### 10.8.2 浏览器单 bundle 收口契约
+
+- ⚠️ **浏览器里必须只有一份 yjs 实例**。Provider 用的 `Y.Doc` 与撤销栈用的 `Y.Doc`
+  必须来自**同一个 yjs 模块实例**：跨副本的 `Y.Map` 操作互相看不见
+  （`elementsMap(doc)` 在副本 B 上取不到副本 A 写的元素），撤销会**静默失效**——
+  没有报错，只是「按了撤销没反应」，极难定位。
+- 收口方式：把 core 的撤销、app 的成员栏/补丁、net 的节点/Provider **一起打进同一个 bundle**，
+  页面**只**从这个 bundle 入口 import（`/tools/browser/dist/wb-app.js`），
+  不再单独 import `/packages/core/dist/browser.js`。
+- **构建期自检**：`build-app-bundle.mjs` 统计 esbuild `metafile.inputs` 里
+  `node_modules/yjs/` 的条目数，必须**恰为 1**，否则构建直接失败。
+  （判据用「包目录下的文件」整体计数，不写死 `yjs.js` / `yjs.mjs`——yjs 的入口文件名随版本变。）
+
+#### 10.8.3 多节点场景的编排口径
+
+- **两侧动作必须严格交错**：要验的是「谁先写、谁后撤销」这种**时序**，
+  让页面自己跑完整个场景、Node 侧也自己跑一遍，两边的账对不上。
+  本轮的做法是：页面只提供 `window.__WBAPI__`（`snapshot` / `writeLocal` / `moveLocal` /
+  `undo` / `redo` / `clearUndo` / `setMember`），由 Node 驱动按剧本逐条下发。
+- **页面与原生的连接路径**沿用 M4 已验证的那条：浏览器只能拨 ws → 经 relay 的
+  `/p2p-circuit` 拨原生节点；原生节点必须在 relay 上**建立预留**（`transportManager.listen`）。
+- 浏览器侧用 `applyElementPatches`（app/editor.ts）改几何，是**顺带**验证「bundle 里只有一份 yjs」：
+  若 app/editor 与 provider 不共享 yjs 实例，这个补丁根本不会到达对端。
+
+**验证方式**：
+- Node 侧 `tools/smoke/m5d-multinode-smoke.mjs`（**38/38 PASS**）：
+  两个真实 libp2p 节点直连、同一 topic；断言远端写入不进本地撤销栈、本地编辑进栈、
+  撤销/重做广播给对端且对端看到几何复原、对端撤销不影响本地独立改动、awareness 成员跨节点互见。
+- 浏览器侧 `tools/browser/m5d-multinode.html` + `run-m5d-e2e.mjs`（**36/36 PASS**）：
+  relay + 原生节点 + **真 Chrome 里的浏览器节点**，按剧本交错执行 13 步，
+  覆盖上述两条 crux 以及 bundle 单实例、provider 指标、成员颜色按 clientId 稳定。
+
 ---
 
 ## 11. 验收指标（可度量）
@@ -1369,7 +1441,7 @@ export class SpatialIndex {
 | **M2 渲染层** | 2 周 | Canvas2D 渲染器、R-Tree 剔除、相机、LOD、基本图形/文本/路径 | 🚧 **已落地「只读渲染 + 相机交互」**（范围经用户拍板收窄）：`packages/render` 四件套（camera / lod / scene / renderer）+ `packages/core/src/geometry.ts` 旋转 AABB；Node 侧 `smoke:m2` 30/30、`smoke:m2p` 18/18 PASS；**真 Chrome rAF 压测 21/21 PASS**，1 万元素 / 500 可见稳态 ≈57fps（p50 17.5ms）、平移中 0 长帧、CPU p95 1.6ms（详见 §10.5 与附录 A.10–A.12）。**未做项**：元素编辑交互（拖拽/框选/改尺寸）、命中测试、离屏缓存、增量渲染、缩放中与增量更新的专项场景 |
 | **M3 基础设施** | 1.5 周 | Relay 节点（circuitRelayServer + webSockets）、bootstrap、部署脚本 | ✅ **最小闭环已完成**（本地可复现口径）：**真 Chrome 页面经 relay 连上原生节点并双向同步 Yjs 成功**，19/19 断言 PASS（见附录 A.13）。落地内容：`packages/net/src/browser-node.ts`（浏览器节点工厂）+ `packages/net/src/browser.ts`（`@libp2p-whiteboard/net/browser` 子路径）、`tools/browser/build-browser-bundle.mjs`（esbuild 打包浏览器 libp2p，产物 ~5.4MB、零 `node:` 内置模块残留）、`tools/browser/relay-e2e.html` + `run-relay-e2e.mjs`（`npm run smoke:m3`）。修掉三个真 bug：浏览器默认 gater 拒绝明文 ws/私有地址、libp2p 3.x `getPeers()` 返回 `PeerId[]`、**relay 预留带默认限额导致 GossipSub 全哑**。**未做项**：公网 relay 部署脚本与跨网转发/限流验证、浏览器 WebRTC 路径（DCUtR 打洞）、多浏览器并发房间 |
 | **M4 房间发现** | 1.5 周 | 邀请链接（含密钥 fragment）、mDNS、pubsub-peer-discovery | ✅ **三策略各跑通一条完整加入流程**（本地可复现口径）：S1 邀请链接（真 Chrome，22/22 断言 PASS）、S2 mDNS + S4 pubsub-peer-discovery（原生双节点，31/31 断言 PASS，见附录 A.14）。落地内容：`packages/core/src/protocol/invite.ts`（浏览器安全的 base64url + 邀请链接构造/解析）、`packages/net/src/discovery.ts`（三策略统一发现层：`startDiscovery` / `dialViaInvite`）、`packages/net/src/node.ts` + `browser-node.ts` 的 `discovery` 开关、`packages/app/src/room.ts` 改用 core 的邀请链接（去掉 Node `Buffer` 依赖）、`tools/smoke/m4-discovery-smoke.mjs`（`npm run smoke:m4`）、`tools/browser/invite-e2e.html` + `run-m4-invite-e2e.mjs`（`npm run smoke:m4b`）。**未做项**：S3 DHT 公网引导（浏览器不可用，需公网原生节点）、跨网（不同子网）发现与验证、枢纽节点的生产化部署与鉴权、浏览器 WebRTC 打洞路径 |
-| **M5 性能与体验** | 2 周 | LOD、离屏缓存、增量渲染、抗锯齿、撤销/重做、在线成员栏 | 🚧 **进行中（第二轮：撤销/重做 + 在线成员栏 + 元素编辑交互已交付）**。**第一轮已交付四项**：① **离屏缓存**（`packages/render/src/offscreen.ts`：外扩 25%、可见区域 ⊆ 缓存区域即纯 blit、缩放变化才重建、脏区更新不重建、放大倍数含 DPR）；② **增量渲染 / 脏区重绘**（`renderer.ts` 新增 `dirty` 选项：只清脏区、只画相交元素、clip 裁剪、`RenderStats.skipped`）；③ **抗锯齿**（`lineJoin/lineCap=round` + `imageSmoothing*`；实测斜线边缘 164 个中间灰度像素）；④ **命中测试**（`packages/render/src/hit-test.ts`：按形状判定、包围盒粗筛、z 最大优先、容差按屏幕像素定义随缩放换算、旋转走逆变换、框选相交即选中）。**第二轮已交付三项**：⑤ **撤销/重做**（`packages/core/src/undo.ts`：本地专用 origin `local-edit`、scope 限定 elements 表、`captureTimeout` 400ms 合并、**一次交互 = 一步撤销**）；⑥ **在线成员栏**（`packages/app/src/members.ts`：awareness 状态是普通对象、clientId 黄金角散列定色、颜色稳定互异）；⑦ **元素编辑交互**（`packages/render/src/interaction.ts`：`idle/drag/resize/marquee` 四态、8 个改尺寸手柄、拖拽期间只改本地预览、改尺寸在元素局部坐标系做→对面边/角世界坐标不动；写回走 `packages/app/src/editor.ts` 的 `applyElementPatches`）。验证：Node 侧 `smoke:m5` **47/47**、真 Chrome 侧 `smoke:m5b` **28/28**、本轮 `smoke:m5c` **47/47**、真 Chrome 端到端 `smoke:m5c-e2e` **19/19**；性能回填：缩放中 fps 40.9（CPU p95 3.4ms）、视口 2000 可见 fps 59.9（CPU p95 7.3ms）、增量更新 fps 59.6（脏区 p50 0.1ms vs 全量 0.4ms）、离屏 40 次平移 blit 39 / 重建 1、常驻堆 56.1MB。**未做项**：路径平滑默认关（只作为可选能力提供）、DHT 公网引导等 S3 项（见 §8.3）、**多浏览器并发同房**、撤销/重做与成员栏的**真多节点联调**（本轮只验证到「本地 origin 隔离」与「awareness 状态读写」这一层） |
+| **M5 性能与体验** | 2 周 | LOD、离屏缓存、增量渲染、抗锯齿、撤销/重做、在线成员栏 | 🚧 **进行中（第三轮：多节点联调已交付）**。**第一轮已交付四项**：① **离屏缓存**（`packages/render/src/offscreen.ts`：外扩 25%、可见区域 ⊆ 缓存区域即纯 blit、缩放变化才重建、脏区更新不重建、放大倍数含 DPR）；② **增量渲染 / 脏区重绘**（`renderer.ts` 新增 `dirty` 选项：只清脏区、只画相交元素、clip 裁剪、`RenderStats.skipped`）；③ **抗锯齿**（`lineJoin/lineCap=round` + `imageSmoothing*`；实测斜线边缘 164 个中间灰度像素）；④ **命中测试**（`packages/render/src/hit-test.ts`：按形状判定、包围盒粗筛、z 最大优先、容差按屏幕像素定义随缩放换算、旋转走逆变换、框选相交即选中）。**第二轮已交付三项**：⑤ **撤销/重做**（`packages/core/src/undo.ts`：本地专用 origin `local-edit`、scope 限定 elements 表、`captureTimeout` 400ms 合并、**一次交互 = 一步撤销**）；⑥ **在线成员栏**（`packages/app/src/members.ts`：awareness 状态是普通对象、clientId 黄金角散列定色、颜色稳定互异）；⑦ **元素编辑交互**（`packages/render/src/interaction.ts`：`idle/drag/resize/marquee` 四态、8 个改尺寸手柄、拖拽期间只改本地预览、改尺寸在元素局部坐标系做→对面边/角世界坐标不动；写回走 `packages/app/src/editor.ts` 的 `applyElementPatches`）。**第三轮已交付**：⑧ **真多节点联调**（§10.8：跨节点 origin 隔离 + 跨节点 awareness 互见；Node 侧 `smoke:m5d` **38/38**、真 Chrome 浏览器节点 ↔ 原生节点端到端 `smoke:m5d-e2e` **36/36**；为此新增 `packages/app/src/browser.ts` 浏览器入口 + `tools/browser/build-app-bundle.mjs` **单 yjs 副本自检**）。验证：Node 侧 `smoke:m5` **47/47**、真 Chrome 侧 `smoke:m5b` **28/28**、`smoke:m5c` **47/47**、真 Chrome 端到端 `smoke:m5c-e2e` **19/19**；性能回填：缩放中 fps 40.9（CPU p95 3.4ms）、视口 2000 可见 fps 59.9（CPU p95 7.3ms）、增量更新 fps 59.6（脏区 p50 0.1ms vs 全量 0.4ms）、离屏 40 次平移 blit 39 / 重建 1、常驻堆 56.1MB。**未做项**：路径平滑默认关（只作为可选能力提供）、DHT 公网引导等 S3 项（见 §8.3）、**多浏览器并发同房**（本轮是「浏览器 ↔ 原生」两节点，尚未做「浏览器 ↔ 浏览器」） |
 | **M6 加固与发布** | 1.5 周 | fuzz、限额、监控、错误上报、文档 | fuzz 无崩溃；可发内测 |
 | **合计** | **~11.5 周** | | |
 
@@ -1405,6 +1477,8 @@ export class SpatialIndex {
 | 撤销/重做 | origin 隔离（远端 origin 不被撤销）、captureTimeout 合并、`stopCapturing` 断窗、栈变化回调、**一次交互 = 一步撤销** | Node 单测（`m5c-interaction-smoke.mjs`）+ 真 Chrome E2E（拖一次 → undoDepth=1 → 撤销后几何复原） |
 | 在线成员栏 | 本地/远端成员读取、成员名与光标/选区字段、**颜色按 clientId 稳定且互异** | Node 单测 + 真 Chrome E2E（成员栏 DOM 渲染 + 颜色对比） |
 | 元素编辑交互 | 拖拽预览**不写文档**、框选相交即选中、8 手柄位置、**改尺寸后对面边/角的世界坐标不动**（含旋转元素） | Node 单测 + 真 Chrome E2E（CDP 真鼠标事件） |
+| 跨节点 origin 隔离 | **对端写入不进本地撤销栈**（深度仍为 0、`canUndo` 为 false）、本地编辑进栈、撤销/重做结果**双向广播**、对端撤销不污染本地栈 | Node 双节点烟测（`m5d-multinode-smoke.mjs`）+ 真 Chrome「浏览器节点 ↔ 原生节点」E2E（`run-m5d-e2e.mjs`） |
+| 跨节点 awareness | 两端互相看到对方成员：名字 / 光标 / 颜色、**颜色按 clientId 稳定**、本地成员标记 `isLocal` | 同上（Node 双节点 + 真 Chrome 多节点 E2E） |
 | 安全 | 超大 update / 洪泛 / 非法坐标 / 伪造 publisher | `tests/security` |
 | 持久化 | 刷新 / 杀进程 / 磁盘满 | 手工 + 自动化 |
 
@@ -1530,8 +1604,13 @@ const hasDirect = node.getConnections().some(c => c.limits == null)
 | `tools/smoke/m5c-interaction-smoke.mjs` | **M5 第二轮**（`npm run smoke:m5c`）：撤销/重做 15 条（origin 隔离、captureTimeout 合并、`stopCapturing` 断窗、`onChange` 回调与退订、`clear`、`destroy`、一步撤销）+ 成员栏 8 条（本地/远端读取、光标与选区、颜色稳定/互异、文本行）+ 编辑交互 24 条（拖拽预览**不写文档**、框选相交、8 手柄、改尺寸对面角不动、旋转元素锚点不动、多补丁一步撤销）（**47 断言**） |
 | `tools/browser/m5c-edit.html` | **M5 第二轮真 Chrome 编辑页**（`serve.mjs` 的 `/m5cedit` 路由）：import map 加载 `yjs` / `lib0/` / `y-protocols/` / **`rbush` / `quickselect`** / `core→browser.js` / `render→index.js`；900×600 画布，元素 `e1(120,120,200,120)` 与 `e2(420,320,160,100, rot=π/6)`；真 pointer 事件驱动拖拽 / 点选 / 拉手柄 / 框选 → `applyElementPatches` + `undo.stopCapturing()`；成员栏 DOM 由 `readMembers` 渲染；暴露 `window.__WB__` 供 runner 断言 |
 | `tools/browser/run-m5c-e2e.mjs` | **M5 第二轮真 Chrome 端到端编排器**（`npm run smoke:m5c-e2e`）：复用 `tools/browser/chrome-cdp.mjs` 自拉 Chrome（`--headless=new`）+ 起静态服务器 → 用 CDP `Input.dispatchMouseEvent` 派发**真鼠标事件**（Chrome 会派生出 pointerdown/move/up）驱动页面 → 汇总断言 → 有 FAIL 则退出码 1（**19 断言**） |
+| `tools/smoke/m5d-multinode-smoke.mjs` | **M5 第三轮 Node 侧多节点烟测**（`npm run smoke:m5d`）：两个**真实 libp2p 节点**直连同一 topic（各自 `createNode` + `Libp2pYjsProvider` + `Awareness`），等 topic 与 `${topic}/aw` 两个 mesh 成形；断言远端写入不进本地撤销栈、本地编辑进栈、撤销/重做广播给对端且对端看到几何复原、对端撤销不影响本地独立改动、awareness 成员跨节点互见、本地成员标记、远端光标可见、颜色由 clientId 决定、provider `appliedUpdates > 0`（**38 断言**） |
+| `packages/app/src/browser.ts` | **app 的浏览器安全入口**（`@libp2p-whiteboard/app/browser` 子路径）：转出 `members.js` / `editor.js` + core/browser 的撤销控制器（`createUndoController` / `LOCAL_ORIGIN`）+ net/browser 的节点 / Provider / Awareness / multiaddr / 房间材料。**存在的理由**：浏览器里这些模块必须来自**同一个 bundle**（否则出现两份 yjs 实例 → 撤销静默失效，见 §10.8.2） |
+| `tools/browser/build-app-bundle.mjs` | **应用包浏览器打包**（`npm run build:app`）：esbuild `platform: browser` 打 `packages/app/dist/browser.js` → `tools/browser/dist/wb-app.js`（约 5.49MB）；**内置 yjs 副本数自检**——统计 `metafile.inputs` 里 `node_modules/yjs/` 条目，必须恰为 1，否则构建失败 |
+| `tools/browser/m5d-multinode.html` | **M5 第三轮浏览器侧多节点页**（`serve.mjs` 的 `/m5dmulti` 路由）：从 fragment 取 `k`（房间密钥 base64url）/ `relay` / `peer` → `deriveRoomMaterial` 派生 topic → 建浏览器节点 → 先拨 relay 再经 `/p2p-circuit` 拨原生节点 → `provider.start()` → 建撤销控制器 → 广播本地成员；**只提供 `window.__WBAPI__`（snapshot / writeLocal / moveLocal / undo / redo / clearUndo / setMember）**，动作由 Node 驱动下发（两侧时序必须交错） |
+| `tools/browser/run-m5d-e2e.mjs` | **M5 第三轮真 Chrome 多节点端到端编排器**（`npm run smoke:m5d-e2e`）：起 relay（tcp 9311 / ws 9312）+ 原生节点（tcp 9313）+ 静态服务器 → 原生节点在 relay 上建立预留 → 拉真 Chrome 打开多节点页 → 按剧本交错下发 13 步动作（远端写入→看栈深度、本地写入→撤销→重做、原生编辑→撤销、补丁通道、awareness 互见）→ 汇总断言 → 有 FAIL 则退出码 1（**36 断言**） |
 
-npm scripts：`npm run smoke` / `smoke:compiled` / `smoke:sync` / `smoke:gossip` / **`smoke:m1`** / **`smoke:m1b`** / **`smoke:m1c`** / **`smoke:m2`** / **`smoke:m2p`** / **`bench:render`** / **`build:browser`** / **`smoke:m3`** / **`smoke:m4`** / **`smoke:m4b`** / **`smoke:m5`** / **`smoke:m5b`** / **`smoke:m5c`** / **`smoke:m5c-e2e`** / `probe`。
+npm scripts：`npm run smoke` / `smoke:compiled` / `smoke:sync` / `smoke:gossip` / **`smoke:m1`** / **`smoke:m1b`** / **`smoke:m1c`** / **`smoke:m2`** / **`smoke:m2p`** / **`bench:render`** / **`build:browser`** / **`smoke:m3`** / **`smoke:m4`** / **`smoke:m4b`** / **`smoke:m5`** / **`smoke:m5b`** / **`smoke:m5c`** / **`smoke:m5c-e2e`** / **`smoke:m5d`** / **`build:app`** / **`smoke:m5d-e2e`** / `probe`。
 | `probe-peer-id.mjs` | 校验 `@libp2p/peer-id` 导出 `peerIdFromPublicKey` 等 |
 | `probe-framing.mjs` | 校验 lib0 `readVarUint` 在字节不足时的行为与 `dec.pos` 语义 |
 
@@ -1669,6 +1748,9 @@ multiaddrs:
 | **M5 在线成员栏** | 本地与远端成员都能读到、远端光标/选区字段可读、**颜色按 clientId 稳定且不同 id 互异**、成员名可渲染成文本行（见 A.16） |
 | **M5 元素编辑交互** | 拖拽期间**只改本地预览、不写文档**、`pointerUp` 才产出补丁；框选相交即选中；8 个改尺寸手柄位置正确；**改尺寸后对面角的世界坐标不动**（旋转元素同样成立，见 A.16） |
 | **M5 编辑交互真机闭环** | 真 Chrome 页面用 CDP 真鼠标事件驱动：拖拽 → 几何变化 → 撤销 → 复原 → 重做 → 复原；点选出 8 手柄 → 拉 `se` 手柄变大；框选选中 2 个元素（见 A.16.2） |
+| **M5 多节点（Node 侧）** | 两个真实 libp2p 节点直连同 topic：远端写入**不进本地撤销栈**（对端写完本端 `undoDepth=0`）、本地编辑进栈、撤销/重做广播给对端且对端看到几何复原、对端撤销**不影响本地独立改动**、awareness 成员跨节点互见；38/38 断言 PASS（见 A.17.1） |
+| **M5 多节点（真 Chrome 浏览器 ↔ 原生）** | relay + 原生节点 + **真 Chrome 里的浏览器节点**：13 步交错剧本全绿——远端写入后浏览器 `undoDepth=0`/`canUndo=false`、浏览器本地写进栈且原生栈不受影响、浏览器撤销 → 原生看到元素消失、浏览器重做 → 原生看到元素回来、原生编辑 → 浏览器看到、原生撤销 → 浏览器看到几何复原、补丁通道（`applyElementPatches`）双向可见、awareness 双向互见且颜色按 clientId 稳定；36/36 断言 PASS（见 A.17.2） |
+| **M5 浏览器单 bundle** | `packages/app/src/browser.ts` 收口浏览器入口；`build-app-bundle.mjs` 打出约 5.49MB 产物并**自检 yjs 副本数 = 1**（数 `metafile.inputs` 里的 `node_modules/yjs/` 条目）；多节点 E2E 里 `applyElementPatches` 的补丁能到达对端，即证明 bundle 内 app/core/net 共享同一份 yjs（见 A.17.3） |
 
 **尚未实测**（属于 §13 测试矩阵里后续阶段要做的事，本文任何指标都不代表它们已通过）：
 
@@ -1689,8 +1771,11 @@ multiaddrs:
     「缩放中」与「增量更新」两个专项帧率场景**也已实测**
   - ⚠️ **v2.2 更新**：**元素编辑交互（拖拽/框选/改尺寸）、撤销/重做、在线成员栏均已实测**（见 A.16）——
     拖拽 / 改尺寸 / 框选、撤销重做栈、成员栏读写与配色都在 Node 烟测与真 Chrome E2E 里跑通了。
-    **仍未实测**：**多浏览器并发同房**下的撤销/重做与成员栏（awareness 真多节点互见、
-    远端 origin 不被误撤销的**跨节点**验证）、**跨网（不同子网）**协作，以及 §11.1 里
+  - ⚠️ **v2.3 更新**：**跨节点的撤销/重做与成员栏也已实测**（见 A.17）——
+    Node 侧双节点（`smoke:m5d` 38/38）与真 Chrome 里的「浏览器节点 ↔ 原生节点」（`smoke:m5d-e2e` 36/36）都验证了
+    **远端 origin 不被本地撤销误吃**、撤销/重做双向广播、**awareness 跨节点互见**。
+    **仍未实测**：**多浏览器并发同房**（本轮是「1 浏览器 + 1 原生」，浏览器↔浏览器仍未跑过）、
+    **跨网（不同子网）**协作，以及 §11.1 里
     「N=5 节点随机并发编辑 10,000 次」的收敛与晚加入一致性长跑。
 
 > 换言之：**§7 的 API 形态与组帧实现已在本机跑通；浏览器经 relay 的最小闭环（M3）也已跑通**，
@@ -1787,6 +1872,11 @@ multiaddrs:
 87. ⚠️ **浏览器 import map 必须同时映射 `rbush` 与 `quickselect`**：`rbush@4` 是 ESM（`index.js`），依赖裸说明符 `quickselect`（也是 ESM，`index.js`）；`packages/core/dist/browser.js` 经 `spatial-index.js` 依赖 rbush → 两个都要映射。漏一个的表现是「页面永远不 ready」（模块图加载失败），而不是明确的 import 报错。（v2.2）
 88. ⚠️ **canvas 的 1px CSS 边框会让世界坐标整体偏移**：`toWorld()` 若用 `ev.clientX - rect.left`，而画布有 `border: 1px solid`，世界坐标会整体偏 1px → 改尺寸算出的宽高与预期差 1。必须扣 `canvas.clientLeft` / `clientTop`。（v2.2）
 89. ⚠️ **按 clientId 散列的成员颜色仍有约 1/360 的撞色概率**：黄金角散列（137.508°）能保证「同 id 稳定、不同 id 大概率互异」，但**随机** clientId 之间仍可能落到相近色相 → 断言「两成员颜色互异」会间歇性失败。E2E 里远端模拟成员固定用 `awareness.clientID + 1`（色相必差 ≈137°），把 flaky 消掉。（v2.2）
+90. ⚠️ **浏览器里出现两份 yjs 实例 → 撤销「静默失效」**：Provider 用的 `Y.Doc` 与撤销栈用的 `Y.Doc` 必须来自**同一个 yjs 模块实例**；跨副本的 `Y.Map` 操作互相看不见（`elementsMap(doc)` 在副本 B 上取不到副本 A 写的元素），表现为「按了撤销没反应」而**没有任何报错**。本项目的解法是把 core-undo / app-members / app-editor / net-provider 一起打进**同一个 bundle**（`packages/app/src/browser.ts` 收口 + `tools/browser/build-app-bundle.mjs`），页面只从该 bundle 入口 import。（v2.3）
+91. **esbuild 的 `metafile.inputs` 可以用来数 yjs 副本**：数 `node_modules/yjs/` 前缀的条目数即可，必须恰为 1。判据要按「包目录下的文件」整体计数，**不要写死** `yjs.js` / `yjs.mjs`——yjs 的入口文件名随版本变（本项目 yjs@13.6.33 的入口是 `dist/yjs.mjs`）。（v2.3）
+92. ⚠️ **给 workspace 包加 `"exports"` 字段会打断既有的深路径 import**：`packages/app/package.json` 加上 `exports` 后，`import '@libp2p-whiteboard/app/dist/members.js'` 直接抛 `ERR_PACKAGE_PATH_NOT_EXPORTED`（Node 只认 `exports` 里声明的子路径）。修法是补一条通配：`"./dist/*": "./dist/*"`（**不能**写成 `"./dist/*": { "default": "./dist/*.js" }`——那会把 `members.js` 变成 `members.js.js`）。本项目 core / net / app 三个包都补了这条。（v2.3）
+93. **撤销产生的更新也会被广播出去**：撤销是一次普通 doc 更新（origin 是 UndoManager 自己，**不是** `ORIGIN.GOSSIPSUB`），所以 provider 的「跳过回声」逻辑不会把它吞掉 → **撤销/重做天然能跨节点传播**，不需要额外通道。（v2.3）
+94. ⚠️ **多节点场景里断言「撤销栈深度 = 0」前必须先清栈**：栈深度是**累积量**（本地编辑、重做都会留痕），直接断言会被前序步骤污染。正确口径是「先 `clear()`，再做远端写入，然后断言深度仍为 0」——`UndoController.clear()` 就是为此准备的。（v2.3）
 
 ### A.6 M1 里程碑烟测实测输出（`npm run smoke:m1`，2026-12-29，44/44 PASS）
 
@@ -2731,6 +2821,170 @@ mode    = headless=new
 >
 > **未改动断言阈值**（不为了变绿而放宽口径）。若后续要彻底消除它，应按 A.5 第 58 条的做法
 > 给计时断言留余量或改用「多次中位数 + 相对基线」的口径。
+
+### A.17 M5 第三轮实测输出（撤销/重做与成员栏的真多节点联调）
+
+本轮要验的是两条**跨节点**性质：**远端 origin 的写入不会被本地撤销栈吃掉**，以及 **awareness 成员跨节点互见**。
+两条腿各跑一遍：Node 侧两个真实 libp2p 节点直连同 topic（A.17.1），以及 **真 Chrome 里的浏览器节点 ↔ 原生节点**
+经 relay 中转（A.17.2）。
+
+#### A.17.1 Node 侧多节点烟测（`npm run smoke:m5d`，2026-12-30，**38/38 PASS**）
+
+**测法**：`tools/smoke/m5d-multinode-smoke.mjs` 起两个真实 libp2p 节点（A / B），同一个 topic、同一个房间密钥，
+各自持有**自己的 `Y.Doc` + 自己的 `Y.UndoManager`**，通过 GossipSub 通道互相同步。
+
+| 分组 | 断言 | 证明了什么 |
+|---|---|---|
+| 拓扑（2 条） | `pair-mesh-ready` / `pair-awareness-mesh-ready` | 两个节点在文档通道与 awareness 通道上都**真的组网成功**（不是靠直接调函数自欺） |
+| 起始态（1 条） | `undo-stacks-start-empty` | 双端撤销栈初始都为空（`A=0 B=0`） |
+| 跨节点写入（4 条） | `peer-sees-new-element` / `peer-element-geometry-matches` / `peer-received-update` / `peer-local-edit-propagates` | A 写的元素 B 能读到且**几何逐字段一致**；B 写的 A 也能读到 |
+| **origin 隔离**（6 条） | `base-write-not-captured` / `local-write-captured` / `remote-write-not-captured-locally` / `peer-local-edit-captured-on-its-owner` / `peer-local-edit-not-captured-remotely` / `peer-stack-still-clean-after-redo` | **写入方自己的栈 +1，对端栈深度不变**——远端 origin 绝不被本地撤销栈吃掉 |
+| 撤销（5 条） | `local-undo-cannot-touch-remote-edit` / `remote-edit-survives-peer-undo` / `local-undo-applies` / `local-geometry-reverted` / `undo-propagates-to-peer` | 本地撤销**不会**回退别人的改动；撤销自己那一步后**几何复原并广播到对端** |
+| 重做（3 条） | `undo-stack-moved-to-redo` / `local-redo-applies` / `redo-propagates-to-peer` | 撤销后 redo 栈有一项，重做能复原并**跨节点传播** |
+| 对端撤销（4 条） | `peer-undo-applies` / `peer-undo-propagates` / `peer-undo-preserves-other-peers-work` / `local-undo-does-not-revert-peer-element` | 对端撤销**只回退它自己那步**，我这一步仍在（e1 / e2 各自独立） |
+| 双端交错（2 条） | `peer-undo-stack-untouched-by-remote-undo` / `redo-after-undo-propagates` | A 撤销不污染 B 的栈；B 撤销后 A 重做仍能正常传播 |
+| **awareness 互见**（9 条） | `awareness-members-cross-node` / `awareness-members-cross-node-reverse` / `awareness-names-visible-both-sides` / `awareness-local-member-marked` / `awareness-local-is-self` / `awareness-remote-cursor-visible` / `awareness-remote-selection-default-empty` / `awareness-color-derived-from-clientid` | 双方成员表**互为镜像**；远端成员的**光标字段可读**；`isLocal` 各指自己；颜色由 clientId 决定 |
+| 指标（1 条） | `provider-applied-updates` | provider 真的应用到了远端更新（`A=3 B=6`，B 更多是因为它多收到一轮） |
+
+关键断言的实测值（节选）：
+
+```
+undo-stacks-start-empty            A=0 B=0
+remote-write-not-captured-locally  B depth=0
+local-undo-cannot-touch-remote-edit  result=false
+remote-edit-survives-peer-undo     A={"x":10,"y":0,...} B={"x":10,"y":0,...}
+undo-propagates-to-peer            B={"x":0,"y":0,...}
+peer-undo-stack-untouched-by-remote-undo  B depth=0
+awareness-members-cross-node       [{"clientId":2455363557,"name":"alice","color":"hsl(116, 68%, 45%)","isLocal":true,"cursor":{"x":11,"y":22}},
+                                    {"clientId":2417415049,"name":"bob","color":"hsl(78, 68%, 45%)","isLocal":false,"cursor":null}]
+provider-applied-updates           A=3 B=6
+
+RESULT: PASS (38 断言)
+```
+
+#### A.17.2 真 Chrome 多节点端到端（`npm run smoke:m5d-e2e`，2026-12-30，**36/36 PASS**）
+
+**测法**：`tools/browser/run-m5d-e2e.mjs` 同时起三样东西——
+
+1. **relay**（tcp 9311 / ws 9312）；
+2. **原生节点**（tcp 9313），并在 relay 上 `transportManager.listen([relayAddr/p2p-circuit])` **预留**一条中转地址（否则 GossipSub 全哑，见 A.5 第 68 条）；
+3. **真 Chrome**（`--headless=new` + 独立 profile），打开 `http://127.0.0.1:<port>/m5dmulti#k=<密钥>&relay=..&peer=..`。
+
+页面（`tools/browser/m5d-multinode.html`）**只暴露 `window.__WBAPI__`**，所有动作由 Node 侧 runner 按 13 步剧本**逐条下发**——
+因为要验的是「谁先写、谁后撤销」的**时序**，两侧各跑各的流程对不上账。页面只从**单一 bundle**
+`/tools/browser/dist/wb-app.js` import（保证只有一份 yjs 实例）。
+
+```
+relay peerId   = 12D3KooWFwPcXitjZ2M1KHUcK5VXVN8AiCchDw7HgzpavxUFAhww
+native peerId  = 12D3KooWMgXs8MbYpm2PWNtfpRVDPDoJHHv8aHfTUzYgerpgXipn
+browser peerId = 12D3KooWENFU6iw8P2w9rVzSGCeQDgCShKLn3v2yaBDdb8XmUkHo
+topic          = /whiteboard/v1/hznkn3iursdrefnhphganojtnvb6zndmv4mmhwo6vrg35meurjba
+
+[ ok ] native-reserved-on-relay            — 3 条 multiaddr（直连 + 2 条 circuit 中转）
+[ ok ] browser-node-ready                  — topic=/whiteboard/v1/hznkn...
+[ ok ] browser-provider-applied-updates    — appliedUpdates=0
+[ ok ] native-local-write-tracked-natively — native undoDepth=1
+[ ok ] browser-received-native-element     — n1=(100,150)
+[ ok ] browser-undo-stack-empty-after-remote-write — browser undoDepth=0（远端写入不应进本地栈）
+[ ok ] browser-canUndo-false-after-remote-write — canUndo=false
+[ ok ] browser-local-write-tracked-locally — browser undoDepth=1
+[ ok ] native-received-browser-element     — id=b1
+[ ok ] native-undo-stack-untouched-by-browser-write — native undoDepth=1（远端写入不应进本地栈）
+[ ok ] browser-undo-did-something          — ok=true
+[ ok ] browser-undo-stack-empty-after-undo — undoDepth=0 redoDepth=1
+[ ok ] native-saw-browser-undo             — b1 在对端已被撤销掉
+[ ok ] native-undo-stack-still-untouched   — native undoDepth=1（对端撤销不是本地编辑）
+[ ok ] browser-redo-did-something          — ok=true
+[ ok ] native-saw-browser-redo             — b1 在对端被重做回来
+[ ok ] native-second-edit-tracked         — native undoDepth=2
+[ ok ] browser-saw-native-edit             — n1.x=500
+[ ok ] browser-undo-stack-still-empty      — browser undoDepth=0（远端编辑不应进本地栈）
+[ ok ] native-undo-did-something           — ok=true
+[ ok ] browser-saw-native-undo             — n1.x=100
+[ ok ] browser-patch-applied               — applied=1
+[ ok ] browser-patch-tracked               — undoDepth=1
+[ ok ] native-saw-browser-patch            — n1.x=700（补丁经 provider 广播到对端）
+[ ok ] native-saw-browser-patch-undo       — browser undo ok=true → 对端 n1.x 复原
+[ ok ] browser-sees-native-member          — browser-side(hsl(138, 68%, 45%)) native-side(hsl(72, 68%, 45%))
+[ ok ] browser-local-member-flagged        — local=browser-side clientId=796560378
+[ ok ] browser-remote-member-not-local     — remote=native-side isLocal=false
+[ ok ] browser-remote-cursor-visible       — {"x":100,"y":200}
+[ ok ] member-color-stable-from-clientid   — 1794008318 → hsl(72, 68%, 45%)
+[ ok ] native-sees-browser-member          — awareness 里看到 browser-side
+[ ok ] browser-provider-applied-updates>0 — appliedUpdates=3
+[ ok ] browser-provider-no-publish-errors  — publishErrors=0
+[ ok ] native-provider-applied-updates>0  — appliedUpdates=5
+[ ok ] native-provider-no-publish-errors  — publishErrors=0
+[ ok ] native-sees-browser-peer            — 2 个 peerId
+
+断言 36 条：PASS 36 / FAIL 0
+```
+
+页面最终状态（节选）：
+
+```
+undoDepth=0  redoDepth=1  canUndo=false  canRedo=true
+elements: n1{x:100,y:150,w:120,h:80}  b1{x:40,y:60,w:120,h:80}
+members : browser-side(clientId=796560378, local, cursor{x:12,y:24})
+          native-side (clientId=1794008318, 远端, cursor{x:100,y:200})
+metrics : appliedUpdates=3  peerSyncs=1  publishErrors=0  awarenessExchanges=1
+          rejected: missing-key=0 missing-signature=0 key-mismatch=0
+                    not-in-allowlist=0 rate-limited=0 payload-empty=0 payload-too-large=0
+```
+
+> 这组断言同时**间接证明 bundle 内 app/core/net 共享同一份 yjs**：补丁通道
+> （`applyElementPatches`）的改动能到达对端，说明浏览器侧 `elementsMap(doc)` 取到的确实是
+> provider 写的那张 `Y.Map`——若是两份 yjs 实例，这里会**静默失效**（A.5 第 90 条）。
+
+#### A.17.3 本轮踩到的坑（均已修，详见 A.5 第 90–94 条）
+
+1. ⚠️ **浏览器里出现两份 yjs 实例 → 撤销静默失效**：最初页面从
+   `packages/net/dist/browser.js` 与 `packages/core/dist/browser.js` **分别** import，
+   两份 yjs → 跨副本的 `Y.Map` 互相看不见，表现为「按了撤销没反应」且**没有任何报错**。
+   修法：新增 `packages/app/src/browser.ts` 收口所有 yjs 相关导出，由
+   `tools/browser/build-app-bundle.mjs` 打成**单一 bundle**，页面只从它 import。
+2. ⚠️ **`metafile.inputs` 里数 yjs 副本不能写死文件名**：yjs 的入口文件随版本变
+   （本项目 yjs@13.6.33 是 `dist/yjs.mjs`）。修法：按 `node_modules/yjs/` **目录前缀**计数，
+   必须恰为 1，否则构建直接 `exit(1)`。实测输出：`yjs copies: 1 (node_modules/yjs/dist/yjs.mjs)`。
+3. ⚠️ **给 workspace 包加 `"exports"` 打断了既有深路径 import**：
+   `import '@libp2p-whiteboard/app/dist/members.js'` → `ERR_PACKAGE_PATH_NOT_EXPORTED`，
+   `smoke:m5c` / `smoke:m5d` 两条当场 FAIL。修法：core / net / app 三个包都补
+   `"./dist/*": "./dist/*"`（**不能**写成 `"./dist/*": {"default":"./dist/*.js"}`，会把
+   `members.js` 变成 `members.js.js`）。
+4. **撤销产生的更新也会被广播出去**：撤销是一次普通 doc 更新，origin 是 UndoManager 自己
+   （**不是** `ORIGIN.GOSSIPSUB`），所以 provider 的「跳过回声」逻辑不会吞掉它 →
+   撤销/重做**天然**跨节点传播，不需要额外通道。
+5. ⚠️ **断言「撤销栈深度 = 0」前必须先清栈**：栈深度是累积量（本地编辑、重做都会留痕），
+   不先 `clear()` 就会被前序步骤污染。修法：断言远端不污染前先 `clearUndo()`。
+
+#### A.17.4 全量回归（v2.3，M5 第三轮落地后，2026-12-30）：**19 条命令，19 条 exit=0**
+
+| 命令 | 结果 |
+|---|---|
+| `npm run build` | PASS（`tsc -b`，零类型错误） |
+| `npm run smoke` | PASS |
+| `npm run smoke:compiled` | PASS（10 断言） |
+| `npm run smoke:sync` | PASS（5 断言） |
+| `npm run smoke:gossip` | PASS |
+| `npm run smoke:m1` | PASS |
+| `npm run smoke:m1b` | PASS |
+| `npm run smoke:m1c` | PASS |
+| `npm run smoke:m2` | PASS（30 断言） |
+| `npm run smoke:m2p` | **PASS（18 断言）** —— v2.2 轮记录的那条 30fps 计时 flaky 本轮**未复现**（阈值未放宽） |
+| `npm run smoke:m3` | PASS（19 断言，真 Chrome 经 relay 双向同步） |
+| `npm run smoke:m4` | PASS（31 断言） |
+| `npm run smoke:m4b` | PASS（22 断言） |
+| `npm run smoke:m5` | PASS（47 断言） |
+| `npm run smoke:m5b` | PASS（28 断言，真 Chrome rAF 三场景 + 像素级探针） |
+| `npm run smoke:m5c` | PASS（47 断言，撤销/重做 + 成员栏 + 编辑交互，见 A.16.1） |
+| `npm run smoke:m5c-e2e` | PASS（19 断言，真 Chrome + CDP 真鼠标事件，见 A.16.2） |
+| `npm run smoke:m5d` | PASS（**38 断言**，Node 侧多节点，见 A.17.1） |
+| `npm run smoke:m5d-e2e` | PASS（**36 断言**，真 Chrome ↔ 原生多节点，见 A.17.2） |
+
+> **本轮 19 条命令全部 exit=0，0 条 flaky**——上一轮（v2.2）唯一非绿项
+> `smoke:m2p` 的 30fps 计时断言本轮**没有复现**（实测 exit=0，2.4s）。
+> **阈值未做任何放宽**，仍按 33.4ms 底线断言；该断言历史上在 33.4ms 线附近反复横跳
+> （见 A.16.4），属机器负载相关的计时抖动，不是功能回归。
 
 ---
 

@@ -12,10 +12,18 @@
  */
 import * as Y from 'yjs'
 import * as awarenessProtocol from 'y-protocols/awareness.js'
-import { createNode, Libp2pYjsProvider, type WhiteboardNode } from '@libp2p-whiteboard/net'
+import {
+  createNode,
+  Libp2pYjsProvider,
+  dialViaInvite,
+  type WhiteboardNode,
+  type DiscoveryConfig,
+} from '@libp2p-whiteboard/net'
 import {
   deriveRoomMaterial,
   generateRoomKey,
+  buildInviteLink as buildInviteLinkCore,
+  parseInviteLink as parseInviteLinkCore,
   type RoomMaterial,
 } from '@libp2p-whiteboard/core'
 import {
@@ -35,26 +43,42 @@ export interface RoomCredentials {
 }
 
 export interface InviteLink {
-  /** 形如 https://app.example/wb/<roomId>#k=<base64(roomKey)> */
+  /** 形如 https://app.example/wb/<roomId>#k=<base64url(roomKey)> */
   href: string
 }
 
-export function buildInviteLink(baseUrl: string, credentials: RoomCredentials): InviteLink {
-  const key = Buffer.from(credentials.roomKey).toString('base64url')
-  // 密钥放在 fragment 里：不会随 HTTP 请求发送，也不会进服务器日志
-  return { href: `${baseUrl.replace(/\/$/, '')}/wb/${credentials.roomId}#k=${key}` }
+/**
+ * 构造邀请链接（S1 发现策略）。
+ *
+ * 密钥只进 fragment（`#` 之后）：浏览器不会把它发给服务器，也不进访问日志。
+ * base64url 的编解码实现在 core 里（**不用 Node 的 Buffer**——浏览器没有 Buffer）。
+ */
+export function buildInviteLink(
+  baseUrl: string,
+  credentials: RoomCredentials,
+  endpoints?: { peers?: readonly string[]; relays?: readonly string[] },
+): InviteLink {
+  return {
+    href: buildInviteLinkCore(baseUrl, {
+      roomId: credentials.roomId,
+      roomKey: credentials.roomKey,
+      ...(endpoints?.peers ? { peers: endpoints.peers } : {}),
+      ...(endpoints?.relays ? { relays: endpoints.relays } : {}),
+    }),
+  }
 }
 
-export function parseInviteLink(href: string): { roomId: string; roomKey: Uint8Array } | null {
-  try {
-    const url = new URL(href)
-    const roomId = url.pathname.split('/').filter(Boolean).pop() ?? ''
-    const key = url.hash.replace(/^#/, '').replace(/^k=/, '')
-    if (!roomId || !key) return null
-    return { roomId, roomKey: new Uint8Array(Buffer.from(key, 'base64url')) }
-  } catch {
-    return null
-  }
+/**
+ * 解析邀请链接（S1 发现策略）。
+ * @returns 解析结果；链接不合法时返回 null
+ */
+export function parseInviteLink(href: string): {
+  roomId: string
+  roomKey: Uint8Array
+  peers: string[]
+  relays: string[]
+} | null {
+  return parseInviteLinkCore(href)
 }
 
 /** 持久化配置 */
@@ -81,6 +105,15 @@ export interface RoomOptions {
   persistence?: PersistenceConfig
   /** anti-entropy 间隔（毫秒），0 = 关闭 */
   antiEntropyIntervalMs?: number
+  /**
+   * 邀请链接（S1 发现策略）。
+   *
+   * 传了就用链接里的 roomKey 与接入地址（peer / relay）入房；
+   * 与 roomKey 同时传时以链接为准。
+   */
+  inviteHref?: string
+  /** 发现模块开关（DESIGN.md §8） */
+  discovery?: DiscoveryConfig
 }
 
 /** 一个已入房的会话 */
@@ -113,7 +146,9 @@ export async function joinRoom(
   options: RoomOptions = {},
   baseUrl = 'https://app.example',
 ): Promise<RoomSession> {
-  const roomKey = options.roomKey ?? generateRoomKey()
+  // S1：邀请链接优先——链接里的 fragment 带着房间密钥与接入地址
+  const invite = options.inviteHref ? parseInviteLinkCore(options.inviteHref) : null
+  const roomKey = invite?.roomKey ?? options.roomKey ?? generateRoomKey()
   const material = deriveRoomMaterial(roomKey)
 
   const doc = new Y.Doc()
@@ -129,7 +164,19 @@ export async function joinRoom(
     relays: options.relays,
     bootstrapPeers: options.bootstrapPeers,
     listen: options.listen,
+    discovery: options.discovery,
   })
+
+  // S1：按邀请链接里的地址拨号（先 relay 后 peer）
+  if (invite) {
+    const endpoints = {
+      relays: [...(invite.relays ?? []), ...(options.relays ?? [])],
+      peers: [...(invite.peers ?? [])],
+    }
+    if (endpoints.relays.length > 0 || endpoints.peers.length > 0) {
+      await dialViaInvite(node, endpoints)
+    }
+  }
 
   const provider = new Libp2pYjsProvider(node, doc, awareness, {
     topic: material.topic,

@@ -6,6 +6,7 @@
 export * from './protocol/auth.js'
 export * from './protocol/constants.js'
 export * from './protocol/framing.js'
+export * from './protocol/invite.js'
 export * from './protocol/rate-limit.js'
 export * from './protocol/sync.js'
 export * from './schema.js'

@@ -11,6 +11,7 @@
  *   /                      → tools/browser/indexeddb-smoke.html
  *   /render                → tools/browser/render-smoke.html（M2 rAF 压测页）
  *   /relay                 → tools/browser/relay-e2e.html（M3 relay 端到端页）
+ *   /wb, /wb/<roomId>      → tools/browser/invite-e2e.html（M4 邀请链接端到端页）
  *   /node_modules/...      → 仓库 node_modules
  *   /packages/...          → 仓库 packages
  *   其余按仓库根解析；**无扩展名时自动补 .js / /index.js / .mjs**
@@ -65,6 +66,12 @@ async function resolveFile(urlPath) {
 const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+    // ⚠️ 请求日志格式固定为 "REQ <method> <path>"：
+    //    1) 不能以 '/' 开头 —— relay 进程的 multiaddr 解析靠 startsWith('/')；
+    //       本行属于静态服务器，但保持同一「以 '/' 开头即 multiaddr」的约定更安全。
+    //    2) 只记 path（不含 query/fragment）：浏览器端请求永远不该带上房间密钥，
+    //       密钥必须留在 fragment 里由前端解析——这条日志就是安全口径的证据。
+    console.log(`REQ ${req.method ?? 'GET'} ${url.pathname}`)
     let file = null
     if (url.pathname === '/' || url.pathname === '/index.html') {
       file = path.join(here, 'indexeddb-smoke.html')
@@ -72,6 +79,8 @@ const server = http.createServer(async (req, res) => {
       file = path.join(here, 'render-smoke.html')
     } else if (url.pathname === '/relay' || url.pathname === '/relay.html') {
       file = path.join(here, 'relay-e2e.html')
+    } else if (url.pathname === '/wb' || url.pathname.startsWith('/wb/')) {
+      file = path.join(here, 'invite-e2e.html')
     } else {
       file = await resolveFile(url.pathname)
     }

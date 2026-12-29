@@ -14,6 +14,7 @@
  * 打包方式见 tools/browser/build-browser-bundle.mjs。
  */
 export * from './browser-node.js'
+export * from './discovery.js'
 export * from './guard.js'
 export * from './provider.js'
 
@@ -65,6 +66,11 @@ export {
   deriveRoomMaterial,
   generateRoomKey,
   validatePayload,
+  // invite（S1 邀请链接：浏览器侧要能解析 fragment 里的房间密钥）
+  base64UrlEncode,
+  base64UrlDecode,
+  buildInviteLink,
+  parseInviteLink,
   // schema
   createDoc,
   elementsMap,
@@ -84,6 +90,8 @@ export type {
   TokenBucketState,
   RoomMaterial,
   PayloadVerdict,
+  InviteLinkInput,
+  ParsedInviteLink,
   Element,
   ElementType,
   Style,

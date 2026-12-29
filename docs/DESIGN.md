@@ -1,7 +1,7 @@
 # 去中心化无限画布白板：基于 libp2p + CRDT 的可行性修正与实现方案
 
-> 文档版本：v1.9
-> 编写日期：2026-12-28（M1 落地于 2026-12-29；M1 加固轮于 2026-12-29 收尾；真实浏览器 IndexedDB 实测于 2026-12-29 完成；M1 收尾轮于 2026-12-29 完成；M2 渲染层于 2026-12-29 落地并完成真机压测；M3 基础设施于 2026-12-30 落地并完成真 Chrome 经 relay 双向同步实测）
+> 文档版本：v2.0
+> 编写日期：2026-12-28（M1 落地于 2026-12-29；M1 加固轮于 2026-12-29 收尾；真实浏览器 IndexedDB 实测于 2026-12-29 完成；M1 收尾轮于 2026-12-29 完成；M2 渲染层于 2026-12-29 落地并完成真机压测；M3 基础设施于 2026-12-30 落地并完成真 Chrome 经 relay 双向同步实测；M4 房间发现于 2026-12-30 落地，S1/S2/S4 三策略各跑通一条完整加入流程）
 > 全部依赖版本、API 形态与协议行为均在编写当天于 npm 实查 + 本地烟测验证，验证脚本见附录 A。
 > v1.1 变更：§7.4 组帧实现回填为实测通过形态（`writeUint8Array`）；§7.2 补齐 `safePublish`/超时/异常兜底；§7.2.1 补齐 `isMember`/`guardAccept`/`metrics` 定义；§14.1 修正 bootstrap 配置位置；附录 A 增补 `provider-smoke.mjs` 实测输出与**覆盖边界**。
 > v1.2 变更（搭建 `libp2p-whiteboard` 项目骨架时由 `tsc -b` 暴露）：§7.1 node 工厂改为**按实测 API** 重写 —— 补 `@libp2p/ping@3.1.22` 依赖（kad-dht 硬依赖）、`services` 改用 `ServiceFactoryMap<T>` 泛型形态（`ServiceMap & {...}` 交叉类型）、`ServiceMap` 从 `@libp2p/interface` 导入；§14.1 修正 `circuitRelayServer` 限流项的真实位置（`reservations.maxReservations`，无顶层 `maxReservations`/`limit`）；§4 版本矩阵补 `@libp2p/ping`。
@@ -44,6 +44,12 @@
 > - §12 把 M3 标为**已完成（最小闭环）**，写明未做项（公网 relay 部署脚本、跨网转发与限流验证、浏览器 WebRTC 路径）。
 > - A.4「尚未实测」清单删掉「浏览器端 relay」一项并写清剩余边界。
 > - 附录 A：新增 **A.13**（`smoke:m3` 19/19 PASS 完整输出 + 三条 libp2p 3.x 致命坑）；脚本表补 4 个新脚本与 2 个新 npm script（`build:browser` / `smoke:m3`）；A.4 覆盖边界表补五行；A.5 增补第 59–64 条事实。
+> **v2.0 变更（M4 房间发现落地：S1 邀请链接 / S2 mDNS / S4 pubsub-peer-discovery 三策略各跑通一条完整加入流程）**：
+> - §8 新增 **§8.3 M4 已实现口径**：三条策略的能力边界表、「**发现 ≠ 连接**」等三条共同实测约束、S1 的链接形态与「密钥只在 fragment」、S4 必须有 bootstrap 枢纽的原因（GossipSub `doPX` 默认 false + 无订阅者时广播被跳过）。
+> - §5 目录结构补 `packages/core/src/protocol/invite.ts`、`packages/net/src/discovery.ts`、`tools/smoke/m4-discovery-smoke.mjs`、`tools/browser/{invite-e2e.html,run-m4-invite-e2e.mjs}`。
+> - §7.1 / §12 把 M4 标为**已完成（三条策略各跑通一条完整加入流程）**：原生端 `smoke:m4` 31/31、浏览器端 `smoke:m4b` 22/22，并写明未做项（S3 DHT 公网引导、跨网发现、枢纽生产化、浏览器 WebRTC 打洞）。
+> - §8.3 新增第四条共同实测约束：**地址会迟到、`peer:discovery` 不会补发**（发现层改为同时监听 `peer:update` 合并地址；发现会话必须在节点启动前挂上）。
+> - 附录 A：新增 **A.14**（M4 三策略实测完整输出 + 怎么读这组数字 + 本轮 7 个坑）；脚本表补 3 个新脚本与 2 个新 npm script（`smoke:m4` / `smoke:m4b`）；A.4 覆盖边界表补五行、「尚未实测」清单补 S3 DHT 与跨网发现两项；A.5 增补第 65–73 条事实；全量回归表补 v2.0 一轮（15 条命令）。
 
 ---
 
@@ -248,13 +254,14 @@ whiteboard/
 │  │     ├─ framing.ts            # 长度前缀组帧（跨 chunk 安全）
 │  │     ├─ sync.ts               # sync 流协议编解码
 │  │     ├─ auth.ts               # 房间密钥派生、base32/sha256、payload 校验
+│  │     ├─ invite.ts             # 邀请链接构造/解析 + base64url（M4，浏览器安全）
 │  │     └─ rate-limit.ts         # 令牌桶限流（纯逻辑，可脱离网络单测）
 │  ├─ net/                        # libp2p 层
 │  │  ├─ node.ts                  # createLibp2p 配置工厂（node 角色）
 │  │  ├─ browser-node.ts          # createBrowserNode 配置工厂（浏览器角色，M3）
 │  │  ├─ browser.ts               # net 包的 ./browser 子路径导出（M3）
 │  │  ├─ provider.ts              # YjsProvider（对外唯一入口）+ 30s anti-entropy
-│  │  ├─ discovery.ts             # 邀请链接 / mDNS / DHT / pubsub-peer-discovery
+│  │  ├─ discovery.ts             # 邀请链接 / mDNS / DHT / pubsub-peer-discovery（M4 落地）
 │  │  ├─ awareness-link.ts        # awareness 流管理 + 拓扑选择
 │  │  └─ guard.ts                 # 成员校验（公钥↔from 同源）+ 白名单 + 限流
 │  ├─ render/                     # 渲染层（M2）
@@ -275,6 +282,7 @@ whiteboard/
 │  ├─ unit/  ├─ integration/  ├─ net/  ├─ perf/  └─ fuzz/
 ├─ tools/
 │  ├─ smoke/                      # 本方案附录 A 的验证脚本
+│  │  └─ m4-discovery-smoke.mjs   # M4 原生端三策略（S2 mDNS + S4 pubsub-peer-discovery）
 │  ├─ shared/                     # Node 与浏览器共用的测试夹具
 │  │  └─ elements-fixture.mjs     # 元素生成（网格 / 旋转 / 多样式）
 │  └─ browser/                    # 真实浏览器实测
@@ -285,7 +293,9 @@ whiteboard/
 │     ├─ build-browser-bundle.mjs  # esbuild 打包浏览器 libp2p（M3）
 │     ├─ chrome-cdp.mjs            # 共用真 Chrome CDP 驱动（M3）
 │     ├─ relay-e2e.html            # M3 浏览器端 relay 端到端页
-│     └─ run-relay-e2e.mjs         # M3 端到端编排器（npm run smoke:m3）
+│     ├─ run-relay-e2e.mjs         # M3 端到端编排器（npm run smoke:m3）
+│     ├─ invite-e2e.html           # M4 浏览器端邀请链接页（S1）
+│     └─ run-m4-invite-e2e.mjs     # M4 邀请链接端到端编排器（npm run smoke:m4b）
 ```
 
 **分层原则**：`core` 不依赖 `net`/`render`（可单测）；`net` 不依赖 `render`；`app` 负责编排。
@@ -515,6 +525,20 @@ export async function createNode(opts: {
 3. `allowInsecureDial: true` 时传 `connectionGater: { denyDialMultiaddr: () => false }` —— 浏览器版 `connectionGater()` 只在 `denyDialMultiaddr == null` 时填默认值，显式传入即可覆盖（见 §14.1 运维要点）。
 
 浏览器端只引 `@libp2p-whiteboard/net/browser`（`packages/net/package.json` 的 `"./browser"` export），该入口额外导出 `peerIdFromString`，供页面把 relay / 对端 peerId 字符串转回 PeerId 对象。
+
+**v2.0 修正（发现策略必须在构造期可选）**：libp2p 的 `peerDiscovery` 是**构造期数组**，三种策略没法在运行期开关——所以「只跑一种策略的验收流程」要求建节点时就能选。两个工厂因此都新增了 `discovery` 开关：
+
+```ts
+export interface DiscoveryConfig {
+  mdns?: boolean                  // 原生端默认开
+  pubsubPeerDiscovery?: boolean   // **默认关**，需显式开启
+  intervalMs?: number             // pubsub-peer-discovery 广播间隔
+  topics?: readonly string[]      // 默认 ['/wb/discovery/v1']
+  listenOnly?: boolean            // 只订阅不广播（bootstrap 枢纽用）
+}
+```
+
+默认值刻意保持 M0–M3 的既有行为：**node 角色开 mDNS、bootstrap 有地址才开、pubsub-peer-discovery 默认关**；**browser 角色开 pubsub-peer-discovery、bootstrap 有地址才开**。理由是 M4 的 S4 验收需要一个「只监听不广播」的枢纽节点，而 S1 验收需要浏览器端**彻底关掉** pubsub-peer-discovery（否则测不出「链接本身就是入场券」）——两个方向都要求开关存在。
 
 ### 7.2 Provider 核心（本机烟测通过形态）
 
@@ -877,6 +901,29 @@ export class FrameReader {
 
 mDNS 发现同网段节点 → 直连（TCP+Noise）→ DCUtR 升级打洞（需双方都有 relay 预留）。
 
+### 8.3 M4 已实现口径（2026-12-30 实测）
+
+三条策略里 **S1 / S2 / S4 各跑通一条完整加入流程**（完整加入流程 = 发现对端 → 拨号 → 进同一个房间 → 双向同步（拉 + 推）+ awareness 互见）。S3（DHT）属公网原生节点能力，不在本地验收口径内。
+
+**共同的实测约束（写代码前必须知道）**：
+
+1. **发现 ≠ 连接**。libp2p 3.x 的 `#onDiscoveryPeer` 只把地址 merge 进 peerStore，**不自动拨号**；三条策略发现到对端后都必须**显式 `dial`**，且要传 **PeerId 对象**（传字符串会抛 `multiaddrs[0].getComponents is not a function`）。
+2. `peer:discovery` 事件派生自 `peer:update`（`previous == null`）——**只有 peerStore 里原本没有的 peer 才会触发**；重复发现不会再次触发，也不代表连接受理失败。
+3. mDNS 的 `gotResponse` 会把 multiaddr 里的 `/p2p/<peerId>` 段 decap 掉，所以拿到的地址**不含 peer id**，不能只拿地址串拨号。
+4. ⚠️ **地址会迟到，`peer:discovery` 不会补发**：对端首次广播可能带**空地址**，那一次就把 peer 写进了 peerStore，于是 `peer:discovery` 带着空数组触发；后续广播补上地址时 `previous != null`，**不会再有 `peer:discovery`**。所以 `packages/net/src/discovery.ts` 的发现层**同时监听 `peer:update`**，把已知 peer 的地址变化合并进来；发现会话也必须在节点启动**之前**挂上监听。
+
+**S1 邀请链接**（`packages/core/src/protocol/invite.ts`）：
+
+- 链接形态：`<base>/wb/<roomId>#k=<base64url(roomKey)>&p=<peer multiaddr 列表>&r=<relay multiaddr 列表>`
+- 房间密钥**只在 fragment 里**：fragment 不会随 HTTP 请求发出，静态服务器侧的 `REQ <method> <path>` 日志是这条安全口径的**可回归证据**（S1 端到端脚本直接断言日志里不含密钥）。
+- base64url **自实现**（不用 `Buffer` / `btoa`），core 与浏览器双端共用；`URLSearchParams` 承载 fragment 参数。
+- 拨号顺序：**先 relay 后 peer**——浏览器要先连上 relay，才能用 `/p2p-circuit` 拨到别人。
+- S1 流程里浏览器端**显式关掉 pubsub-peer-discovery**，否则测不出「链接本身就是入场券」。
+
+**S2 mDNS**（原生端零配置）：本机实测两个原生节点 25s 内互相发现成功，双向各拿到对方的 `/ip4/127.0.0.1/tcp/<port>` 地址；随后显式 dial 即连通。
+
+**S4 pubsub-peer-discovery**：**需要一个 bootstrap 枢纽**。pubsub-peer-discovery 的广播在「topic 上没有已知订阅者」时会被跳过（`_broadcast` 判 `getSubscribers(topic).length === 0`），而 GossipSub 的 `doPX` **默认 false**（无 peer exchange）、mesh 需要直接连接——所以 A/B 互相不认识时无法自行发现。落地口径：枢纽节点订阅 discovery topic 且 `listenOnly: true`（只订阅不广播），A/B 各自以枢纽地址做 `bootstrapPeers`，由 GossipSub 经枢纽把 topic 的 mesh 撑起来，实现 A↔B 的地址交换。断言里额外校验「拿到的地址是对方**自己的监听端口**」，以证明地址确实来自 pubsub 消息而非 bootstrap 枢纽。
+
 ---
 
 ## 9. 安全模型
@@ -1147,7 +1194,7 @@ export class SpatialIndex {
 | **M1 Provider** | 2 周 | `packages/core` + `packages/net` 成型，鉴权、限流、持久化（y-indexeddb / node:sqlite） | ✅ **M1 已完成且全部闭合**：鉴权 + 30s anti-entropy + 限流 + 指标 + 持久化接入（44/44 断言 PASS，见附录 A.6）；**加固轮**：晚加入自动同步、多节点（3 节点）收敛、重连自动重同步 + awareness 全量补发、洪泛/超大载荷攻击面验证、IndexedDB 后端（Node + fake-indexeddb）恢复（28/28 断言 PASS，见附录 A.7）；**真实浏览器实测**：`y-indexeddb` 在真实 Chrome 中写入/落盘/重开恢复 8/8 断言 PASS（见附录 A.8）；**收尾轮**：把三处「写了但没接线」补齐 —— R-Tree 空间索引去 O(n) 全表扫描（2 万次 upsert 6226ms → 48ms，**129.3 倍**）、`SpatialIndex` 接入 Y.Doc 元素表（新增 `element-index.ts`，监听顶层 map + 子 map 两层）、存储压缩接进三后端（SQLite / 内存 / IndexedDB，36/36 断言 PASS，见附录 A.9；浏览器端压缩真机 6 → 1 条，见附录 A.8） |
 | **M2 渲染层** | 2 周 | Canvas2D 渲染器、R-Tree 剔除、相机、LOD、基本图形/文本/路径 | 🚧 **已落地「只读渲染 + 相机交互」**（范围经用户拍板收窄）：`packages/render` 四件套（camera / lod / scene / renderer）+ `packages/core/src/geometry.ts` 旋转 AABB；Node 侧 `smoke:m2` 30/30、`smoke:m2p` 18/18 PASS；**真 Chrome rAF 压测 21/21 PASS**，1 万元素 / 500 可见稳态 ≈57fps（p50 17.5ms）、平移中 0 长帧、CPU p95 1.6ms（详见 §10.5 与附录 A.10–A.12）。**未做项**：元素编辑交互（拖拽/框选/改尺寸）、命中测试、离屏缓存、增量渲染、缩放中与增量更新的专项场景 |
 | **M3 基础设施** | 1.5 周 | Relay 节点（circuitRelayServer + webSockets）、bootstrap、部署脚本 | ✅ **最小闭环已完成**（本地可复现口径）：**真 Chrome 页面经 relay 连上原生节点并双向同步 Yjs 成功**，19/19 断言 PASS（见附录 A.13）。落地内容：`packages/net/src/browser-node.ts`（浏览器节点工厂）+ `packages/net/src/browser.ts`（`@libp2p-whiteboard/net/browser` 子路径）、`tools/browser/build-browser-bundle.mjs`（esbuild 打包浏览器 libp2p，产物 ~5.4MB、零 `node:` 内置模块残留）、`tools/browser/relay-e2e.html` + `run-relay-e2e.mjs`（`npm run smoke:m3`）。修掉三个真 bug：浏览器默认 gater 拒绝明文 ws/私有地址、libp2p 3.x `getPeers()` 返回 `PeerId[]`、**relay 预留带默认限额导致 GossipSub 全哑**。**未做项**：公网 relay 部署脚本与跨网转发/限流验证、浏览器 WebRTC 路径（DCUtR 打洞）、多浏览器并发房间 |
-| **M4 房间发现** | 1.5 周 | 邀请链接（含密钥 fragment）、mDNS、pubsub-peer-discovery | 三策略各跑通一条完整加入流程 |
+| **M4 房间发现** | 1.5 周 | 邀请链接（含密钥 fragment）、mDNS、pubsub-peer-discovery | ✅ **三策略各跑通一条完整加入流程**（本地可复现口径）：S1 邀请链接（真 Chrome，22/22 断言 PASS）、S2 mDNS + S4 pubsub-peer-discovery（原生双节点，31/31 断言 PASS，见附录 A.14）。落地内容：`packages/core/src/protocol/invite.ts`（浏览器安全的 base64url + 邀请链接构造/解析）、`packages/net/src/discovery.ts`（三策略统一发现层：`startDiscovery` / `dialViaInvite`）、`packages/net/src/node.ts` + `browser-node.ts` 的 `discovery` 开关、`packages/app/src/room.ts` 改用 core 的邀请链接（去掉 Node `Buffer` 依赖）、`tools/smoke/m4-discovery-smoke.mjs`（`npm run smoke:m4`）、`tools/browser/invite-e2e.html` + `run-m4-invite-e2e.mjs`（`npm run smoke:m4b`）。**未做项**：S3 DHT 公网引导（浏览器不可用，需公网原生节点）、跨网（不同子网）发现与验证、枢纽节点的生产化部署与鉴权、浏览器 WebRTC 打洞路径 |
 | **M5 性能与体验** | 2 周 | LOD、离屏缓存、增量渲染、抗锯齿、撤销/重做、在线成员栏 | §11.2 全部达标 |
 | **M6 加固与发布** | 1.5 周 | fuzz、限额、监控、错误上报、文档 | fuzz 无崩溃；可发内测 |
 | **合计** | **~11.5 周** | | |
@@ -1295,8 +1342,11 @@ const hasDirect = node.getConnections().some(c => c.limits == null)
 | `tools/browser/chrome-cdp.mjs` | **共用真 Chrome CDP 驱动**：拉起独立 Chrome 实例（`--headless=new` + 独立 profile）+ 连 CDP + 读页面 `__RESULTS__` + 取 console/网络诊断；供 M2/M3 两个 runner 复用 |
 | `tools/browser/relay-e2e.html` | **M3 浏览器端端到端页**：用打包产物建浏览器 libp2p 节点 → 连 ws relay → 建预留 → 经 `p2p-circuit` 拨原生 → 订阅房间 → 与原生 provider 双向同步 Yjs + awareness；输出断言与诊断快照 |
 | `tools/browser/run-relay-e2e.mjs` | **M3 端到端编排器**（`npm run smoke:m3`）：起 relay（tcp 9101 / ws 9102）+ 原生节点（tcp 9103）+ 静态服务器 → 拉真 Chrome 打开 `relay-e2e.html` → 汇总原生侧与浏览器侧断言 → 有 FAIL 则退出码 1 |
+| `tools/smoke/m4-discovery-smoke.mjs` | **M4 原生端三策略**（`npm run smoke:m4`）：S1 邀请链接编解码单元断言（base64url RFC 4648 §10 向量 + 二进制 roundtrip + 密钥只在 fragment + 坏链接被拒）+ **S2 mDNS** 双节点（9201/9202）发现→拨号→房间同步 + **S4 pubsub-peer-discovery**（枢纽 9203 只监听，A 9204 / B 9205 交换地址）→拨号→房间同步（31 断言） |
+| `tools/browser/invite-e2e.html` | **M4 浏览器端邀请链接页**（S1）：`parseInviteLink(location.href)` 取 fragment 里的房间密钥与接入地址 → **关掉 pubsub-peer-discovery**（证明只靠链接）→ 按链接先拨 relay 再拨 `/p2p-circuit` peer → 用链接里的密钥派生 topic → 进房 → 推（写 `from-browser`）+ 拉（`syncWith` 取 `from-native`）+ awareness 互见 |
+| `tools/browser/run-m4-invite-e2e.mjs` | **M4 邀请链接端到端编排器**（`npm run smoke:m4b`）：起 relay（tcp 9301 / ws 9302）+ 原生节点（9303）+ 静态服务器 → 用 `core.buildInviteLink` 造带 fragment 的邀请链接 → 拉真 Chrome 打开该链接 → 汇总浏览器侧与原生侧断言 → 额外断言**静态服务器请求日志里不含房间密钥**（22 断言） |
 
-npm scripts：`npm run smoke` / `smoke:compiled` / `smoke:sync` / `smoke:gossip` / **`smoke:m1`** / **`smoke:m1b`** / **`smoke:m1c`** / **`smoke:m2`** / **`smoke:m2p`** / **`bench:render`** / **`build:browser`** / **`smoke:m3`** / `probe`。
+npm scripts：`npm run smoke` / `smoke:compiled` / `smoke:sync` / `smoke:gossip` / **`smoke:m1`** / **`smoke:m1b`** / **`smoke:m1c`** / **`smoke:m2`** / **`smoke:m2p`** / **`bench:render`** / **`build:browser`** / **`smoke:m3`** / **`smoke:m4`** / **`smoke:m4b`** / `probe`。
 | `probe-peer-id.mjs` | 校验 `@libp2p/peer-id` 导出 `peerIdFromPublicKey` 等 |
 | `probe-framing.mjs` | 校验 lib0 `readVarUint` 在字节不足时的行为与 `dec.pos` 语义 |
 
@@ -1420,10 +1470,18 @@ multiaddrs:
 | **M3 双向同步两条路径** | 「拉」：原生元素**入房前写入、从不广播** → 浏览器只能经差量同步（sync step1/step2）拉到；「推」：浏览器元素经 **GossipSub 增量**被原生收到（原生 `appliedUpdates=1`） |
 | **M3 relay 预留与转发** | relay 进程能创建预留、接受 `p2p-circuit` 拨号并转发（浏览器↔原生数据往返成功）；**预留限额默认关闭**（`applyDefaultLimit: false`），开启后 GossipSub 失效（见 A.5 第 61 条） |
 | **M3 原生指标** | 浏览器接入后原生 `peerSyncs=2`、`peerSyncErrors=0`、`awarenessExchanges=2`、`publishErrors=0`、`appliedUpdates=1`、`rejected` 七类全 0 |
+| **M4 S1 邀请链接** | 真 Chrome 打开带 fragment 的邀请链接 → 从链接解析出房间密钥与 relay/peer 地址 → **关掉 pubsub-peer-discovery**（证明只靠链接）→ 经 relay + `/p2p-circuit` 拨到原生节点 → 双向同步 Yjs + awareness 互见；22/22 断言 PASS（见 A.14） |
+| **M4 S1 密钥不出网** | 静态服务器逐条打印 `REQ <method> <path>`，端到端脚本断言其中**不含房间密钥**（fragment 不随 HTTP 请求发出）——这是可回归的安全口径证据（见 A.14） |
+| **M4 S2 mDNS** | 两个原生节点 25s 内**双向**互相发现（各拿到对方 `/ip4/127.0.0.1/tcp/<port>` 地址）→ 显式 dial 连通 → 同房双向同步 + awareness 互见（见 A.14） |
+| **M4 S4 pubsub-peer-discovery** | 枢纽节点（`listenOnly`，不广播）+ A/B 以枢纽为 `bootstrapPeers` → A/B **互拿到对方自己监听端口的地址**（证明地址来自 pubsub 消息而非 bootstrap）→ dial 连通 → 同房双向同步 + awareness 互见（见 A.14） |
+| **M4 邀请链接编解码** | base64url 对齐 RFC 4648 §10 官方向量（`f`/`fo`/`foo`/`foob`/`fooba`/`foobar` → `Zg`/`Zm8`/…）；二进制 roundtrip 逐字节一致；坏密钥长度与垃圾链接均被拒（见 A.14） |
 
 **尚未实测**（属于 §13 测试矩阵里后续阶段要做的事，本文任何指标都不代表它们已通过）：
 
 - **公网 relay 部署**、跨网转发与 Circuit Relay v2 预留/限流参数的**跨网**验证（本地 relay 进程已能启动并完成真实转发，见 A.13）
+- **S3 DHT 房间公告**（`kadDHT` 以 `roomId` 为 key 的 `put/get`）与**公网原生节点做 DHT 引导**（浏览器不可用；M4 的本地验收口径不含 DHT，见 A.14）
+- **跨网（不同子网）房间发现**与验证（M4 三条策略均在本机同一网段/回环验证；mDNS 天然限同局域网，pubsub-peer-discovery 需公网枢纽）
+- **pubsub-peer-discovery 枢纽的生产化**：鉴权、限流、多枢纽、地址公告的隐私边界（M4 用的是本地只监听枢纽）
 - **浏览器 WebRTC / DCUtR 打洞**路径（M3 只验了 relay 路径；`createBrowserNode({ webRTC: false })` 关掉 STUN 噪声）
 - **浏览器端 mDNS**（浏览器本就无 mDNS 能力）
 - DHT `put/get` 房间公告
@@ -1503,6 +1561,15 @@ multiaddrs:
 62. **libp2p 3.x 的 `transportManager.listen()` 收 Multiaddr 对象数组**，不收字符串；`node.dial()` 与 `dialProtocol()` 同样要**对象**（Multiaddr / PeerId），传字符串会抛 `multiaddrs[0].getComponents is not a function`。（v1.9）
 63. **确定性建立 relay 预留的入口是 `transportManager.listen([<relayAddr>/p2p-circuit])`**：`circuit-relay-v2` v4 的 `CircuitListen` 分支会走 `addRelay(peer, 'configured')`，不依赖 DHT 或 peer discovery。（v1.9）
 64. **浏览器必须打包，不能靠裸 import map 加载 libp2p**：libp2p 依赖树混着 Node-only 包，import map 救不了。`esbuild` 用 `platform: 'browser'` 读取各包的 `browser` 字段完成映射（noise → WebCrypto、webrtc → node-datachannel 浏览器 shim、multiformats sha2 → @noble/hashes），本项目产物 **5,413,054 字节**、**零 `node:` 内置模块残留**。（v1.9）
+65. ⚠️ **「发现」不等于「连接」**：libp2p 3.x 的 `#onDiscoveryPeer`（`libp2p/src/libp2p.ts`）只做 `peerStore.merge(peer, {multiaddrs})`，**不触发任何拨号**。三种发现策略（mDNS / bootstrap / pubsub-peer-discovery）拿到的都只是「地址」，**连接必须由业务侧显式 `dial`**。（v2.0）
+66. **`peer:discovery` 事件派生自 `peer:update` 且只在 `previous == null` 时派发**：即「peerStore 里原本没有这个 peer」才触发。同一 peer 被重复发现**不会**再次触发该事件——排查「为什么只收到一次发现」时不要误判为 bug。（v2.0）
+67. **`@libp2p/mdns` 的 `gotResponse` 会把 multiaddr 里的 `/p2p/<peerId>` 段 decap 掉**（`query.js` 里 `addr.decapsulateCode(CODE_P2P)`），所以 mDNS 发现的地址**不含 peer id**；拨号必须传 PeerId 对象，不能只拿地址串。另外 `gotQuery` 只发布 link-local / 私有地址。（v2.0）
+68. ⚠️ **`@libp2p/pubsub-peer-discovery` 不是一个自举的发现网**：`start()` 是空实现，订阅与首次广播发生在 `afterStart()`；`_broadcast()` 在 `pubsub.getSubscribers(topic).length === 0` 时**直接跳过广播**；`_onMessage` 要求 `isStarted()`（`intervalId != null`）才处理；`listenOnly: true` 表示只订阅不广播。叠加 GossipSub 的 **`doPX` 默认 false**（无 peer exchange）与「mesh 需要直接连接」，结论是：**必须有至少一个共同 peer（bootstrap 枢纽）把 topic 的 mesh 撑起来**，否则两个互不相识的节点永远发现不了彼此。（v2.0）
+69. **GossipSub 的 mesh 成形需要时间且靠订阅传播驱动**：`subscribe` 会向所有**已连接** peer 发 SUBSCRIBE，收到 SUBSCRIBE 的对端会立刻把本端 graft 进 mesh，新连接建立时也会立刻把自身订阅发给对端。所以「订阅关系传播」是发现链路里的必要一环（`getSubscribers(topic)` 是唯一的判定依据）。（v2.0）
+70. **房间密钥必须放在 URL 的 fragment 里**（`#k=...`）：fragment **不会**随 HTTP 请求发给服务器，因此「密钥不出网」是浏览器端可回归的性质——只要用 `location.hash` 解析，就天然满足；反例是把密钥放进 query string（`?k=`），那会进服务器访问日志。本项目用 `URLSearchParams` 承载 fragment 参数，且 base64url **自实现**（不用 `Buffer` / `btoa`，后者在浏览器不可用且 Node-only 依赖会污染 core 的浏览器安全性）。（v2.0）
+71. ⚠️ **地址会「迟到」，而 `peer:discovery` 不会补发**：pubsub-peer-discovery 的首次广播有可能带上**空地址**（节点刚起来时 `addressManager.getAddresses()` 还是空的）。此时该 peer **第一次**进 peerStore，`peer:discovery` 就带着空地址触发了一次；后续广播再补上地址时 `previous != null`，**不会再有 `peer:discovery`**。后果：只听 `peer:discovery` 的发现层会把这个 peer 的地址永远停在空数组（实测表现为 `smoke:m4` 间歇性失败：同一份代码有时 31/31 有时 30/31）。**修法**：发现层同时监听 `peer:update`，把**已知** peer 的地址变化合并进来（`packages/net/src/discovery.ts`）。（v2.0）
+72. ⚠️ **发现会话必须在节点启动前挂上监听**：`peer:discovery` 一辈子只触发一次，挂晚了就永久错过。harness 里 `startDiscovery(node, …)` 必须在 `node.start()` **之前**调用。（v2.0）
+73. **libp2p 的 `peer:discovery` 分不清「网络里发现的」和「我们主动拨过去的」**：只要 peerStore 里第一次出现这个 peer 就会触发，所以 **bootstrap 枢纽也会出现在发现列表里**。判断「某个对端是不是被我发现的」只能用 PeerId 匹配，不能用「列表里没有枢纽」这种间接判据。（v2.0）
 
 ### A.6 M1 里程碑烟测实测输出（`npm run smoke:m1`，2026-12-29，44/44 PASS）
 
@@ -1980,6 +2047,37 @@ METRICS: {
 > 与 A.12 那次的差异（p50 17.5ms → 16.7ms、场景 A CPU p95 1.6ms → 3.4ms）属于**无头 Chrome 虚拟 vsync 与调度抖动**，
 > 同一份代码不同轮次本就会漂（见 A.5 第 58 条）。判断口径不变：**看单帧 CPU 成本与长帧数，不看合成器给的 fps**。
 
+**全量回归（v2.0，M4 落地后，2026-12-30）**：**15 条命令全部 exit=0**（`npm run build` exit 0）：
+
+| 命令 | 结果 |
+|---|---|
+| `npm run build` | PASS（`tsc -b`，零类型错误） |
+| `npm run build:browser` | PASS（bundle 5,440,477 字节，零 `node:` 残留） |
+| `npm run smoke` | PASS（9 断言） |
+| `npm run smoke:compiled` | PASS（10 断言） |
+| `npm run smoke:sync` | PASS（5 断言） |
+| `npm run smoke:gossip` | PASS |
+| `npm run smoke:m1` | PASS（40 断言） |
+| `npm run smoke:m1b` | PASS（27 断言） |
+| `npm run smoke:m1c` | PASS（39 断言） |
+| `npm run smoke:m2` | PASS（30 断言） |
+| `npm run smoke:m2p` | PASS（18 断言） |
+| `npm run smoke:m3` | PASS（19 断言，真 Chrome 经 relay 双向同步，见 A.13） |
+| `npm run smoke:m4` | PASS（**31 断言**，M4 原生端 S1 编解码 + S2 mDNS + S4 pubsub，见 A.14.1） |
+| `npm run smoke:m4b` | PASS（**22 断言**，M4 浏览器端 S1 邀请链接，见 A.14.2） |
+| `npm run bench:render` | PASS（21 断言，真 Chrome rAF） |
+
+> 断言数口径沿用 A.12 的做法：`smoke:m3` / `smoke:m4` / `smoke:m4b` / `bench:render` 的条数是**本轮实测输出里逐条数出来的**；
+> 其余脚本的条数沿用 v1.8 轮已核对过的记录。
+>
+> **v2.0 修掉的两个「回归会卡死」问题**：① `tools/browser/chrome-cdp.mjs` 的 `Cdp.send()` 每次调用都注册一个 60 秒
+> `setTimeout` 却从不清除 → 每个 CDP 调用都给事件循环留一个存活句柄，脚本跑完不退出；已在 settle 时 `clearTimeout`。
+> ② 两个浏览器 runner 的 `finally` 里 `await nativeNode.stop()` **可能永不 resolve**（DHT / dcutr 内部句柄）→
+> runner 打印完断言就永久挂住，批量回归直接卡死；已改为 `Promise.race([node.stop(), 3s])` + 结尾 1.2s 后 `process.exit(code)`。
+> 修完后 `smoke:m3` / `smoke:m4b` 各自能在十几秒内**自行退出**（此前会挂住）。
+>
+> **稳定性**：修完「地址迟到」那个间歇性失败后，`npm run smoke:m4` **连跑 6 次全部 exit=0**（每次约 6 秒）。
+
 ### A.13 M3 端到端实测输出（`npm run smoke:m3`，2026-12-30，19/19 PASS）
 
 **测法**（本地可复现的最小闭环：relay + 原生节点 + **真 Chrome** 页面，经 relay 双向同步 Yjs）：
@@ -2047,6 +2145,123 @@ native provider metrics: {"publishErrors":0,"streamErrors":0,"appliedUpdates":1,
 
 - **浏览器侧断言数**：本节 19 条是**合并后**的总数（原生侧 6 条 + 浏览器侧 13 条）。浏览器侧原始条目在页面的 `__RESULTS__` 里。
 - **本轮只验 relay 路径**：`createBrowserNode({ webRTC: false })` 关掉了 WebRTC，避免 STUN 噪声干扰断言。WebRTC / DCUtR 打洞路径留待后续。
+
+### A.14 M4 房间发现三策略实测输出（2026-12-30）
+
+M4 的验收语是「**三策略各跑通一条完整加入流程**」。本项目的「完整加入流程」口径（沿用 M3 的 provider 断言口径）：
+
+> **发现对端 → 显式拨号 → 进同一个房间 → 双向同步（拉 + 推）+ awareness 互见**
+
+- **拉**：A 侧元素在**入房前**写入（不广播）→ B 只能靠**差量同步**拿到；
+- **推**：B 侧元素在**发现 peer 之后**写入 → A 靠 **GossipSub 增量**收到。
+
+S1 / S2 / S4 各跑一条；S3（DHT）属公网原生节点能力，不在本地验收口径内。
+
+#### A.14.1 原生端：S2 mDNS + S4 pubsub-peer-discovery（`npm run smoke:m4`，31/31 PASS）
+
+```
+──── S1 邀请链接编解码 ────
+[ ok ] base64url-empty
+[ ok ] base64url-f
+[ ok ] base64url-fo
+[ ok ] base64url-foo
+[ ok ] base64url-foob
+[ ok ] base64url-fooba
+[ ok ] base64url-foobar
+[ ok ] base64url-roundtrip-binary  — 0,1,250,255,128
+[ ok ] invite-parsed  — https://app.example/wb/l4mchandhfuwsy3j#k=oz-PIOkBzrbz6f-TeHq3TB_ugf1HVJ3PVDLw_BFnVIY&p=%2Fip4%2F1.2.3.4%2Ftcp%2F4001%2Fp2p%2F12D3KooWPeerOne&r=%2Fip4%2F5.6.7.8%2Ftcp%2F9002%2Fws%2Fp2p%2F12D3KooWRelay
+[ ok ] invite-room-id-roundtrip  — l4mchandhfuwsy3j
+[ ok ] invite-key-roundtrip
+[ ok ] invite-peers-parsed  — /ip4/1.2.3.4/tcp/4001/p2p/12D3KooWPeerOne
+[ ok ] invite-relays-parsed  — /ip4/5.6.7.8/tcp/9002/ws/p2p/12D3KooWRelay
+[ ok ] invite-key-in-fragment-only  — 密钥只出现在 # 之后
+[ ok ] invite-rejects-bad-key  — 长度不对的密钥必须被拒
+[ ok ] invite-rejects-garbage
+
+──── S2 mDNS ────
+  [mdns] 两个节点已启动，等待互相发现…
+[ ok ] mdns-discovered-both-ways  — A→B=/ip4/127.0.0.1/tcp/9202 B→A=/ip4/127.0.0.1/tcp/9201
+[ ok ] mdns-dial-connected  — A peers=12D3KooWGVYWYLRmBe3vQho8iFgFjnu7wQnQVWmQCv24671RixuR
+[ ok ] mdns-topic-subscriptions-propagated  — A→B=true B→A=true
+[ ok ] mdns-pull-diff-sync  — B 收到 A 的 mdns-from-a
+[ ok ] mdns-push-gossipsub  — A 收到 B 的 mdns-from-b
+[ ok ] mdns-awareness-mutual  — A看到B=true B看到A=true
+
+──── S4 pubsub-peer-discovery ────
+[ ok ] pubsub-hub-started  — /ip4/127.0.0.1/tcp/9203/p2p/12D3KooWGZtdjeR11tYgKahTJJZgoFuuqpuXzU5hmhRkkuj9gH1n
+  [pubsub] hub/A/B 已启动，等待地址交换…
+[ ok ] pubsub-discovery-exchanged  — A 看到 B: /ip4/127.0.0.1/tcp/9205 / B 看到 A: /ip4/127.0.0.1/tcp/9204
+[ ok ] pubsub-address-is-peer-own  — A 看到的 B 地址: /ip4/127.0.0.1/tcp/9205
+[ ok ] pubsub-address-is-peer-own-reverse  — B 看到的 A 地址: /ip4/127.0.0.1/tcp/9204
+[ ok ] pubsub-dial-connected  — A peers=12D3KooWGZtdjeR11tYgKahTJJZgoFuuqpuXzU5hmhRkkuj9gH1n,12D3KooWBzNUZxsXhpYtd2tpV9aQxTk5nn5YUU8nd3tXPq6qZBoK
+[ ok ] pubsub-topic-subscriptions-propagated  — A→B=true B→A=true
+[ ok ] pubsub-pull-diff-sync  — B 收到 A 的 pubsub-from-a
+[ ok ] pubsub-push-gossipsub  — A 收到 B 的 pubsub-from-b
+[ ok ] pubsub-awareness-mutual  — A看到B=true B看到A=true
+
+断言 31 条：PASS 31 / FAIL 0
+```
+
+> 上面是一次实测实录：roomId、房间密钥与 PeerId **每轮随机**，端口是固定的（9201–9205）。
+> 修完「地址迟到」那个间歇性失败后，本命令**连跑 6 次全部 exit=0**。
+
+**怎么读这组数字**：
+
+| 断言 | 证明了什么 |
+|---|---|
+| `mdns-discovered-both-ways` | mDNS **双向**发现成立：A 拿到 B 的 `:9202`，B 拿到 A 的 `:9201`（同一网段、回环，实测可用） |
+| `pubsub-address-is-peer-own` | A 看到的 B 的地址是 **B 自己的监听端口 `:9205`**，而不是枢纽的 `:9203` —— 地址确实来自 pubsub 消息，是这条策略成立的**关键判据**（否则可能只是把 bootstrap 地址抄了一遍） |
+| `*-dial-connected` | 发现 ≠ 连接：必须显式 `dial` 才真的连上 |
+| `*-topic-subscriptions-propagated` | 订阅关系经 GossipSub 传播到对端（`getSubscribers(topic)` 可见） |
+| `*-pull-diff-sync` | **「拉」路径**成立（A 入房前写入、从不广播） |
+| `*-push-gossipsub` | **「推」路径**成立（B 的新写入经 GossipSub 增量到达 A） |
+| `*-awareness-mutual` | awareness 双通道在同房状态下互见 |
+
+#### A.14.2 浏览器端：S1 邀请链接（`npm run smoke:m4b`，22/22 PASS）
+
+**测法**：编排器起 relay（tcp `9301` + ws `9302`）+ 原生房间节点（`9303`）+ 静态服务器 → 用 `core.buildInviteLink` 造一条**带 fragment** 的邀请链接 → 拉真 Chrome 打开**这条链接** → 页面从 `location.hash` 解析密钥与地址 → **关掉 pubsub-peer-discovery**（否则测不出「链接本身就是入场券」）→ 先拨 relay 再拨 `/p2p-circuit` peer → 用链接里的密钥派生 topic → 进房同步。
+
+```
+[ ok ] invite-parsed  — roomId=hrmqnhh2nyusczlv keyBytes=32 peers=1 relays=1
+[ ok ] invite-key-in-fragment  — hash 前 60 字符：#k=fq4Dz7O1U1G2TO6z74Bw94YLQnWrZifV3c4NMfDesgs&p=%2Fip4%2F12…
+[ ok ] topic-derived-from-key  — /whiteboard/v1/zbksyrx6go5mgeuvqtdwhvzqjj52wd4xwj6xa6ea5hrs5y6l2bma
+[ ok ] browser-node-started  — peerId=12D3KooWSPE68kpQgF3ABaYhQK2CMyYYPNxbJWcy1uHPSL7cuYQY
+[ ok ] relay-connected  — /ip4/127.0.0.1/tcp/9302/ws/p2p/12D3KooWLCZCyVaB9etHw5GTgJA7kRdS5EGwAARmYtGGbNAwXkX1 → 12D3KooWLCZCyVaB9etHw5GTgJA7kRdS5EGwAARmYtGGbNAwXkX1
+[ ok ] room-peer-connected  — /ip4/127.0.0.1/tcp/9302/ws/p2p/12D3KooWLCZCyVaB9etHw5GTgJA7kRdS5EGwAARmYtGGbNAwXkX1/p2p-circuit/p2p/12D3KooWGBZTCpZDK2LBs6PFhAHfL91xeZVo3deyPUmgJX7F5uRQ → 12D3KooWGBZTCpZDK2LBs6PFhAHfL91xeZVo3deyPUmgJX7F5uRQ
+[ ok ] provider-started  — topic=/whiteboard/v1/zbksyrx6go5mgeuvqtdwhvzqjj52wd4xwj6xa6ea5hrs5y6l2bma
+[ ok ] room-peer-subscribed  — 12D3KooWGBZTCpZDK2LBs6PFhAHfL91xeZVo3deyPUmgJX7F5uRQ
+[ ok ] browser-element-written  — id=from-browser
+[ ok ] received-native-element  — id=from-native（经差量同步拉取）
+[ ok ] received-native-awareness  — 看到 native-side
+[ ok ] native-received-browser-element  — id=from-browser
+[ ok ] native-provider-applied-updates  — appliedUpdates=1
+[ ok ] native-provider-peer-syncs  — peerSyncs=2
+[ ok ] native-provider-no-publish-errors  — publishErrors=0
+[ ok ] native-sees-browser-peer  — ["12D3KooWLCZCyVaB9etHw5GTgJA7kRdS5EGwAARmYtGGbNAwXkX1","12D3KooWSPE68kpQgF3ABaYhQK2CMyYYPNxbJWcy1uHPSL7cuYQY"]
+[ ok ] key-not-sent-in-http-request  — 共 3 条请求，无密钥
+
+断言 22 条：PASS 22 / FAIL 0
+```
+
+**怎么读这组数字**：
+
+| 断言 | 证明了什么 |
+|---|---|
+| `room-peer-connected` | 浏览器是**只靠邀请链接**找到原生节点的：地址来自链接的 fragment，且页面**关掉了** pubsub-peer-discovery |
+| `topic-derived-from-key` | 链接里的 32 字节密钥派生出与原生端**完全相同**的 topic —— 两端凭同一把密钥入同一个房间 |
+| `received-native-element` | **「拉」路径**成立（原生元素入房前写入、从未广播，浏览器只能靠差量同步拿到） |
+| `native-received-browser-element` + `appliedUpdates=1` | **「推」路径**成立（浏览器元素经 GossipSub 增量被原生应用） |
+| `key-not-sent-in-http-request` | **安全口径**：静态服务器的逐条请求日志（`REQ <method> <path>`）里**不含房间密钥** —— 密钥只存在于 fragment，从未离开浏览器 |
+
+#### A.14.3 本轮踩到的坑（均已修，详见 A.5 第 65–70 条）
+
+1. ⚠️ **`peer:discovery` 只在「peerStore 里原本没有这个 peer」时触发**（`peer:update` 且 `previous == null`）。第一版 harness 反复等同一个 peer 的第二次事件，直接卡死。修法：断言改为「按 PeerId 匹配到**第一个**发现事件即算通过」，且**双向等待并行发起**（串行等两次会让耗时翻倍）。
+2. ⚠️ **发现 ≠ 连接**：libp2p 不会自动拨号。第一版 harness 只等发现事件就去建 provider，结果 `getSubscribers()` 恒空、同房同步全哑。修法：显式 `dial(peer.id)`（**传 PeerId 对象**）。
+3. ⚠️ **pubsub-peer-discovery 需要 bootstrap 枢纽**：两个互不相识的节点之间没有共同 peer，而 GossipSub `doPX` 默认 false、`pubsub-peer-discovery` 的广播在无订阅者时被跳过 → 永远发现不了。修法：加一个只订阅不广播（`listenOnly: true`）的枢纽节点，A/B 以它为 `bootstrapPeers`。
+4. ⚠️ **mDNS 发现的地址不含 `/p2p/<peerId>` 段**（`gotResponse` 里 decap 了），只拿地址串拨号会失败；必须传 PeerId 对象。
+5. **跑测脚本必须硬退出**：libp2p 的 DHT / mDNS / peerDiscovery 会留下定时器句柄，`node.stop()` 之后进程仍挂住不退出（第一版脚本被外部超时杀掉，输出全丢）。修法：结尾用 `process.exit(code)`，并把输出重定向到日志文件（PowerShell 管道会把输出全缓冲住，看不到进度）。浏览器端两个 runner（`run-relay-e2e.mjs` / `run-m4-invite-e2e.mjs`）另有一个坑：`nativeNode.stop()` **可能永不 resolve**（DHT/dcutr 内部句柄），`await` 它会让 runner 在打印完断言后永久挂住，批量回归直接卡死。修法：`Promise.race([node.stop(), setTimeout(3000)])` + 结尾 1.2s 后 `process.exit(code)`（留缓冲时间，否则 stdout 是管道时会截断输出）。
+6. ⚠️ **地址会迟到，`peer:discovery` 不会补发**（详见 A.5 第 71 条）：`pubsub-address-is-peer-own` 曾**间歇性**失败（同代码有时 31/31、有时 30/31）——对端首次广播带的是空地址，于是 `peer:discovery` 带着空数组触发了一次，之后地址补齐也不再有事件。修法：**发现层同时监听 `peer:update`**，把已知 peer 的地址变化合并进来；harness 侧改为「等地址补齐再断言」（最多等 20s），而不是拿到发现事件就立刻断言。修完后 `npm run smoke:m4` **连跑 6 次全部 exit=0**。
+7. ⚠️ **发现会话必须在节点启动前挂上监听**（A.5 第 72 条）：`startDiscovery(node, …)` 挪到 `node.start()` 之前，否则 `peer:discovery` 这辈子只触发一次的事件可能被整段错过。
 
 ---
 

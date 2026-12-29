@@ -32,8 +32,33 @@ import { kadDHT, removePublicAddressesMapper, type KadDHT } from '@libp2p/kad-dh
 import { mdns } from '@libp2p/mdns'
 import { bootstrap } from '@libp2p/bootstrap'
 import { pubsubPeerDiscovery } from '@libp2p/pubsub-peer-discovery'
+import { DEFAULT_DISCOVERY_TOPIC } from './discovery.js'
 
 export type NodeRole = 'browser' | 'node'
+
+/**
+ * 发现模块开关（DESIGN.md §8）。
+ *
+ * 为什么需要开关：libp2p 的 `peerDiscovery` 是**构造期**数组，
+ * 三种策略（mDNS / bootstrap / pubsub-peer-discovery）没法在运行期开关，
+ * 因此要「只跑一种策略的验收流程」就必须能在建节点时选。
+ *
+ * 默认值保持 M0–M3 的既有行为：
+ * - node 角色：开 mDNS，bootstrap 有地址才开，**不开** pubsub-peer-discovery
+ * - browser 角色：开 pubsub-peer-discovery，bootstrap 有地址才开
+ */
+export interface DiscoveryConfig {
+  /** 是否启用 mDNS（仅原生端有意义） */
+  mdns?: boolean
+  /** 是否启用 pubsub-peer-discovery */
+  pubsubPeerDiscovery?: boolean
+  /** pubsub-peer-discovery 的广播间隔（毫秒） */
+  intervalMs?: number
+  /** pubsub-peer-discovery 的 topic 列表 */
+  topics?: readonly string[]
+  /** pubsub-peer-discovery 只监听不广播 */
+  listenOnly?: boolean
+}
 
 /** 浏览器端注册的服务集合 */
 export type BrowserServiceMap = ServiceMap & {
@@ -58,6 +83,8 @@ export interface NodeOptions {
   bootstrapPeers?: string[]
   /** 节点监听的地址；浏览器通常留空 */
   listen?: string[]
+  /** 发现模块开关 */
+  discovery?: DiscoveryConfig
 }
 
 export async function createNode(options: NodeOptions): Promise<WhiteboardNode> {
@@ -83,11 +110,22 @@ export async function createNode(options: NodeOptions): Promise<WhiteboardNode> 
       dcutr: dcutr(),
     }
     const peerDiscovery = [
-      mdns(),
+      ...(options.discovery?.mdns === false ? [] : [mdns()]),
       // ⚠️ bootstrap({ list: [] }) 会在构造期直接抛
       // "Bootstrap requires a list of peer addresses"，空列表必须整项跳过。
       ...(options.bootstrapPeers && options.bootstrapPeers.length > 0
         ? [bootstrap({ list: options.bootstrapPeers })]
+        : []),
+      ...(options.discovery?.pubsubPeerDiscovery === true
+        ? [
+            pubsubPeerDiscovery({
+              topics: [...(options.discovery.topics ?? [DEFAULT_DISCOVERY_TOPIC])],
+              ...(options.discovery.intervalMs !== undefined
+                ? { interval: options.discovery.intervalMs }
+                : {}),
+              ...(options.discovery.listenOnly === true ? { listenOnly: true } : {}),
+            }),
+          ]
         : []),
     ]
     return createLibp2p<NodeServiceMap>({

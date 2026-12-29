@@ -76,14 +76,19 @@ export class Cdp {
   send(method, params = {}) {
     const id = ++this.id
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject })
-      this.ws.send(JSON.stringify({ id, method, params }))
-      setTimeout(() => {
+      // ⚠️ 定时器必须在 settle 时清掉：否则每次 send 都会给事件循环留一个
+      //    60 秒的存活句柄，脚本跑完也不退出（实测 runner 打印完结果后挂着不动）。
+      const timer = setTimeout(() => {
         if (this.pending.has(id)) {
           this.pending.delete(id)
           reject(new Error(`CDP ${method} 超时`))
         }
       }, 60000)
+      this.pending.set(id, {
+        resolve: (v) => { clearTimeout(timer); resolve(v) },
+        reject: (e) => { clearTimeout(timer); reject(e) },
+      })
+      this.ws.send(JSON.stringify({ id, method, params }))
     })
   }
 

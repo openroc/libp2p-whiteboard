@@ -249,7 +249,12 @@ async function main() {
       await nativeProvider.stop()
     } catch { /* ignore */ }
     try {
-      await nativeNode.stop()
+      // ⚠️ nativeNode.stop() 有时不 resolve（DHT/dcutr 内部句柄），不能无限等：
+      //    实测这会让 runner 打印完断言后永久挂住，批量回归直接卡死。
+      await Promise.race([
+        nativeNode.stop(),
+        new Promise((r) => setTimeout(r, 3000)),
+      ])
     } catch { /* ignore */ }
     relay.child.kill()
     serve.child.kill()
@@ -257,3 +262,8 @@ async function main() {
 }
 
 await main()
+
+// 确定性退出：libp2p / Chrome 可能留有存活句柄。留 1.2s 让 stdout 冲刷
+// （stdout 是管道时 process.exit 会截断输出），然后强制退出。
+const finalCode = process.exitCode ?? 0
+setTimeout(() => process.exit(finalCode), 1200)

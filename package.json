@@ -27,6 +27,8 @@
     "bench:render": "node tools/browser/run-render-bench.mjs --headless",
     "build:browser": "node tools/browser/build-browser-bundle.mjs",
     "smoke:m3": "node tools/browser/build-browser-bundle.mjs && node tools/browser/run-relay-e2e.mjs --headless",
+    "smoke:m4": "node tools/smoke/m4-discovery-smoke.mjs",
+    "smoke:m4b": "node tools/browser/build-browser-bundle.mjs && node tools/browser/run-m4-invite-e2e.mjs --headless",
     "probe": "node tools/smoke/probe-exports.mjs",
     "relay": "node packages/relay/dist/index.js"
   },

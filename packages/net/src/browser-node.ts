@@ -27,6 +27,7 @@ import { webRTC } from '@libp2p/webrtc'
 import { circuitRelayTransport } from '@libp2p/circuit-relay-v2'
 import { bootstrap } from '@libp2p/bootstrap'
 import { pubsubPeerDiscovery } from '@libp2p/pubsub-peer-discovery'
+import { DEFAULT_DISCOVERY_TOPIC } from './discovery.js'
 
 /** 浏览器端注册的服务集合（与 node.ts 的 BrowserServiceMap 同构，但独立声明避免拉进 Node-only 模块） */
 export type BrowserServiceMap = ServiceMap & {
@@ -47,6 +48,21 @@ export interface BrowserNodeOptions {
   /** 发现 topic（pubsub-peer-discovery） */
   discoveryTopic?: string
   /**
+   * 发现模块开关（DESIGN.md §8）。
+   *
+   * 默认行为保持 M3：开 pubsub-peer-discovery、topic 用 discoveryTopic。
+   * 验收「每种策略单独跑一条加入流程」时需要能关掉它，
+   * 否则 S1（邀请链接）这条流程会被 pubsub 发现干扰，测不出「只靠链接」的效果。
+   */
+  discovery?: {
+    /** 是否启用 pubsub-peer-discovery（默认 true） */
+    pubsubPeerDiscovery?: boolean
+    /** 广播间隔（毫秒） */
+    intervalMs?: number
+    /** 只监听不广播 */
+    listenOnly?: boolean
+  }
+  /**
    * 是否允许拨号「明文 ws + 私有地址」目标。
    *
    * libp2p 3.x 的**浏览器版默认 gater**（`libp2p/src/config/connection-gater.browser.ts`）
@@ -58,7 +74,9 @@ export interface BrowserNodeOptions {
   allowInsecureDial?: boolean
 }
 
-export const DEFAULT_DISCOVERY_TOPIC = '/wb/discovery/v1'
+/** 默认 discovery topic 定义在 discovery.ts（这里只做转出，避免浏览器入口重复导出） */
+export { DEFAULT_DISCOVERY_TOPIC }
+
 
 /**
  * 创建一个浏览器 libp2p 节点。
@@ -78,7 +96,17 @@ export async function createBrowserNode(options: BrowserNodeOptions = {}): Promi
     ...(options.bootstrapPeers && options.bootstrapPeers.length > 0
       ? [bootstrap({ list: options.bootstrapPeers })]
       : []),
-    pubsubPeerDiscovery({ topics: [options.discoveryTopic ?? DEFAULT_DISCOVERY_TOPIC] }),
+    ...(options.discovery?.pubsubPeerDiscovery === false
+      ? []
+      : [
+          pubsubPeerDiscovery({
+            topics: [options.discoveryTopic ?? DEFAULT_DISCOVERY_TOPIC],
+            ...(options.discovery?.intervalMs !== undefined
+              ? { interval: options.discovery.intervalMs }
+              : {}),
+            ...(options.discovery?.listenOnly === true ? { listenOnly: true } : {}),
+          }),
+        ]),
   ]
 
   const services = {

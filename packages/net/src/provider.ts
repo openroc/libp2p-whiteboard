@@ -458,9 +458,12 @@ export class Libp2pYjsProvider {
     // 订阅关系可能还没传播到本地，稍等一拍再判断
     await new Promise((resolve) => setTimeout(resolve, 500))
     if (!this.running) return
-    if (!this.roomPeers().some((p) => String(p) === id)) return // 不是本房间成员，不主动同步
+    // 取房间成员的**原始 PeerId 对象**（不是字符串）：dialProtocol() 只认 PeerId 对象，
+    // 传字符串会抛 `multiaddrs[0].getComponents is not a function`。
+    const roomPeer = this.roomPeers().find((p) => String(p) === id)
+    if (!roomPeer) return // 不是本房间成员，不主动同步
     try {
-      const res = await this.syncWith(id, this.syncTimeoutMs)
+      const res = await this.syncWith(roomPeer, this.syncTimeoutMs)
       if (res.gotTheirStep2 || res.sentOurStep2) {
         this.syncedPeers.add(id)
         this.metrics.peerSyncs++
@@ -471,7 +474,7 @@ export class Libp2pYjsProvider {
     }
     if (this.awarenessExchange) {
       try {
-        if (await this.exchangeAwarenessWith(id, this.syncTimeoutMs)) {
+        if (await this.exchangeAwarenessWith(roomPeer, this.syncTimeoutMs)) {
           this.metrics.awarenessExchanges++
         }
       } catch {

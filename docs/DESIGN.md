@@ -1,7 +1,7 @@
 # 去中心化无限画布白板：基于 libp2p + CRDT 的可行性修正与实现方案
 
-> 文档版本：v1.8
-> 编写日期：2026-12-28（M1 落地于 2026-12-29；M1 加固轮于 2026-12-29 收尾；真实浏览器 IndexedDB 实测于 2026-12-29 完成；M1 收尾轮于 2026-12-29 完成；M2 渲染层于 2026-12-29 落地并完成真机压测）
+> 文档版本：v1.9
+> 编写日期：2026-12-28（M1 落地于 2026-12-29；M1 加固轮于 2026-12-29 收尾；真实浏览器 IndexedDB 实测于 2026-12-29 完成；M1 收尾轮于 2026-12-29 完成；M2 渲染层于 2026-12-29 落地并完成真机压测；M3 基础设施于 2026-12-30 落地并完成真 Chrome 经 relay 双向同步实测）
 > 全部依赖版本、API 形态与协议行为均在编写当天于 npm 实查 + 本地烟测验证，验证脚本见附录 A。
 > v1.1 变更：§7.4 组帧实现回填为实测通过形态（`writeUint8Array`）；§7.2 补齐 `safePublish`/超时/异常兜底；§7.2.1 补齐 `isMember`/`guardAccept`/`metrics` 定义；§14.1 修正 bootstrap 配置位置；附录 A 增补 `provider-smoke.mjs` 实测输出与**覆盖边界**。
 > v1.2 变更（搭建 `libp2p-whiteboard` 项目骨架时由 `tsc -b` 暴露）：§7.1 node 工厂改为**按实测 API** 重写 —— 补 `@libp2p/ping@3.1.22` 依赖（kad-dht 硬依赖）、`services` 改用 `ServiceFactoryMap<T>` 泛型形态（`ServiceMap & {...}` 交叉类型）、`ServiceMap` 从 `@libp2p/interface` 导入；§14.1 修正 `circuitRelayServer` 限流项的真实位置（`reservations.maxReservations`，无顶层 `maxReservations`/`limit`）；§4 版本矩阵补 `@libp2p/ping`。
@@ -37,6 +37,13 @@
 > - §11.2「渲染帧率」的测量口径**改写**：由「Chrome Performance 手工录制」改为**自建 rAF 压测页 + 真 Chrome 自动化**（可回归、可进 smoke）。
 > - §12 把 M2 标为**已完成（只读渲染 + 相机交互）**，并写明未做项（元素编辑交互、命中测试、离屏缓存）。
 > - 附录 A：新增 **A.10**（`m2-smoke.mjs` 30/30 PASS 实测输出）、**A.11**（`m2-perf-smoke.mjs` 18/18 PASS 实测输出）、**A.12**（真 Chrome rAF 压测 21/21 PASS 完整输出）；脚本表补 4 个新脚本与 3 个新 npm script；A.4 覆盖边界表补五行；A.5 增补第 49–58 条事实。
+> **v1.9 变更（M3 基础设施落地：浏览器经 relay 连上原生节点并双向同步）**：
+> - §14.1 Relay 段补**两条硬约束**（本轮踩坑换来的）：① relay 预留**不能带默认限额**，否则 relayed 连接 `limits != null` → `registrar` 不通知 topology → GossipSub 完全失效（见 A.5 第 61 条）；② 浏览器版 libp2p 的默认 **connection gater 会拒绝明文 ws 与私有地址**，本地/自建 relay 必须显式覆盖 gater。
+> - §7.1 补**浏览器节点工厂**口径：`packages/net/src/browser-node.ts`（只引浏览器安全包，`addresses.listen` 恒为 `[]`）与 `packages/net/src/browser.ts`（net 包 `./browser` 子路径导出）。
+> - §5 目录结构补 `packages/net/src/{browser-node,browser}.ts`、`tools/browser/{build-browser-bundle,chrome-cdp,run-relay-e2e}.mjs`、`tools/browser/relay-e2e.html`。
+> - §12 把 M3 标为**已完成（最小闭环）**，写明未做项（公网 relay 部署脚本、跨网转发与限流验证、浏览器 WebRTC 路径）。
+> - A.4「尚未实测」清单删掉「浏览器端 relay」一项并写清剩余边界。
+> - 附录 A：新增 **A.13**（`smoke:m3` 19/19 PASS 完整输出 + 三条 libp2p 3.x 致命坑）；脚本表补 4 个新脚本与 2 个新 npm script（`build:browser` / `smoke:m3`）；A.4 覆盖边界表补五行；A.5 增补第 59–64 条事实。
 
 ---
 
@@ -243,7 +250,9 @@ whiteboard/
 │  │     ├─ auth.ts               # 房间密钥派生、base32/sha256、payload 校验
 │  │     └─ rate-limit.ts         # 令牌桶限流（纯逻辑，可脱离网络单测）
 │  ├─ net/                        # libp2p 层
-│  │  ├─ node.ts                  # createLibp2p 配置工厂（browser / node 双形态）
+│  │  ├─ node.ts                  # createLibp2p 配置工厂（node 角色）
+│  │  ├─ browser-node.ts          # createBrowserNode 配置工厂（浏览器角色，M3）
+│  │  ├─ browser.ts               # net 包的 ./browser 子路径导出（M3）
 │  │  ├─ provider.ts              # YjsProvider（对外唯一入口）+ 30s anti-entropy
 │  │  ├─ discovery.ts             # 邀请链接 / mDNS / DHT / pubsub-peer-discovery
 │  │  ├─ awareness-link.ts        # awareness 流管理 + 拓扑选择
@@ -272,7 +281,11 @@ whiteboard/
 │     ├─ serve.mjs                # 零依赖静态服务器
 │     ├─ indexeddb-smoke.html      # IndexedDB 真机实测页
 │     ├─ render-smoke.html         # M2 rAF 渲染压测页
-│     └─ run-render-bench.mjs      # CDP 驱动真 Chrome 跑压测页
+│     ├─ run-render-bench.mjs      # CDP 驱动真 Chrome 跑压测页
+│     ├─ build-browser-bundle.mjs  # esbuild 打包浏览器 libp2p（M3）
+│     ├─ chrome-cdp.mjs            # 共用真 Chrome CDP 驱动（M3）
+│     ├─ relay-e2e.html            # M3 浏览器端 relay 端到端页
+│     └─ run-relay-e2e.mjs         # M3 端到端编排器（npm run smoke:m3）
 ```
 
 **分层原则**：`core` 不依赖 `net`/`render`（可单测）；`net` 不依赖 `render`；`app` 负责编排。
@@ -488,6 +501,20 @@ export async function createNode(opts: {
 > - 浏览器端 `bootstrap` 需要常连时可把 TTL 设为 `Infinity`（README 明确支持；具体参数名以该包实际导出为准）。
 > - **`ping` 不是可选项**：`@libp2p/kad-dht` 的 `KadDHTComponents` 里写死了 `ping: Ping`，不注册 `ping` 服务则 `kadDHT()` 无法赋给 `ServiceFactoryMap`（TS2322/TS2561）。
 > - **bootstrap 列表不能为空**：`bootstrap({ list: [] })` 构造期即抛 `Bootstrap requires a list of peer addresses`，空列表要整项跳过（见附录 A.5 第 19 条）。
+
+**v1.9 修正（浏览器与 Node 拆成两套工厂）**：上面的 `role: 'browser' | 'node'` 单文件形态在 M3 实测中**不成立**——`node.ts` 一旦引了 `tcp` / `mdns` / `kad-dht` / `dcutr`，这些 Node-only 包会进浏览器 bundle，`esbuild platform: browser` 也要靠各包的 `browser` 字段做映射，依赖树极易踩空。实际落地为**两个独立工厂**：
+
+| 文件 | 角色 | 依赖白名单 |
+|---|---|---|
+| `packages/net/src/node.ts` | Node | tcp、mdns、kad-dht、dcutr、webSockets、circuitRelayTransport、noise、yamux、identify、ping、gossipsub、bootstrap |
+| `packages/net/src/browser-node.ts` | 浏览器 | webSockets、webRTC、circuitRelayTransport、noise、yamux、identify、ping、gossipsub、bootstrap、pubsubPeerDiscovery |
+
+浏览器工厂的三条硬口径：
+1. `addresses.listen` **恒为 `[]`**（浏览器不能 listen）。
+2. `createBrowserNode(options)` 是 **async**（`await createLibp2p(...)`）。
+3. `allowInsecureDial: true` 时传 `connectionGater: { denyDialMultiaddr: () => false }` —— 浏览器版 `connectionGater()` 只在 `denyDialMultiaddr == null` 时填默认值，显式传入即可覆盖（见 §14.1 运维要点）。
+
+浏览器端只引 `@libp2p-whiteboard/net/browser`（`packages/net/package.json` 的 `"./browser"` export），该入口额外导出 `peerIdFromString`，供页面把 relay / 对端 peerId 字符串转回 PeerId 对象。
 
 ### 7.2 Provider 核心（本机烟测通过形态）
 
@@ -1118,8 +1145,8 @@ export class SpatialIndex {
 |---|---|---|---|
 | **M0 骨架** | 1 周 | 2 个 Node 进程，GossipSub 增量 + sync 差量 + awareness | ✅ **本方案已完成**（本机 Node 双节点，9/9 断言 PASS，见附录 A.2）；浏览器/relay 部分归 M3 |
 | **M1 Provider** | 2 周 | `packages/core` + `packages/net` 成型，鉴权、限流、持久化（y-indexeddb / node:sqlite） | ✅ **M1 已完成且全部闭合**：鉴权 + 30s anti-entropy + 限流 + 指标 + 持久化接入（44/44 断言 PASS，见附录 A.6）；**加固轮**：晚加入自动同步、多节点（3 节点）收敛、重连自动重同步 + awareness 全量补发、洪泛/超大载荷攻击面验证、IndexedDB 后端（Node + fake-indexeddb）恢复（28/28 断言 PASS，见附录 A.7）；**真实浏览器实测**：`y-indexeddb` 在真实 Chrome 中写入/落盘/重开恢复 8/8 断言 PASS（见附录 A.8）；**收尾轮**：把三处「写了但没接线」补齐 —— R-Tree 空间索引去 O(n) 全表扫描（2 万次 upsert 6226ms → 48ms，**129.3 倍**）、`SpatialIndex` 接入 Y.Doc 元素表（新增 `element-index.ts`，监听顶层 map + 子 map 两层）、存储压缩接进三后端（SQLite / 内存 / IndexedDB，36/36 断言 PASS，见附录 A.9；浏览器端压缩真机 6 → 1 条，见附录 A.8） |
-| **M2 渲染层** | 2 周 | Canvas2D 渲染器、R-Tree 剔除、相机、LOD、基本图形/文本/路径 | 🚧 **已落地「只读渲染 + 相机交互」**（范围经用户拍板收窄）：`packages/render` 四件套（camera / lod / scene / renderer）+ `packages/core/src/geometry.ts` 旋转 AABB；Node 侧 `smoke:m2` 30/30、`smoke:m2p` 19/19 PASS；**真 Chrome rAF 压测 21/21 PASS**，1 万元素 / 500 可见稳态 60fps（p50 16.7ms）、平移中 60fps、CPU p95 1.7ms（详见 §10.5 与附录 A.10–A.12）。**未做项**：元素编辑交互（拖拽/框选/改尺寸）、命中测试、离屏缓存、增量渲染、缩放中与增量更新的专项场景 |
-| **M3 基础设施** | 1.5 周 | Relay 节点（circuitRelayServer + webSockets）、bootstrap、部署脚本 | 浏览器能经 relay 连上原生节点并双向通信 |
+| **M2 渲染层** | 2 周 | Canvas2D 渲染器、R-Tree 剔除、相机、LOD、基本图形/文本/路径 | 🚧 **已落地「只读渲染 + 相机交互」**（范围经用户拍板收窄）：`packages/render` 四件套（camera / lod / scene / renderer）+ `packages/core/src/geometry.ts` 旋转 AABB；Node 侧 `smoke:m2` 30/30、`smoke:m2p` 18/18 PASS；**真 Chrome rAF 压测 21/21 PASS**，1 万元素 / 500 可见稳态 ≈57fps（p50 17.5ms）、平移中 0 长帧、CPU p95 1.6ms（详见 §10.5 与附录 A.10–A.12）。**未做项**：元素编辑交互（拖拽/框选/改尺寸）、命中测试、离屏缓存、增量渲染、缩放中与增量更新的专项场景 |
+| **M3 基础设施** | 1.5 周 | Relay 节点（circuitRelayServer + webSockets）、bootstrap、部署脚本 | ✅ **最小闭环已完成**（本地可复现口径）：**真 Chrome 页面经 relay 连上原生节点并双向同步 Yjs 成功**，19/19 断言 PASS（见附录 A.13）。落地内容：`packages/net/src/browser-node.ts`（浏览器节点工厂）+ `packages/net/src/browser.ts`（`@libp2p-whiteboard/net/browser` 子路径）、`tools/browser/build-browser-bundle.mjs`（esbuild 打包浏览器 libp2p，产物 ~5.4MB、零 `node:` 内置模块残留）、`tools/browser/relay-e2e.html` + `run-relay-e2e.mjs`（`npm run smoke:m3`）。修掉三个真 bug：浏览器默认 gater 拒绝明文 ws/私有地址、libp2p 3.x `getPeers()` 返回 `PeerId[]`、**relay 预留带默认限额导致 GossipSub 全哑**。**未做项**：公网 relay 部署脚本与跨网转发/限流验证、浏览器 WebRTC 路径（DCUtR 打洞）、多浏览器并发房间 |
 | **M4 房间发现** | 1.5 周 | 邀请链接（含密钥 fragment）、mDNS、pubsub-peer-discovery | 三策略各跑通一条完整加入流程 |
 | **M5 性能与体验** | 2 周 | LOD、离屏缓存、增量渲染、抗锯齿、撤销/重做、在线成员栏 | §11.2 全部达标 |
 | **M6 加固与发布** | 1.5 周 | fuzz、限额、监控、错误上报、文档 | fuzz 无崩溃；可发内测 |
@@ -1190,7 +1217,13 @@ const node = await createLibp2p({
     // 实查 @libp2p/circuit-relay-v2 的 CircuitRelayServerInit：
     // 限流项都在 reservations 子对象里，顶层没有 maxReservations / limit。
     circuitRelay: circuitRelayServer({
-      reservations: { maxReservations: 128 },
+      reservations: {
+        maxReservations: 128,
+        // ⚠️ M3 实测：applyDefaultLimit 必须为 false（见下方运维要点第 6 条）。
+        // 不写 = 开启默认限额（数据 128KB / 时长 2 分钟），会让 relayed
+        // 连接带上 limits，导致 GossipSub 完全失效。
+        applyDefaultLimit: false
+      },
       maxInboundHopStreams: 64,
       maxOutboundStopStreams: 300
     })
@@ -1207,6 +1240,8 @@ console.log(node.getMultiaddrs())
 - **tcp 与 ws 监听端口必须不同**：同端口会让 webSockets 监听因 `EADDRINUSE` 失败，整个节点启动抛 `UnsupportedListenAddressesError`（实测）。
 - **bootstrap 列表不能为空**：空数组在构造期即抛 `Bootstrap requires a list of peer addresses`（实测）。
 - 监控：连接数、预留数、转发字节数。
+- ⚠️ **relay 预留不能带默认限额**（M3 实测踩坑，见 A.5 第 61 条）。`circuit-relay-v2` 的预留一旦带上限额（默认 **数据 128KB / 时长 2 分钟**），经它建立的 relayed 连接就会带 `connection.limits`；而 `libp2p/src/registrar.ts` 的 `_onPeerIdentify` 在 `limits != null` 时**不通知 topology** → GossipSub 永远看不到该 peer → meshsub 流不建立 → 订阅关系不传播 → `getSubscribers()` 恒空 → 白板同步全哑。修法是 `reservations.applyDefaultLimit: false`（`packages/relay/src/index.ts` 用环境变量 `WB_RELAY_APPLY_DEFAULT_LIMIT=1` 单独开启，供防滥用场景取舍：那种情况下 relay 上只能走点对点同步流、不能走 pubsub）。默认限额对白板流量本身也远远不够。
+- ⚠️ **浏览器版 libp2p 默认 connection gater 会拒绝明文 ws 与私有地址**（M3 实测，见 A.5 第 60 条）。本地/自建 relay 的 `ws://127.0.0.1` 会被拒，报 `DialDeniedError: The connection gater denied all addresses in the dial request for peer: …`。浏览器版 `connectionGater()` 只在 `denyDialMultiaddr == null` 时填默认值，**显式传入 `{ denyDialMultiaddr: () => false }` 即可覆盖**（`createBrowserNode({ allowInsecureDial: true })`）。公网 + wss 的 relay 不需要这个开关。
 
 ### 14.2 客户端 relay 配置
 
@@ -1256,8 +1291,12 @@ const hasDirect = node.getConnections().some(c => c.limits == null)
 | `tools/shared/elements-fixture.mjs` | **Node 与浏览器共用**的元素夹具：`makeElement()` / `generateGrid(doc, count, opts)`。import 的是包名 `@libp2p-whiteboard/core`（Node 走 workspace 软链，浏览器走 import map），同一份夹具两端通用 |
 | `tools/browser/render-smoke.html` | **M2 rAF 渲染压测页**：1 万元素网格（3 种样式）、三场景（A ≈500 可见静止 / B 全部可见静止 / C 拖动中往返）、每场景 rAF 采样 3s，统计 fps / 帧间隔 p50-p95 / CPU p50-p95 / 可见数 / drawCalls；合成 PointerEvent 拖拽与 WheelEvent 缩放断言 |
 | `tools/browser/run-render-bench.mjs` | **CDP 驱动真 Chrome 跑压测页**（零 npm 依赖，用 Node ≥22 自带的全局 `WebSocket`）：自己拉起独立 Chrome 实例（`--headless=new`）+ 独立 profile，连 CDP 读 `window.__RESULTS__`，压测页有 FAIL 则退出码 1 |
+| `tools/browser/build-browser-bundle.mjs` | **浏览器 libp2p 打包**（`npm run build:browser`）：esbuild `platform: browser` 打 `packages/net/src/browser.ts` → `tools/browser/dist/wb-browser.js`（5,413,054 字节）；校验产物**零 `node:` 内置模块残留** |
+| `tools/browser/chrome-cdp.mjs` | **共用真 Chrome CDP 驱动**：拉起独立 Chrome 实例（`--headless=new` + 独立 profile）+ 连 CDP + 读页面 `__RESULTS__` + 取 console/网络诊断；供 M2/M3 两个 runner 复用 |
+| `tools/browser/relay-e2e.html` | **M3 浏览器端端到端页**：用打包产物建浏览器 libp2p 节点 → 连 ws relay → 建预留 → 经 `p2p-circuit` 拨原生 → 订阅房间 → 与原生 provider 双向同步 Yjs + awareness；输出断言与诊断快照 |
+| `tools/browser/run-relay-e2e.mjs` | **M3 端到端编排器**（`npm run smoke:m3`）：起 relay（tcp 9101 / ws 9102）+ 原生节点（tcp 9103）+ 静态服务器 → 拉真 Chrome 打开 `relay-e2e.html` → 汇总原生侧与浏览器侧断言 → 有 FAIL 则退出码 1 |
 
-npm scripts：`npm run smoke` / `smoke:compiled` / `smoke:sync` / `smoke:gossip` / **`smoke:m1`** / **`smoke:m1b`** / **`smoke:m1c`** / **`smoke:m2`** / **`smoke:m2p`** / **`bench:render`** / `probe`。
+npm scripts：`npm run smoke` / `smoke:compiled` / `smoke:sync` / `smoke:gossip` / **`smoke:m1`** / **`smoke:m1b`** / **`smoke:m1c`** / **`smoke:m2`** / **`smoke:m2p`** / **`bench:render`** / **`build:browser`** / **`smoke:m3`** / `probe`。
 | `probe-peer-id.mjs` | 校验 `@libp2p/peer-id` 导出 `peerIdFromPublicKey` 等 |
 | `probe-framing.mjs` | 校验 lib0 `readVarUint` 在字节不足时的行为与 `dec.pos` 语义 |
 
@@ -1376,21 +1415,27 @@ multiaddrs:
 | **M2 旋转元素剔除** | 用旋转后 AABB，旋转元素转到视口外时**不漏画**（这是修掉的真 bug，见 A.10 与 A.5 第 49 条） |
 | **M2 性能（Node 侧）** | 1 万元素文档：构建 ≈270ms、索引 ≈73ms；场景 A `buildScene` 中位 **1.26ms**、单帧 **1.07ms**；索引比全量遍历快 **10.9 倍**；全量可见场景 render 10.1ms（见 A.11） |
 | **M2 性能（真 Chrome）** | 1 万元素 / 500 可见：稳态帧间隔 p50 **17.5ms**（≈57fps）、CPU p95 **1.6ms**（60fps 预算余量 10 倍）；平移中 p50 17.5ms、0 长帧；全部可见：CPU p95 18.8ms、fps 54.1（见 A.12） |
+| **M3 浏览器经 relay 连原生** | **真 Chrome 页面**经 `ws://127.0.0.1:9102` relay 建立 **relayed 连接**（`/p2p-circuit/p2p/<native>`），与原生节点双向同步 Yjs 成功；19/19 断言 PASS（见 A.13） |
+| **M3 浏览器打包** | esbuild 打出 5.4MB 浏览器 bundle，**零 `node:` 内置模块残留**；noise → WebCrypto、webrtc → node-datachannel 浏览器 shim、multiformats sha2 → @noble/hashes 映射均由各包 `browser` 字段自动完成（见 A.13） |
+| **M3 双向同步两条路径** | 「拉」：原生元素**入房前写入、从不广播** → 浏览器只能经差量同步（sync step1/step2）拉到；「推」：浏览器元素经 **GossipSub 增量**被原生收到（原生 `appliedUpdates=1`） |
+| **M3 relay 预留与转发** | relay 进程能创建预留、接受 `p2p-circuit` 拨号并转发（浏览器↔原生数据往返成功）；**预留限额默认关闭**（`applyDefaultLimit: false`），开启后 GossipSub 失效（见 A.5 第 61 条） |
+| **M3 原生指标** | 浏览器接入后原生 `peerSyncs=2`、`peerSyncErrors=0`、`awarenessExchanges=2`、`publishErrors=0`、`appliedUpdates=1`、`rejected` 七类全 0 |
 
 **尚未实测**（属于 §13 测试矩阵里后续阶段要做的事，本文任何指标都不代表它们已通过）：
 
-- 浏览器端（WebRTC / WebSocket / relay / DCUtR 打洞 / mDNS）
-- 公网 relay 部署、Circuit Relay v2 预留与限流参数（本地 relay 进程已能启动，但**未做过真实跨网转发与限流验证**）
+- **公网 relay 部署**、跨网转发与 Circuit Relay v2 预留/限流参数的**跨网**验证（本地 relay 进程已能启动并完成真实转发，见 A.13）
+- **浏览器 WebRTC / DCUtR 打洞**路径（M3 只验了 relay 路径；`createBrowserNode({ webRTC: false })` 关掉 STUN 噪声）
+- **浏览器端 mDNS**（浏览器本就无 mDNS 能力）
 - DHT `put/get` 房间公告
 - 重连、断网、`tc netem` 丢包与延迟注入
 - 50 peer / 1 万元素 / 60fps 的性能指标（本文给出的是**目标值**，不是实测值）
   - ⚠️ v1.8 更新：其中**单客户端 1 万元素的渲染帧率已实测**（见 A.12），但 **50 peer 并发协同**场景仍未实测
 - 加密与鉴权的抗攻击性（§9 为设计，未做渗透验证）
-- **浏览器端的其他一切行为**（WebRTC / WebSocket / relay / DCUtR 打洞 / mDNS）——IndexedDB 已真机实测（见 A.8），**渲染层已真机实测**（见 A.12），其余仍未跑过
-- 公网 relay 部署与 Circuit Relay v2 预留/限流参数的跨网验证
+- **多浏览器并发同房**（M3 是「1 个浏览器 + 1 个原生节点」；多浏览器并发房间、浏览器↔浏览器 relay 同步均未跑过）
 - **M2 未做项**：元素编辑交互（拖拽/框选/改尺寸）、命中测试、离屏缓存、增量渲染；缩放中与增量更新的专项帧率场景
 
-> 换言之：**§7 的 API 形态与组帧实现已在本机跑通，但"浏览器里 50 人同房"这件事一次都没跑过。** 实现者应把 §13 的测试矩阵当作第一优先级的工程任务，而不是已完成的清单。
+> 换言之：**§7 的 API 形态与组帧实现已在本机跑通；浏览器经 relay 的最小闭环（M3）也已跑通**，
+> 但"浏览器里 50 人同房"这件事一次都没跑过。实现者应把 §13 的测试矩阵当作第一优先级的工程任务，而不是已完成的清单。
 
 ### A.5 本次验证确认的 libp2p 3.x 事实
 
@@ -1452,6 +1497,12 @@ multiaddrs:
 56. **Chrome 合成 `WheelEvent` 的 clientX/clientY 与 handler 内 `getBoundingClientRect()` 有亚像素差**：实测 0.78px。断言「缩放锚点世界坐标不变」必须以 **handler 实际使用的锚点** 为准，否则会测出假偏差。（v1.8）
 57. **Node ≥ 22 自带全局 `WebSocket`**，可直接写 CDP 客户端驱动 Chrome（读 `DevToolsActivePort` → `/json/list` → `Runtime.evaluate`），**零 npm 依赖**。（v1.8）
 58. **无头 Chrome 的虚拟 vsync 频率有抖动**：同一份代码连跑多轮，稳态帧间隔 p50 在 **16.7–17.5ms** 之间漂（60fps ↔ ≈57fps）。因此性能断言的阈值必须留余量（取 p50 ≤ 18.5ms），硬卡 16.7ms 会因环境抖动偶发翻车。判断「渲染层是否达标」应看**单帧 CPU 成本**（本项目 p50 ≈1ms、p95 ≈1.6ms，对 16.7ms 预算余量 10 倍），而不是合成器给出的 fps。（v1.8）
+59. **libp2p 3.x 的 `node.getPeers()` 返回 `PeerId[]`**，不是 `{id, addr}` 的对象数组。写 `p.id.toString()` 会抛 `Cannot read properties of undefined (reading 'toString')`；正确写法是 `String(p)`。（v1.9）
+60. **浏览器版 libp2p 默认 connection gater 会拒绝明文 ws 与私有地址**：`libp2p/src/config/connection-gater.browser.ts` 里 `WebSockets.matches()`（非 wss）与 `isPrivate()` 都被拒，报 `DialDeniedError: The connection gater denied all addresses in the dial request for peer: …`。本地 relay 是 `ws://127.0.0.1` → 必须显式覆盖 gater。浏览器版 `connectionGater()` **只在 `denyDialMultiaddr == null` 时填默认值**，故显式传 `connectionGater: { denyDialMultiaddr: () => false }` 即可覆盖。（v1.9）
+61. ⚠️ **circuit-relay-v2 的预留不能带默认限额，否则 GossipSub 完全失效**（本轮最深的坑）。预留带限额（默认数据 128KB / 时长 2 分钟）时，经它建立的 relayed 连接会带 `connection.limits`；而 `libp2p/src/registrar.ts` 的 `_onPeerIdentify` 在 `connection.limits != null` 时**不通知 topology** → GossipSub 永远看不到该 peer → meshsub 流不建立 → 订阅关系不传播 → `getSubscribers()` 恒空 → 白板同步全哑。表面症状是「连接通了但什么都不通」。修法：`circuitRelayServer({ reservations: { applyDefaultLimit: false } })`。（v1.9）
+62. **libp2p 3.x 的 `transportManager.listen()` 收 Multiaddr 对象数组**，不收字符串；`node.dial()` 与 `dialProtocol()` 同样要**对象**（Multiaddr / PeerId），传字符串会抛 `multiaddrs[0].getComponents is not a function`。（v1.9）
+63. **确定性建立 relay 预留的入口是 `transportManager.listen([<relayAddr>/p2p-circuit])`**：`circuit-relay-v2` v4 的 `CircuitListen` 分支会走 `addRelay(peer, 'configured')`，不依赖 DHT 或 peer discovery。（v1.9）
+64. **浏览器必须打包，不能靠裸 import map 加载 libp2p**：libp2p 依赖树混着 Node-only 包，import map 救不了。`esbuild` 用 `platform: 'browser'` 读取各包的 `browser` 字段完成映射（noise → WebCrypto、webrtc → node-datachannel 浏览器 shim、multiformats sha2 → @noble/hashes），本项目产物 **5,413,054 字节**、**零 `node:` 内置模块残留**。（v1.9）
 
 ### A.6 M1 里程碑烟测实测输出（`npm run smoke:m1`，2026-12-29，44/44 PASS）
 
@@ -1894,6 +1945,108 @@ METRICS: {
 > 差值来源大概率是「按当时的印象记的数」而非脚本真实条数（几个脚本里也有循环里跑的 `check()`）。
 > 本轮只把**新增/回填**的表格改成实测值；A.6 / A.7 / A.9 的历史标题保留原样（那是当时的实录），
 > 但以本表为准。**结论不变：全部 PASS，0 失败。**
+
+**全量回归（v1.9，M3 落地后，2026-12-30）**：12 条命令全绿（`npm run build` exit 0）：
+
+| 命令 | 结果 |
+|---|---|
+| `npm run smoke` | PASS（9 断言） |
+| `npm run smoke:compiled` | PASS（10 断言） |
+| `npm run smoke:sync` | PASS（5 断言） |
+| `npm run smoke:gossip` | PASS |
+| `npm run smoke:m1` | PASS（40 断言） |
+| `npm run smoke:m1b` | PASS（27 断言） |
+| `npm run smoke:m1c` | PASS（39 断言） |
+| `npm run smoke:m2` | PASS（30 断言） |
+| `npm run smoke:m2p` | PASS（18 断言） |
+| `npm run bench:render` | PASS（21 断言，真 Chrome rAF） |
+| `npm run build:browser` | PASS（bundle 5,413,054 字节，零 `node:` 残留） |
+| `npm run smoke:m3` | PASS（19 断言，真 Chrome 经 relay 双向同步，见 A.13） |
+
+> **v1.9 顺手修的一个坑**：`bench:render` 以前是「手动两步」（先 `node tools/browser/serve.mjs --port 8787`，再跑 bench）。
+> 忘了起服务器时，页面加载不出来，驱动会一路等到超时并报「等待压测结果超时（window.__RESULTS__ 未出现）」——
+> 看起来像渲染层坏了，其实只是服务器没起，**很容易被误判成回归失败**。
+> 现在 `run-render-bench.mjs` 会先探目标地址，连不上就自己拉起 `serve.mjs`（结束后自动回收），
+> 回归从此是一条命令。
+
+**v1.9 复跑 `bench:render` 的实测数字**（与 A.12 那次同为 21/21 PASS，数值随环境抖动）：
+
+| 场景 | 稳态帧间隔 p50 | CPU p95 | 长帧 | 结论 |
+|---|---|---|---|---|
+| A：500 可见，静止 | 16.7ms（≈59.9fps） | 3.4ms | 2 帧，最大 593ms | ✅ §10.4 目标场景达标 |
+| B：10000 全可见，静止 | 16.7ms | 22.5ms | 1 帧 | 满足 30fps 底线，**不达 60fps** |
+| C：拖动中（往返平移） | 16.7ms（≈59.9fps） | 2.8ms | **0** | ✅ 平移中达标 |
+
+> 与 A.12 那次的差异（p50 17.5ms → 16.7ms、场景 A CPU p95 1.6ms → 3.4ms）属于**无头 Chrome 虚拟 vsync 与调度抖动**，
+> 同一份代码不同轮次本就会漂（见 A.5 第 58 条）。判断口径不变：**看单帧 CPU 成本与长帧数，不看合成器给的 fps**。
+
+### A.13 M3 端到端实测输出（`npm run smoke:m3`，2026-12-30，19/19 PASS）
+
+**测法**（本地可复现的最小闭环：relay + 原生节点 + **真 Chrome** 页面，经 relay 双向同步 Yjs）：
+
+1. `npm run build:browser` → esbuild 打出浏览器 bundle（`tools/browser/dist/wb-browser.js`，5,413,054 字节，零 `node:` 残留）；
+2. `run-relay-e2e.mjs` 起三个进程 —— **relay**（tcp `9101` + ws `9102`，`circuitRelayServer` + bootstrap）、**原生节点**（tcp `9103`）、**静态服务器**（`tools/browser/serve.mjs`）；
+3. 原生节点**入房前**先写入一个元素（`from-native`），此时它尚未订阅 topic，因此**不会广播**——浏览器只能靠**差量同步（拉）**拿到；
+4. 编排器拉起独立 Chrome 实例（`--headless=new` + 独立 profile），打开 `relay-e2e.html`；
+5. 页面用 bundle 建浏览器 libp2p 节点 → 连 ws relay → `transportManager.listen([relayAddr/p2p-circuit])` 建预留 → 经 `p2p-circuit` 拨原生节点 → 订阅房间 → 与原生 provider 双向同步。
+
+**实测输出（完整）**：
+
+```
+relay peerId=12D3KooWAChJiUuaAeP2kDpcapBZrkHQeALpyFAdqdRQs6WoLHzw
+relay tcp=/ip4/127.0.0.1/tcp/9101/p2p/12D3KooWAChJiUuaAeP2kDpcapBZrkHQeALpyFAdqdRQs6WoLHzw
+relay ws =/ip4/127.0.0.1/tcp/9102/ws/p2p/12D3KooWAChJiUuaAeP2kDpcapBZrkHQeALpyFAdqdRQs6WoLHzw
+native peerId=12D3KooWGUWW76PC86c15PiZ2nyA1KYyfxxpteATZVNS24JfgEU3
+[ ok ] native-element-written  — id=from-native（入房前写入，不广播）
+[ ok ] native-reserved-on-relay
+[ ok ] browser-node-started  — peerId=12D3KooWJnX9P4b53Eui72DCG2FBtpfi9GXsSVWu9fKPQVjvCR2C
+[ ok ] connected-to-relay  — remote=12D3KooWAChJiUuaAeP2kDpcapBZrkHQeALpyFAdqdRQs6WoLHzw
+[ ok ] relay-reservation-created
+[ ok ] relayed-connection-established  — addr=/ip4/127.0.0.1/tcp/9102/ws/p2p/12D3KooWAChJiUuaAeP2kDpcapBZrkHQeALpyFAdqdRQs6WoLHzw/p2p-circuit/p2p/12D3KooWGUWW76PC86c15PiZ2nyA1KYyfxxpteATZVNS24JfgEU3
+[ ok ] provider-started  — topic=/wb/test/m3
+[ ok ] meshsub-dial-probe  — dialProtocol(/meshsub/1.2.0) 成功
+[ ok ] sync-with-room-peers  — candidates=1 synced=0 errors=0
+[ ok ] room-peer-discovered  — 12D3KooWGUWW76PC86c15PiZ2nyA1KYyfxxpteATZVNS24JfgEU3
+[ ok ] browser-element-written  — id=from-browser
+[ ok ] sync-protocol-answered  — attempt=1 gotTheirStep2=true sentOurStep2=true ourDiffBytes=4
+[ ok ] received-native-element  — id=from-native（经差量同步拉取）
+[ ok ] received-native-awareness  — 看到 native-side
+[ ok ] native-received-browser-element  — id=from-browser
+[ ok ] native-provider-applied-updates  — appliedUpdates=1
+[ ok ] native-provider-peer-syncs  — peerSyncs=2
+[ ok ] native-provider-no-publish-errors  — publishErrors=0
+native provider metrics: {"publishErrors":0,"streamErrors":0,"appliedUpdates":1,"antiEntropyRuns":0,"antiEntropyRepairs":0,"antiEntropyPushes":0,"antiEntropyErrors":0,"peerSyncs":2,"peerSyncErrors":0,"awarenessExchanges":2,"rejected":{"missing-key":0,"missing-signature":0,"key-mismatch":0,"not-in-allowlist":0,"rate-limited":0,"payload-empty":0,"payload-too-large":0}}
+[ ok ] native-sees-browser-peer  — [{"id":"12D3KooWAChJiUuaAeP2kDpcapBZrkHQeALpyFAdqdRQs6WoLHzw"},{"id":"12D3KooWJnX9P4b53Eui72DCG2FBtpfi9GXsSVWu9fKPQVjvCR2C"}]
+
+断言 19 条：PASS 19 / FAIL 0
+```
+
+**怎么读这组数字**：
+
+| 断言 | 证明了什么 |
+|---|---|
+| `relayed-connection-established` | 浏览器与原生之间的连接**确实经 relay 转发**（地址里带 `/p2p-circuit/p2p/<native>`），不是同机直连 |
+| `meshsub-dial-probe` | GossipSub 的 meshsub 流能在 relayed 连接上拨通（这是最容易挂的一环，见下方坑 3） |
+| `received-native-element` | **「拉」路径**成立：原生元素从未广播，浏览器只能经 sync step1/step2 差量同步拿到 |
+| `native-received-browser-element` + `appliedUpdates=1` | **「推」路径**成立：浏览器元素经 GossipSub 增量被原生应用 |
+| `received-native-awareness` | awareness 双通道在 relayed 连接上通 |
+| `native-provider-no-publish-errors` + `rejected` 七类全 0 | 鉴权 / 限流 / 体积校验在真实浏览器流量下**零误拒** |
+| `peerSyncs=2` / `peerSyncErrors=0` | 原生侧主动同步（含 `peer:connect` 重连回调）两次成功、零失败 |
+
+**踩到的三个坑（均已修，详见 A.5 第 59–61 条）**：
+
+1. **浏览器默认 connection gater 拒绝明文 ws 与私有地址** —— `ws://127.0.0.1` 被判 `DialDeniedError`。
+   修法：`createBrowserNode({ allowInsecureDial: true })` → 显式传 `connectionGater: { denyDialMultiaddr: () => false }`。
+2. **libp2p 3.x `getPeers()` 返回 `PeerId[]`** —— 写 `p.id.toString()` 直接抛异常。
+   修法：`String(p)`。
+3. ⚠️ **relay 预留带默认限额 ⇒ GossipSub 全哑**（最深的坑）。症状是「relay 连接建成了、meshsub 流却始终拨不通、`getSubscribers()` 恒空」。
+   根因链条：预留限额 → relayed 连接带 `connection.limits` → `registrar` 的 `_onPeerIdentify` 对限额连接**不通知 topology** → GossipSub 看不到该 peer。
+   修法：relay 侧 `reservations.applyDefaultLimit: false`（用 `WB_RELAY_APPLY_DEFAULT_LIMIT=1` 单独开启防滥用模式，并接受「那时只能走点对点同步流、不能走 pubsub」的取舍）。
+
+**两个口径提醒**：
+
+- **浏览器侧断言数**：本节 19 条是**合并后**的总数（原生侧 6 条 + 浏览器侧 13 条）。浏览器侧原始条目在页面的 `__RESULTS__` 里。
+- **本轮只验 relay 路径**：`createBrowserNode({ webRTC: false })` 关掉了 WebRTC，避免 STUN 噪声干扰断言。WebRTC / DCUtR 打洞路径留待后续。
 
 ---
 

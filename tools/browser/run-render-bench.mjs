@@ -25,6 +25,9 @@ import { spawn } from 'node:child_process'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const here = path.dirname(fileURLToPath(import.meta.url))
 
 const argv = process.argv.slice(2)
 const argOf = (name, fallback) => {
@@ -124,6 +127,55 @@ class Cdp {
   }
 }
 
+/**
+ * 压测页需要静态服务器。
+ *
+ * 以前这是「手动两步」：先 `node tools/browser/serve.mjs --port 8787`，
+ * 再跑本脚本。忘了起服务器的话，页面加载不出来，驱动会一直等到超时，
+ * 报「window.__RESULTS__ 未出现」——看起来像渲染层坏了，其实是服务器没起。
+ * 这里改成：目标地址连不上就自己拉起 serve.mjs，回归从此是一条命令。
+ *
+ * @returns 自己拉起的服务器子进程（没起则返回 null）
+ */
+async function ensureStaticServer() {
+  const reachable = async () => {
+    try {
+      const res = await fetch(url, { signal: AbortSignal.timeout(1500) })
+      return res.status < 500
+    } catch {
+      return false
+    }
+  }
+
+  if (await reachable()) {
+    console.log('server = 已在运行（复用外部静态服务器）')
+    return null
+  }
+
+  const port = new URL(url).port || '80'
+  console.log(`server = 自启静态服务器（serve.mjs --port ${port}）`)
+  const serve = spawn(process.execPath, [path.join(here, 'serve.mjs'), '--port', port], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  serve.stdout.setEncoding('utf8')
+  serve.stderr.setEncoding('utf8')
+  let serveErr = ''
+  serve.stderr.on('data', (d) => {
+    serveErr += d
+  })
+
+  const deadline = Date.now() + 15000
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 200))
+    if (await reachable()) return serve
+    if (serve.exitCode !== null) {
+      throw new Error(`静态服务器启动失败（exit=${serve.exitCode}）：${serveErr.slice(-500)}`)
+    }
+  }
+  serve.kill()
+  throw new Error('静态服务器启动超时')
+}
+
 async function main() {
   const chrome = await findChrome()
   const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'wb-render-bench-'))
@@ -140,6 +192,17 @@ async function main() {
     url,
   ]
   if (headless) args.unshift('--headless=new')
+
+  // 页面依赖静态服务器：连不上就自己拉起一个
+  let serve = null
+  try {
+    serve = await ensureStaticServer()
+  } catch (err) {
+    console.error('\n压测驱动失败：', err.message ?? err)
+    await fs.rm(userDataDir, { recursive: true, force: true }).catch(() => {})
+    process.exitCode = 2
+    return
+  }
 
   console.log(`chrome  = ${chrome}`)
   console.log(`mode    = ${headless ? 'headless=new' : 'headed(可见窗口)'}`)
@@ -164,6 +227,11 @@ async function main() {
     }
     try {
       child.kill()
+    } catch {
+      /* ignore */
+    }
+    try {
+      serve?.kill()
     } catch {
       /* ignore */
     }

@@ -1,0 +1,91 @@
+/**
+ * `@libp2p-whiteboard/net` 的**浏览器入口**。
+ *
+ * 与主入口 `index.ts` 的区别：主入口导出 `node.ts`，
+ * 而 `node.ts` 顶层引用了 `@libp2p/tcp` / `@libp2p/mdns` / `@libp2p/kad-dht`
+ * 等 Node-only 包；本入口只引用浏览器安全的模块，
+ * 可直接被 esbuild（platform=browser）打进浏览器包。
+ *
+ * ⚠️ core 的符号是**逐个列出**而不是 `export *`：
+ * core 的 protocol/constants 与 net/provider 都导出
+ * `SYNC_PROTOCOL` / `AWARE_PROTOCOL`（值相同），
+ * `export *` 同时存在会触发 TS2308「重复导出」编译错误。
+ *
+ * 打包方式见 tools/browser/build-browser-bundle.mjs。
+ */
+export * from './browser-node.js'
+export * from './guard.js'
+export * from './provider.js'
+
+// 浏览器端要用 Awareness（provider 的构造参数之一），直接从 y-protocols 转出，
+// 免得页面再去解析裸模块说明符（浏览器没有 import map 之外的解析能力）。
+export { Awareness } from 'y-protocols/awareness.js'
+
+// multiaddr：运行时地址必须转成 Multiaddr 对象（transportManager.listen 收的是 Multiaddr[]），
+// 浏览器页面没有解析裸说明符的能力，这里一并转出。
+export { multiaddr } from '@multiformats/multiaddr'
+
+// peerIdFromString：libp2p 3.x 的 dialProtocol / dial 要的是 **PeerId 对象**，
+// 传字符串会在 getPeerAddress 里炸 "multiaddrs[0].getComponents is not a function"。
+export { peerIdFromString } from '@libp2p/peer-id'
+
+// core 的纯逻辑层（协议编解码 + 元素 schema + 空间几何）
+export {
+  // constants
+  TOPIC_PREFIX,
+  AWARE_TOPIC_SUFFIX,
+  MAX_UPDATE_BYTES,
+  MAX_ELEMENT_COUNT,
+  MAX_PATH_POINTS,
+  ANTI_ENTROPY_INTERVAL_MS,
+  AWARENESS_TIMEOUT_MS,
+  ORIGIN,
+  deriveTopic,
+  deriveRoomId,
+  // framing
+  toBytes,
+  encodeFrame,
+  FrameReader,
+  // sync
+  SYNC_MESSAGE,
+  encodeStep1,
+  encodeStep2,
+  readSyncFrame,
+  readSyncStep1StateVector,
+  stateVectorEquals,
+  // rate limit
+  DEFAULT_RATE_LIMIT,
+  TokenBucket,
+  KeyedRateLimiter,
+  // auth
+  ROOM_KEY_BYTES,
+  base32Encode,
+  sha256Bytes,
+  hashToString,
+  deriveRoomMaterial,
+  generateRoomKey,
+  validatePayload,
+  // schema
+  createDoc,
+  elementsMap,
+  stylesMap,
+  metaMap,
+  writeElement,
+  readStyle,
+  styleOf,
+  readElement,
+} from '@libp2p-whiteboard/core'
+export type {
+  Origin,
+  ByteSource,
+  SyncMessageType,
+  SyncFrame,
+  TokenBucketOptions,
+  TokenBucketState,
+  RoomMaterial,
+  PayloadVerdict,
+  Element,
+  ElementType,
+  Style,
+  RoomMeta,
+} from '@libp2p-whiteboard/core'

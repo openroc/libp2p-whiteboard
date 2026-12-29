@@ -24,6 +24,23 @@ const TCP_PORT = Number(process.env.WB_RELAY_TCP_PORT ?? 9001)
  *  UnsupportedListenAddressesError。 */
 const WS_PORT = Number(process.env.WB_RELAY_WS_PORT ?? 9002)
 const MAX_RESERVATIONS = Number(process.env.WB_RELAY_MAX_RESERVATIONS ?? 128)
+/**
+ * 是否给预留套上默认限额（数据 128KB / 时长 2 分钟）。
+ *
+ * ⚠️ 这不是「安全 vs 功能」的普通取舍，而是 libp2p 3.x 的**硬耦合**：
+ * circuit-relay-v2 的预留一旦带限额，经它建立的 relayed 连接就会带上
+ * `connection.limits`；而 libp2p 的 registrar 在 `connection.limits != null` 时
+ * **不会**通知 topology（`libp2p/src/registrar.ts` 的 `_onPeerIdentify`），
+ * 于是 GossipSub 永远看不到这个 peer —— meshsub 流不会建立、订阅关系不会传播、
+ * 白板的实时增量通道在 relay 上彻底失效。
+ *
+ * 换句话说：**「有限额 relay」与「GossipSub over relay」不可兼得**。
+ * 而默认限额本身对白板也完全不够用（128KB 数据量、2 分钟连接寿命）。
+ *
+ * 因此默认关闭限额；确需防滥用时用环境变量打开，并接受「relay 上只能走
+ * 点对点同步流、不能走 pubsub」的取舍（可配合 sync 流的限流另行兜底）。
+ */
+const APPLY_DEFAULT_LIMIT = process.env.WB_RELAY_APPLY_DEFAULT_LIMIT === '1'
 /** 逗号分隔的 bootstrap multiaddr；为空则不启用 bootstrap 发现 */
 const bootstrapPeers = (process.env.WB_BOOTSTRAP_PEERS ?? '')
   .split(',')
@@ -47,7 +64,12 @@ const node = await createLibp2p({
     // **没有** 顶层 maxReservations / limit，限流项都在 reservations 子对象里；
     // 另有 maxInboundHopStreams / maxOutboundHopStreams / maxOutboundStopStreams。
     circuitRelay: circuitRelayServer({
-      reservations: { maxReservations: MAX_RESERVATIONS },
+      reservations: {
+        maxReservations: MAX_RESERVATIONS,
+        // 见上方 APPLY_DEFAULT_LIMIT 注释：带限额的预留会让 relayed 连接
+        // 变成「limited connection」，GossipSub 将完全无法在该连接上工作。
+        applyDefaultLimit: APPLY_DEFAULT_LIMIT,
+      },
       maxInboundHopStreams: 64,
       maxOutboundStopStreams: 300,
     }),

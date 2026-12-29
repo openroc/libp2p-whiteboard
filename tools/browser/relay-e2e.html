@@ -1,0 +1,250 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>M3：浏览器经 relay 连原生节点</title>
+<style>
+  body { font: 13px/1.6 ui-monospace, Consolas, monospace; margin: 16px; background: #111; color: #ddd; }
+  h1 { font-size: 15px; }
+  li { list-style: none; }
+  .ok { color: #6f6; } .fail { color: #f66; }
+  pre { white-space: pre-wrap; word-break: break-all; }
+</style>
+</head>
+<body>
+<h1>M3 relay 端到端（浏览器侧）</h1>
+<ul id="out"></ul>
+<pre id="detail"></pre>
+<script type="module">
+import {
+  createBrowserNode,
+  Libp2pYjsProvider,
+  createDoc,
+  elementsMap,
+  writeElement,
+  Awareness,
+  multiaddr,
+  peerIdFromString,
+} from '/tools/browser/dist/wb-browser.js'
+
+const params = new URLSearchParams(location.search)
+const relayAddr = params.get('relay') ?? ''
+const relayPeerId = params.get('relayPeer') ?? ''
+const targetPeerId = params.get('target') ?? ''
+const topic = params.get('topic') ?? '/wb/test/m3'
+
+const results = []
+const log = (name, ok, detail) => {
+  results.push({ name, ok: !!ok, detail: detail ?? '' })
+  const li = document.createElement('li')
+  li.className = ok ? 'ok' : 'fail'
+  li.textContent = `[${ok ? ' ok ' : 'FAIL'}] ${name}${detail ? '  — ' + detail : ''}`
+  document.getElementById('out').appendChild(li)
+  document.getElementById('detail').textContent = JSON.stringify(
+    { relayAddr, relayPeerId, targetPeerId, topic, results },
+    null,
+    2,
+  )
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+
+/** 轮询等待条件成立 */
+async function waitFor(fn, timeoutMs, intervalMs = 250) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    let v
+    try { v = await fn() } catch { v = false }
+    if (v) return v
+    await sleep(intervalMs)
+  }
+  return false
+}
+
+async function main() {
+  // 1. 建浏览器节点（WebRTC 关掉：本用例只验 relay 路径，避免 STUN 噪声）
+  //    allowInsecureDial=true：libp2p 3.x 浏览器默认 gater 拒绝明文 ws 与私有地址，
+  //    而本地 relay 就是 ws://127.0.0.1，不放开会在拨号阶段直接被 gater 拒绝。
+  const node = await createBrowserNode({ webRTC: false, allowInsecureDial: true })
+  await node.start()
+  log('browser-node-started', true, `peerId=${node.peerId.toString()}`)
+
+  // 2. 连 relay（WebSocket 传输）
+  // ⚠️ libp2p 3.x 的 dial() 收的是 **Multiaddr 对象**，传字符串会在
+  //    getPeerAddress 里炸掉（multiaddrs[0].getComponents is not a function）。
+  const relayConn = await node.dial(multiaddr(relayAddr))
+  log('connected-to-relay', !!relayConn, `remote=${relayConn.remotePeer?.toString?.()}`)
+
+  // 2.5 在 relay 上建立**预留**（reservation）：listen('<relay>/p2p-circuit')
+  //     是 circuit-relay-v2 里确定性的预留入口（transport/listener.js 的
+  //     CircuitListen 分支 → addRelay(peer, 'configured')）。
+  //     没有预留，对端就无法经 relay 反向拨到我们。
+  let reserved = false
+  try {
+    await node.components.transportManager.listen([multiaddr(`${relayAddr}/p2p-circuit`)])
+    reserved = true
+  } catch (err) {
+    log('relay-reservation-failed', false, String(err?.message ?? err))
+  }
+  log('relay-reservation-created', reserved,
+    node.getMultiaddrs().map((a) => a.toString()).join(' ') || '(无监听地址)')
+
+  // 3. 经 relay 拨原生节点：地址形如 <relay>/p2p-circuit/p2p/<target>
+  const circuitAddr = `${relayAddr}/p2p-circuit/p2p/${targetPeerId}`
+  let relayed = false
+  let lastErr = ''
+  for (let attempt = 0; attempt < 8 && !relayed; attempt++) {
+    try {
+      const conn = await node.dial(multiaddr(circuitAddr))
+      relayed = true
+      log('relayed-connection-established', true,
+        `remote=${conn.remotePeer?.toString?.()} addr=${conn.remoteAddr?.toString?.()}`)
+      break
+    } catch (err) {
+      lastErr = String(err?.message ?? err)
+      await sleep(700)
+    }
+  }
+  if (!relayed) log('relayed-connection-established', false, lastErr)
+
+  // 4. 房间 Provider（Yjs + GossipSub + sync 流）
+  const doc = createDoc()
+  const awareness = new Awareness(doc)
+  awareness.setLocalStateField('user', { name: 'browser-side', color: '#4af' })
+  const provider = new Libp2pYjsProvider(node, doc, awareness, { topic })
+  await provider.start()
+  log('provider-started', true, `topic=${topic}`)
+
+  // 4.5 诊断：订阅关系是否传播到对端（getSubscribers 是同步的唯一依据）
+  const pubsub = node.services.pubsub
+  const identifyEvents = []
+  node.addEventListener?.('peer:identify', (e) => {
+    const d = e?.detail
+    identifyEvents.push({
+      peerId: d?.peerId ? String(d.peerId) : String(d),
+      protocols: d?.protocols ?? null,
+    })
+  })
+  const diag = []
+  const snapshot = (tag) => {
+    diag.push({
+      tag,
+      subs: (pubsub.getSubscribers?.(topic) ?? []).map(String),
+      awareSubs: (pubsub.getSubscribers?.(`${topic}/aw`) ?? []).map(String),
+      pubsubPeers: (pubsub.getPeers?.() ?? []).map(String),
+      topics: pubsub.getTopics?.() ?? [],
+      peers: node.getPeers().map(String),
+      metrics: { ...provider.metrics, rejected: { ...provider.metrics.rejected } },
+    })
+  }
+  snapshot('after-start')
+  await sleep(3000)
+  snapshot('t+3s')
+
+  // 4.55 决定性实验：手动开一条 meshsub 流，看是协议协商失败还是别的原因
+  let meshsubDiag = ''
+  try {
+    // ⚠️ dialProtocol 要 PeerId 对象，传字符串会炸 getComponents
+    const s = await node.dialProtocol(peerIdFromString(targetPeerId), '/meshsub/1.2.0')
+    meshsubDiag = 'dialProtocol(/meshsub/1.2.0) 成功'
+    try { await s.close() } catch { /* ignore */ }
+  } catch (err) {
+    meshsubDiag = 'dialProtocol 失败: ' + String(err?.message ?? err)
+  }
+  log('meshsub-dial-probe', true, meshsubDiag)
+  snapshot('after-meshsub-probe')
+
+  // 4.6 主动同步一轮（模拟入房同步），看候选 peer 与错误
+  let syncSummary = null
+  try {
+    syncSummary = await provider.syncWithRoomPeers()
+  } catch (err) {
+    log('sync-with-room-peers-failed', false, String(err?.message ?? err))
+  }
+  snapshot('after-sync')
+  if (syncSummary) {
+    log('sync-with-room-peers', syncSummary.synced > 0 || syncSummary.candidates > 0,
+      `candidates=${syncSummary.candidates} synced=${syncSummary.synced} errors=${syncSummary.errors}`)
+  }
+
+  // 5. 等房间里的对端（原生节点）被发现：订阅关系要经 GossipSub 传播过来
+  //    ⚠️ 必须先发现对端再写元素：GossipSub 的 publish 要求「已知订阅者」，
+  //    对端订阅关系还没传播过来就写，会以 NoPeersSubscribedToTopic 失败。
+  const roomPeer = await waitFor(() => {
+    const subs = pubsub.getSubscribers?.(topic) ?? []
+    const self = String(node.peerId)
+    return subs.find((p) => String(p) !== self) ?? false
+  }, 30000, 500)
+  log('room-peer-discovered', !!roomPeer, roomPeer ? String(roomPeer) : '超时未发现')
+
+  // 6. 浏览器侧写一个元素（原生端应当收到 → 证明**推**能过 relay）
+  writeElement(doc, {
+    id: 'from-browser',
+    type: 'rect',
+    x: 10, y: 20, w: 100, h: 60,
+    rotation: 0, z: 1, styleId: 's1', version: 1,
+    createdAt: Date.now(), updatedAt: Date.now(),
+  })
+  log('browser-element-written', true, 'id=from-browser')
+
+  // 7. **拉**：原生端在浏览器入房前就写好了元素且从未广播过，
+  //    所以浏览器只能靠差量同步（step1/step2）把它拉过来。
+  //    这里直接调 provider 的公开同步方法，绕开 syncedPeers 去重，保证能拉到。
+  let gotNative = false
+  let pullDetail = ''
+  for (let i = 0; i < 10 && !gotNative; i++) {
+    if (!roomPeer) { await sleep(1000); continue }
+    try {
+      const res = await provider.syncWith(roomPeer, 15000)
+      pullDetail = `attempt=${i + 1} gotTheirStep2=${res.gotTheirStep2} sentOurStep2=${res.sentOurStep2} ourDiffBytes=${res.ourDiffBytes}`
+      if (res.gotTheirStep2) log('sync-protocol-answered', true, pullDetail)
+    } catch (err) {
+      pullDetail = `attempt=${i + 1} 失败: ${String(err?.message ?? err)}`
+    }
+    gotNative = elementsMap(doc).has('from-native')
+    if (!gotNative) await sleep(1000)
+  }
+  log('received-native-element', gotNative,
+    gotNative ? `id=from-native（经差量同步拉取） ${pullDetail}` : `超时未收到 ${pullDetail}`)
+
+  // 8. awareness 是否互相看见
+  const sawPeer = await waitFor(() => {
+    for (const [id, st] of awareness.getStates()) {
+      if (id !== doc.clientID && st?.user?.name === 'native-side') return true
+    }
+    return false
+  }, 20000, 400)
+  log('received-native-awareness', sawPeer, sawPeer ? '看到 native-side' : '超时未看到')
+
+  // libp2p 3.x 的 getPeers() 返回的是 PeerId[]（不是带 id/addr 的对象数组）
+  const peers = node.getPeers().map((p) => ({ id: String(p) }))
+  window.__RESULTS__ = {
+    results,
+    summary: `断言 ${results.length} 条：PASS ${results.filter((r) => r.ok).length} / FAIL ${results.filter((r) => !r.ok).length}`,
+    metrics: {
+      browserPeerId: node.peerId.toString(),
+      peers,
+      appliedUpdates: provider.metrics.appliedUpdates,
+      peerSyncs: provider.metrics.peerSyncs,
+      peerSyncErrors: provider.metrics.peerSyncErrors,
+      publishErrors: provider.metrics.publishErrors,
+      awarenessExchanges: provider.metrics.awarenessExchanges,
+      rejected: provider.metrics.rejected,
+      syncSummary,
+      diag,
+      identifyEvents,
+    },
+  }
+}
+
+main().catch((err) => {
+  log('uncaught-error', false, String(err?.stack ?? err))
+  window.__RESULTS__ = {
+    results,
+    summary: `断言 ${results.length} 条：PASS ${results.filter((r) => r.ok).length} / FAIL ${results.filter((r) => !r.ok).length}`,
+    metrics: { error: String(err?.message ?? err) },
+  }
+})
+</script>
+</body>
+</html>

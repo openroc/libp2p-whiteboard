@@ -25,6 +25,8 @@
     "smoke:m2": "node tools/smoke/m2-smoke.mjs",
     "smoke:m2p": "node tools/smoke/m2-perf-smoke.mjs",
     "bench:render": "node tools/browser/run-render-bench.mjs --headless",
+    "build:browser": "node tools/browser/build-browser-bundle.mjs",
+    "smoke:m3": "node tools/browser/build-browser-bundle.mjs && node tools/browser/run-relay-e2e.mjs --headless",
     "probe": "node tools/smoke/probe-exports.mjs",
     "relay": "node packages/relay/dist/index.js"
   },
@@ -56,6 +58,7 @@
   },
   "devDependencies": {
     "@types/node": "26.6.12",
+    "esbuild": "^0.28.2",
     "fake-indexeddb": "^6.2.9",
     "typescript": "7.1.2"
   }

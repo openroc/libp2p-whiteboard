@@ -10,6 +10,7 @@
  * 路由规则：
  *   /                      → tools/browser/indexeddb-smoke.html
  *   /render                → tools/browser/render-smoke.html（M2 rAF 压测页）
+ *   /relay                 → tools/browser/relay-e2e.html（M3 relay 端到端页）
  *   /node_modules/...      → 仓库 node_modules
  *   /packages/...          → 仓库 packages
  *   其余按仓库根解析；**无扩展名时自动补 .js / /index.js / .mjs**
@@ -69,6 +70,8 @@ const server = http.createServer(async (req, res) => {
       file = path.join(here, 'indexeddb-smoke.html')
     } else if (url.pathname === '/render' || url.pathname === '/render.html') {
       file = path.join(here, 'render-smoke.html')
+    } else if (url.pathname === '/relay' || url.pathname === '/relay.html') {
+      file = path.join(here, 'relay-e2e.html')
     } else {
       file = await resolveFile(url.pathname)
     }

@@ -12,6 +12,7 @@
  *   /render                → tools/browser/render-smoke.html（M2 rAF 压测页）
  *   /relay                 → tools/browser/relay-e2e.html（M3 relay 端到端页）
  *   /m5render              → tools/browser/render-m5.html（M5 渲染压测页）
+ *   /m5cedit              → tools/browser/m5c-edit.html（M5 第二轮编辑交互页）
  *   /wb, /wb/<roomId>      → tools/browser/invite-e2e.html（M4 邀请链接端到端页）
  *   /node_modules/...      → 仓库 node_modules
  *   /packages/...          → 仓库 packages
@@ -82,6 +83,8 @@ const server = http.createServer(async (req, res) => {
       file = path.join(here, 'relay-e2e.html')
     } else if (url.pathname === '/m5render' || url.pathname === '/m5render.html') {
       file = path.join(here, 'render-m5.html')
+    } else if (url.pathname === '/m5cedit' || url.pathname === '/m5cedit.html') {
+      file = path.join(here, 'm5c-edit.html')
     } else if (url.pathname === '/wb' || url.pathname.startsWith('/wb/')) {
       file = path.join(here, 'invite-e2e.html')
     } else {

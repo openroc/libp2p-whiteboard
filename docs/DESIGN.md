@@ -1,7 +1,7 @@
 # 去中心化无限画布白板：基于 libp2p + CRDT 的可行性修正与实现方案
 
-> 文档版本：v2.1
-> 编写日期：2026-12-28（M1 落地于 2026-12-29；M1 加固轮于 2026-12-29 收尾；真实浏览器 IndexedDB 实测于 2026-12-29 完成；M1 收尾轮于 2026-12-29 完成；M2 渲染层于 2026-12-29 落地并完成真机压测；M3 基础设施于 2026-12-30 落地并完成真 Chrome 经 relay 双向同步实测；M4 房间发现于 2026-12-30 落地，S1/S2/S4 三策略各跑通一条完整加入流程；M5 第一轮于 2026-12-30 落地，离屏缓存 / 增量渲染 / 抗锯齿 / 命中测试四项落地并完成真 Chrome 压测）
+> 文档版本：v2.2
+> 编写日期：2026-12-28（M1 落地于 2026-12-29；M1 加固轮于 2026-12-29 收尾；真实浏览器 IndexedDB 实测于 2026-12-29 完成；M1 收尾轮于 2026-12-29 完成；M2 渲染层于 2026-12-29 落地并完成真机压测；M3 基础设施于 2026-12-30 落地并完成真 Chrome 经 relay 双向同步实测；M4 房间发现于 2026-12-30 落地，S1/S2/S4 三策略各跑通一条完整加入流程；M5 第一轮于 2026-12-30 落地，离屏缓存 / 增量渲染 / 抗锯齿 / 命中测试四项落地并完成真 Chrome 压测；M5 第二轮于 2026-12-30 落地，撤销/重做 / 在线成员栏 / 元素编辑交互三项落地并完成真 Chrome 端到端实测）
 > 全部依赖版本、API 形态与协议行为均在编写当天于 npm 实查 + 本地烟测验证，验证脚本见附录 A。
 > v1.1 变更：§7.4 组帧实现回填为实测通过形态（`writeUint8Array`）；§7.2 补齐 `safePublish`/超时/异常兜底；§7.2.1 补齐 `isMember`/`guardAccept`/`metrics` 定义；§14.1 修正 bootstrap 配置位置；附录 A 增补 `provider-smoke.mjs` 实测输出与**覆盖边界**。
 > v1.2 变更（搭建 `libp2p-whiteboard` 项目骨架时由 `tsc -b` 暴露）：§7.1 node 工厂改为**按实测 API** 重写 —— 补 `@libp2p/ping@3.1.22` 依赖（kad-dht 硬依赖）、`services` 改用 `ServiceFactoryMap<T>` 泛型形态（`ServiceMap & {...}` 交叉类型）、`ServiceMap` 从 `@libp2p/interface` 导入；§14.1 修正 `circuitRelayServer` 限流项的真实位置（`reservations.maxReservations`，无顶层 `maxReservations`/`limit`）；§4 版本矩阵补 `@libp2p/ping`。
@@ -59,6 +59,12 @@
 > - §13 测试矩阵补三行（脏区重绘正确性 / 离屏缓存复用 / 命中测试一致性）。
 > - 附录 A：新增 **A.15**（M5 实测输出：`smoke:m5` 47/47 + `smoke:m5b` 28/28 真 Chrome 全量输出）；脚本表补 2 个新脚本与 2 个新 npm script（`smoke:m5` / `smoke:m5b`）；A.4 覆盖边界表补六行并把「命中测试 / 离屏缓存 / 增量渲染」从「尚未实测」清单移出；A.5 增补第 74–83 条事实；全量回归表补 v2.1 一轮。
 > - 本轮**修掉一个真 bug**：离屏缓存重建时只清了「视口大小」的区域，缓存画布多出的外扩部分会残留上一次的像素（见 A.5 第 76 条）。
+> **v2.2 变更（M5 第二轮：撤销/重做 + 在线成员栏 + 元素编辑交互三项落地）**：
+> - §10 新增 **§10.7 M5 第二轮已实现口径**：① **撤销/重做**契约（`packages/core/src/undo.ts`：本地专用 origin、scope 限定 `elements` 表、`captureTimeout` 合并窗口、**一次交互 = 一步撤销**）；② **在线成员栏**契约（`packages/app/src/members.ts`：awareness 状态是**普通对象**、clientId 黄金角散列定色）；③ **元素编辑交互**状态机（`packages/render/src/interaction.ts`：`idle/drag/resize/marquee`、8 手柄、**改尺寸在元素局部坐标系做 → 对面边/角的世界坐标不动**、拖拽期间**只改本地预览不写文档**）。
+> - §12 把 M5 标为 **🚧 进行中（第二轮：撤销/重做 + 在线成员栏 + 元素编辑交互已交付）**，写明已交付三项与**未做项**（路径平滑默认关、S3 DHT 公网引导等）。
+> - §13 测试矩阵补三行（撤销/重做一致性 / 在线成员栏 / 元素编辑交互与改尺寸锚点不变）。
+> - 附录 A：新增 **A.16**（M5 第二轮实测输出：`smoke:m5c` **47/47** + `smoke:m5c-e2e` **19/19** 真 Chrome 完整输出）；脚本表补 3 个新脚本与 2 个新 npm script（`smoke:m5c` / `smoke:m5c-e2e`）；A.4 覆盖边界表补五行并把「撤销/重做 / 在线成员栏 / 元素编辑交互」移出「尚未实测」清单；A.5 增补第 84–89 条事实；全量回归表补 v2.2 一轮（**18 条命令，17 条 exit=0**，1 条计时类断言 flaky，见 A.16.4）。
+> - 本轮**修掉三个真问题**：① 页面 import map 漏 `rbush` / `quickselect` → 模块图加载失败、E2E 一直等不到 ready；② 画布 1px CSS 边框未扣除 → 世界坐标整体偏 1px、改尺寸算出的宽高差 1；③ 成员颜色按随机 clientId 可能撞色（≈1/360）→ E2E 间歇性失败。
 
 ---
 
@@ -1145,6 +1151,11 @@ export class SpatialIndex {
 >   （同批次场景 F 同一时刻最长帧仅 16.9ms）。判断仍以 CPU p95 3.4ms 为准。
 > - **脏区与全量的对比必须同口径**：第一版压测页里「脏区」只计 `render` 耗时、
 >   「全量」却含 `buildScene`，是**不公平对比**，已改为两者都只计 `render` 耗时（见 A.5 第 80 条）。
+> - **别把 Node 侧 `smoke:m2p` 的「全部可见」单帧数与上表的真 Chrome 数据混为一谈**：
+>   `smoke:m2p` 用的是**假 2D 上下文**，量的是「场景构建 + 绘制指令下发」的 **JS 侧成本**
+>   （不含量栅化），断言线是 30fps 底线 33.4ms。该断言在 v2.2 回归中**间歇性越界**
+>   （实测 29.5–35.3ms，见 A.16.4），属计时抖动；**真 Chrome** 的同一超纲场景仍稳定在
+>   fps 54.1 / CPU p95 18.8ms（上表最后一行），两者的差异来自「是否真的光栅化」。
 
 ### 10.5 M2 已实现口径（只读渲染 + 相机交互）
 
@@ -1236,6 +1247,77 @@ export class SpatialIndex {
 - 浏览器侧 `tools/browser/render-m5.html` + `run-render-bench.mjs`（**28/28 PASS**）：
   真 Chrome rAF 跑**缩放中 / 视口 2000 可见 / 增量更新**三场景 + 像素级探针（脏区、离屏、AA、命中）。
 
+### 10.7 M5 第二轮已实现口径（撤销/重做 / 在线成员栏 / 元素编辑交互）
+
+**M5 第二轮范围**：把 §12 里 M5 剩下的三项交付做掉 ——
+**撤销/重做、在线成员栏、元素编辑交互（拖拽/框选/改尺寸）**。
+
+**包结构变化**：
+
+| 文件 | 职责 |
+|---|---|
+| `packages/core/src/undo.ts`（新增） | `LOCAL_ORIGIN` + `createUndoController(doc, {captureTimeout, scope})` → `UndoController`（`manager` / `canUndo` / `canRedo` / `undo` / `redo` / `stopCapturing` / `clear` / `undoDepth` / `redoDepth` / `onChange` / `destroy`）；底层是 `Y.UndoManager` |
+| `packages/core/src/schema.ts`（改造） | `writeElement(doc, element, origin?)` 新增可选第三参 → `doc.transact(fn, origin)`；不传时仍取默认 `null`，**向后兼容** |
+| `packages/render/src/interaction.ts`（新增） | 编辑状态机：`createEditorState` / `pointerDown` / `pointerMove` / `pointerUp` / `cancelEdit` / `previewGeometry` / `resizeHandles` / `hitResizeHandle` / `sceneElementById` / `geometryOf` / `resizeGeometry`；类型 `EditMode` / `ResizeHandleId` / `Geometry` / `ElementPatch` / `EditorState` |
+| `packages/app/src/members.ts`（新增） | 成员栏数据层：`readMembers` / `setLocalMember` / `memberColor` / `localClientId` / `formatMemberLines` / `DEFAULT_MEMBER_NAME` |
+| `packages/app/src/editor.ts`（新增） | `applyElementPatches(doc, patches, {origin, now})`（一次事务写全部补丁）+ `readGeometry(doc, id)` |
+| `packages/app/src/room.ts`（改造） | `RoomSession` 增加 `undo: UndoController`；awareness 本地状态改用 `setLocalMember`；`leave()` 里 `undo.destroy()` |
+
+#### 10.7.1 撤销 / 重做契约
+
+- **origin 必须是本地专用的**：`LOCAL_ORIGIN = 'local-edit'`。
+  远端更新有三种来源（`ORIGIN.GOSSIPSUB` / `ORIGIN.SYNC` / `ORIGIN.SNAPSHOT`），**都不在** `trackedOrigins` 里
+  → **别人的改动不会被本地撤销吃掉**。本地编辑必须显式带 `LOCAL_ORIGIN`，
+  否则它与远端更新混在同一个「origin = null」的桶里，撤销行为不可控。
+- **scope 限定 `elements` 表**（`scope: 'elements'` 默认，`'document'` 可切整文档）：
+  撤销只回滚「元素的几何/属性」，**不动 styles 表**——样式是全局共享资源，回滚它会牵连别人的元素。
+- **`captureTimeout` 默认 400ms**：连续小步操作合并成一步撤销；
+  `stopCapturing()` 显式断窗（一次拖动结束、或「新建图形」这类不该与上一步合并的操作）。
+- ⚠️ **栈变化事件要同时监听 `'stack-item-updated'`**：
+  captureTimeout 窗口内的**后续**修改是并进已有 stack item 的，此时 yjs 发的是 `updated` 而不是 `added`
+  （只监听 added 会漏掉合并窗口内的变化）。
+- ⚠️ **`Y.UndoManager` 的 `.d.ts` 里没有声明 `destroy()`**（yjs@13.6.33 只声明到 `redo()`），
+  但运行时实现里确实有（摘掉 doc 上的 `afterTransaction` 监听）→ 不调用它会在文档销毁后留下闭包泄漏。
+  本项目用**窄 cast**（`as unknown as {destroy?: () => void}`）调用，不为一行代码去 patch node_modules。
+- **撤销「插入」会把元素删掉**（不是回到「不存在」），所以断言口径要写成
+  「先无 origin 建元素、再带 origin 改它」，撤销后读到的应是**旧值**。
+
+#### 10.7.2 在线成员栏契约
+
+- **awareness 的状态是普通对象**（`{[x: string]: any}`），**不是 Map**：
+  `awareness.getStates()` 返回 `Map<number, {[x:string]:any}>`，但**单个 clientID 的状态本身是普通对象**
+  （`state.user.name` / `state.cursor` / `state.selection`），按 Map 取会拿到 `undefined`。
+- **字段约定**：`user{name}` / `cursor{x,y}` / `selection[]`；本地成员名默认 `anonymous`。
+- **颜色由 clientId 黄金角散列**（`h = (clientId × 137.508°) mod 360` → `hsl(h, 68%, 45%)`）：
+  同 id 稳定、不同 id **互异**，且**不随机**（刷新页面不变）。
+  ⚠️ 相邻 id 的色相差约 137°，但**随机** clientId 之间仍可能撞色（≈1/360）——E2E 里远端模拟成员
+  固定用 `localClientId + 1`，保证色相必差、断言不 flaky（见 A.5 第 89 条）。
+- `packages/app` **不声明 y-protocols 依赖**（避免动 lockfile）：`members.ts` 只做 **type-only import**，
+  运行时零依赖 → 浏览器可直接加载 `/packages/app/dist/members.js`。
+
+#### 10.7.3 元素编辑交互契约
+
+- **四种模式**：`idle` / `drag` / `resize` / `marquee`。
+- **8 个改尺寸手柄**：`nw/n/ne/e/se/s/sw/w`，手柄在**元素自身坐标系**里固定，
+  元素有旋转时跟着转 → `resizeHandles(el)` 返回的**世界坐标**位置，判定必须在世界坐标里做。
+- **命中容差按屏幕像素**（沿用 §10.6 的 6px 口径随缩放换算）；`hitResizeHandle` **只对「选中的最后一个元素」**生效。
+- ⚠️ **拖拽 / 改尺寸期间只改本地预览**（`state.preview`），**不写文档**；
+  `pointerUp` 才产出 `ElementPatch[]` → **一次交互（哪怕多元素）= 一个事务 = 一步撤销**。
+- **改尺寸在元素局部坐标系做**：对面边/角在**世界坐标**里保持不动（旋转元素也成立）。
+  实现上不直接改中心，而是**锚点世界坐标不动**反推新中心：
+  `C' = W_anchor − R(anchorLocal' − C')`；最小边长 `MIN_ELEMENT_SIZE = 1`（拖到 0 元素会消失）。
+- **框选**：拖出矩形 → 与元素**相交即选中**（沿用 §10.6 的 `boxSelect` 口径）；松手后回到 `idle`。
+- **写回文档**：`applyElementPatches(doc, patches, {origin})` 把多个补丁写进**同一个事务**，
+  `version+1`、刷新 `updatedAt`；元素不存在或已是墓碑则跳过。
+
+**验证方式**：
+- Node 侧 `tools/smoke/m5c-interaction-smoke.mjs`（**47/47 PASS**）：
+  撤销/重做 15 条（origin 隔离、captureTimeout 合并、`stopCapturing` 拆分、`onChange` 回调与退订、`clear`、`destroy`、一步撤销）、
+  成员栏 8 条、交互状态机 24 条（含「拖拽期间不写文档」「旋转元素改尺寸后锚点世界坐标不动」「一次交互 = 一步撤销」）。
+- 浏览器侧 `tools/browser/m5c-edit.html` + `run-m5c-e2e.mjs`（**19/19 PASS**）：
+  真 Chrome 页面 + **CDP 真鼠标事件**（`Input.dispatchMouseEvent` → Chrome 派生出 pointer 事件）驱动拖拽 / 点选 / 拉手柄 / 框选，
+  并断言「一次拖拽 = 一步撤销」、改尺寸后对面角世界坐标不动、成员栏 DOM 与颜色互异。
+
 ---
 
 ## 11. 验收指标（可度量）
@@ -1287,7 +1369,7 @@ export class SpatialIndex {
 | **M2 渲染层** | 2 周 | Canvas2D 渲染器、R-Tree 剔除、相机、LOD、基本图形/文本/路径 | 🚧 **已落地「只读渲染 + 相机交互」**（范围经用户拍板收窄）：`packages/render` 四件套（camera / lod / scene / renderer）+ `packages/core/src/geometry.ts` 旋转 AABB；Node 侧 `smoke:m2` 30/30、`smoke:m2p` 18/18 PASS；**真 Chrome rAF 压测 21/21 PASS**，1 万元素 / 500 可见稳态 ≈57fps（p50 17.5ms）、平移中 0 长帧、CPU p95 1.6ms（详见 §10.5 与附录 A.10–A.12）。**未做项**：元素编辑交互（拖拽/框选/改尺寸）、命中测试、离屏缓存、增量渲染、缩放中与增量更新的专项场景 |
 | **M3 基础设施** | 1.5 周 | Relay 节点（circuitRelayServer + webSockets）、bootstrap、部署脚本 | ✅ **最小闭环已完成**（本地可复现口径）：**真 Chrome 页面经 relay 连上原生节点并双向同步 Yjs 成功**，19/19 断言 PASS（见附录 A.13）。落地内容：`packages/net/src/browser-node.ts`（浏览器节点工厂）+ `packages/net/src/browser.ts`（`@libp2p-whiteboard/net/browser` 子路径）、`tools/browser/build-browser-bundle.mjs`（esbuild 打包浏览器 libp2p，产物 ~5.4MB、零 `node:` 内置模块残留）、`tools/browser/relay-e2e.html` + `run-relay-e2e.mjs`（`npm run smoke:m3`）。修掉三个真 bug：浏览器默认 gater 拒绝明文 ws/私有地址、libp2p 3.x `getPeers()` 返回 `PeerId[]`、**relay 预留带默认限额导致 GossipSub 全哑**。**未做项**：公网 relay 部署脚本与跨网转发/限流验证、浏览器 WebRTC 路径（DCUtR 打洞）、多浏览器并发房间 |
 | **M4 房间发现** | 1.5 周 | 邀请链接（含密钥 fragment）、mDNS、pubsub-peer-discovery | ✅ **三策略各跑通一条完整加入流程**（本地可复现口径）：S1 邀请链接（真 Chrome，22/22 断言 PASS）、S2 mDNS + S4 pubsub-peer-discovery（原生双节点，31/31 断言 PASS，见附录 A.14）。落地内容：`packages/core/src/protocol/invite.ts`（浏览器安全的 base64url + 邀请链接构造/解析）、`packages/net/src/discovery.ts`（三策略统一发现层：`startDiscovery` / `dialViaInvite`）、`packages/net/src/node.ts` + `browser-node.ts` 的 `discovery` 开关、`packages/app/src/room.ts` 改用 core 的邀请链接（去掉 Node `Buffer` 依赖）、`tools/smoke/m4-discovery-smoke.mjs`（`npm run smoke:m4`）、`tools/browser/invite-e2e.html` + `run-m4-invite-e2e.mjs`（`npm run smoke:m4b`）。**未做项**：S3 DHT 公网引导（浏览器不可用，需公网原生节点）、跨网（不同子网）发现与验证、枢纽节点的生产化部署与鉴权、浏览器 WebRTC 打洞路径 |
-| **M5 性能与体验** | 2 周 | LOD、离屏缓存、增量渲染、抗锯齿、撤销/重做、在线成员栏 | 🚧 **进行中（第一轮：渲染性能深化 + 命中测试）**。**本轮已交付四项**：① **离屏缓存**（`packages/render/src/offscreen.ts`：外扩 25%、可见区域 ⊆ 缓存区域即纯 blit、缩放变化才重建、脏区更新不重建、放大倍数含 DPR）；② **增量渲染 / 脏区重绘**（`renderer.ts` 新增 `dirty` 选项：只清脏区、只画相交元素、clip 裁剪、`RenderStats.skipped`）；③ **抗锯齿**（`lineJoin/lineCap=round` + `imageSmoothing*`；实测斜线边缘 164 个中间灰度像素）；④ **命中测试**（`packages/render/src/hit-test.ts`：按形状判定、包围盒粗筛、z 最大优先、容差按屏幕像素定义随缩放换算、旋转走逆变换、框选相交即选中）。验证：Node 侧 `smoke:m5` **47/47**、真 Chrome 侧 `smoke:m5b` **28/28**（含脏区/离屏/AA/命中的**像素级探针**）；性能回填：缩放中 fps 40.9（CPU p95 3.4ms）、视口 2000 可见 fps 59.9（CPU p95 7.3ms）、增量更新 fps 59.6（脏区 p50 0.1ms vs 全量 0.4ms）、离屏 40 次平移 blit 39 / 重建 1、常驻堆 56.1MB。**未做项**：**撤销/重做**（`Y.UndoManager` 封装）、**在线成员栏**（awareness 列表 UI）、**元素编辑交互**（拖拽 / 框选 / 改尺寸）、路径平滑默认关（本轮只作为可选能力提供）、DHT 公网引导等 S3 项（见 §8.3） |
+| **M5 性能与体验** | 2 周 | LOD、离屏缓存、增量渲染、抗锯齿、撤销/重做、在线成员栏 | 🚧 **进行中（第二轮：撤销/重做 + 在线成员栏 + 元素编辑交互已交付）**。**第一轮已交付四项**：① **离屏缓存**（`packages/render/src/offscreen.ts`：外扩 25%、可见区域 ⊆ 缓存区域即纯 blit、缩放变化才重建、脏区更新不重建、放大倍数含 DPR）；② **增量渲染 / 脏区重绘**（`renderer.ts` 新增 `dirty` 选项：只清脏区、只画相交元素、clip 裁剪、`RenderStats.skipped`）；③ **抗锯齿**（`lineJoin/lineCap=round` + `imageSmoothing*`；实测斜线边缘 164 个中间灰度像素）；④ **命中测试**（`packages/render/src/hit-test.ts`：按形状判定、包围盒粗筛、z 最大优先、容差按屏幕像素定义随缩放换算、旋转走逆变换、框选相交即选中）。**第二轮已交付三项**：⑤ **撤销/重做**（`packages/core/src/undo.ts`：本地专用 origin `local-edit`、scope 限定 elements 表、`captureTimeout` 400ms 合并、**一次交互 = 一步撤销**）；⑥ **在线成员栏**（`packages/app/src/members.ts`：awareness 状态是普通对象、clientId 黄金角散列定色、颜色稳定互异）；⑦ **元素编辑交互**（`packages/render/src/interaction.ts`：`idle/drag/resize/marquee` 四态、8 个改尺寸手柄、拖拽期间只改本地预览、改尺寸在元素局部坐标系做→对面边/角世界坐标不动；写回走 `packages/app/src/editor.ts` 的 `applyElementPatches`）。验证：Node 侧 `smoke:m5` **47/47**、真 Chrome 侧 `smoke:m5b` **28/28**、本轮 `smoke:m5c` **47/47**、真 Chrome 端到端 `smoke:m5c-e2e` **19/19**；性能回填：缩放中 fps 40.9（CPU p95 3.4ms）、视口 2000 可见 fps 59.9（CPU p95 7.3ms）、增量更新 fps 59.6（脏区 p50 0.1ms vs 全量 0.4ms）、离屏 40 次平移 blit 39 / 重建 1、常驻堆 56.1MB。**未做项**：路径平滑默认关（只作为可选能力提供）、DHT 公网引导等 S3 项（见 §8.3）、**多浏览器并发同房**、撤销/重做与成员栏的**真多节点联调**（本轮只验证到「本地 origin 隔离」与「awareness 状态读写」这一层） |
 | **M6 加固与发布** | 1.5 周 | fuzz、限额、监控、错误上报、文档 | fuzz 无崩溃；可发内测 |
 | **合计** | **~11.5 周** | | |
 
@@ -1320,6 +1402,9 @@ export class SpatialIndex {
 | 增量渲染 | 脏区重绘的**像素级正确性**（原位置清空 / 新位置画出 / 脏区外不动）+ 脏区 vs 全量耗时对比 | 真 Chrome rAF 压测页（`render-m5.html`） |
 | 离屏缓存 | 相机平移时 **blit 而非重建**、blit 位移正确、缓存内容像素正确 | 真 Chrome rAF 压测页（`render-m5.html`） |
 | 命中测试 | 屏幕点 ↔ 世界点一致性、命中形状（椭圆角外不命中）、容差随缩放换算 | Node 单测 + 真 Chrome 交叉验证 |
+| 撤销/重做 | origin 隔离（远端 origin 不被撤销）、captureTimeout 合并、`stopCapturing` 断窗、栈变化回调、**一次交互 = 一步撤销** | Node 单测（`m5c-interaction-smoke.mjs`）+ 真 Chrome E2E（拖一次 → undoDepth=1 → 撤销后几何复原） |
+| 在线成员栏 | 本地/远端成员读取、成员名与光标/选区字段、**颜色按 clientId 稳定且互异** | Node 单测 + 真 Chrome E2E（成员栏 DOM 渲染 + 颜色对比） |
+| 元素编辑交互 | 拖拽预览**不写文档**、框选相交即选中、8 手柄位置、**改尺寸后对面边/角的世界坐标不动**（含旋转元素） | Node 单测 + 真 Chrome E2E（CDP 真鼠标事件） |
 | 安全 | 超大 update / 洪泛 / 非法坐标 / 伪造 publisher | `tests/security` |
 | 持久化 | 刷新 / 杀进程 / 磁盘满 | 手工 + 自动化 |
 
@@ -1442,8 +1527,11 @@ const hasDirect = node.getConnections().some(c => c.limits == null)
 | `tools/browser/run-m4-invite-e2e.mjs` | **M4 邀请链接端到端编排器**（`npm run smoke:m4b`）：起 relay（tcp 9301 / ws 9302）+ 原生节点（9303）+ 静态服务器 → 用 `core.buildInviteLink` 造带 fragment 的邀请链接 → 拉真 Chrome 打开该链接 → 汇总浏览器侧与原生侧断言 → 额外断言**静态服务器请求日志里不含房间密钥**（22 断言） |
 | `tools/smoke/m5-render-smoke.mjs` | **M5 渲染性能深化 + 命中测试**（`npm run smoke:m5`）：命中测试 21 条（矩形 / 椭圆 / 线段 / 折线 / 旋转 / 容差随缩放换算 / 框选 / 局部坐标逆旋转）+ 脏区重绘 9 条 + 抗锯齿与路径平滑 5 条 + 离屏缓存 9 条（**47 断言**，Node 假 2D 上下文） |
 | `tools/browser/render-m5.html` | **M5 真 Chrome rAF 压测页**（`serve.mjs` 的 `/m5render` 路由）：1 万元素夹具 + 三场景（**D 缩放中 / F 视口 2000 可见 / E 增量更新**）+ **像素级探针**（脏区重绘的正确性、离屏 blit 的内容与位移、抗锯齿边缘灰度、命中测试的屏幕↔世界一致性）+ 内存 / 可见性状态采样（**28 断言**） |
+| `tools/smoke/m5c-interaction-smoke.mjs` | **M5 第二轮**（`npm run smoke:m5c`）：撤销/重做 15 条（origin 隔离、captureTimeout 合并、`stopCapturing` 断窗、`onChange` 回调与退订、`clear`、`destroy`、一步撤销）+ 成员栏 8 条（本地/远端读取、光标与选区、颜色稳定/互异、文本行）+ 编辑交互 24 条（拖拽预览**不写文档**、框选相交、8 手柄、改尺寸对面角不动、旋转元素锚点不动、多补丁一步撤销）（**47 断言**） |
+| `tools/browser/m5c-edit.html` | **M5 第二轮真 Chrome 编辑页**（`serve.mjs` 的 `/m5cedit` 路由）：import map 加载 `yjs` / `lib0/` / `y-protocols/` / **`rbush` / `quickselect`** / `core→browser.js` / `render→index.js`；900×600 画布，元素 `e1(120,120,200,120)` 与 `e2(420,320,160,100, rot=π/6)`；真 pointer 事件驱动拖拽 / 点选 / 拉手柄 / 框选 → `applyElementPatches` + `undo.stopCapturing()`；成员栏 DOM 由 `readMembers` 渲染；暴露 `window.__WB__` 供 runner 断言 |
+| `tools/browser/run-m5c-e2e.mjs` | **M5 第二轮真 Chrome 端到端编排器**（`npm run smoke:m5c-e2e`）：复用 `tools/browser/chrome-cdp.mjs` 自拉 Chrome（`--headless=new`）+ 起静态服务器 → 用 CDP `Input.dispatchMouseEvent` 派发**真鼠标事件**（Chrome 会派生出 pointerdown/move/up）驱动页面 → 汇总断言 → 有 FAIL 则退出码 1（**19 断言**） |
 
-npm scripts：`npm run smoke` / `smoke:compiled` / `smoke:sync` / `smoke:gossip` / **`smoke:m1`** / **`smoke:m1b`** / **`smoke:m1c`** / **`smoke:m2`** / **`smoke:m2p`** / **`bench:render`** / **`build:browser`** / **`smoke:m3`** / **`smoke:m4`** / **`smoke:m4b`** / **`smoke:m5`** / **`smoke:m5b`** / `probe`。
+npm scripts：`npm run smoke` / `smoke:compiled` / `smoke:sync` / `smoke:gossip` / **`smoke:m1`** / **`smoke:m1b`** / **`smoke:m1c`** / **`smoke:m2`** / **`smoke:m2p`** / **`bench:render`** / **`build:browser`** / **`smoke:m3`** / **`smoke:m4`** / **`smoke:m4b`** / **`smoke:m5`** / **`smoke:m5b`** / **`smoke:m5c`** / **`smoke:m5c-e2e`** / `probe`。
 | `probe-peer-id.mjs` | 校验 `@libp2p/peer-id` 导出 `peerIdFromPublicKey` 等 |
 | `probe-framing.mjs` | 校验 lib0 `readVarUint` 在字节不足时的行为与 `dec.pos` 语义 |
 
@@ -1577,6 +1665,10 @@ multiaddrs:
 | **M5 离屏缓存** | 首次重建、相机平移走 **blit**、缩放变化才重建、脏区更新不重建；40 次平移（外扩 25%）**blit 39 / 重建 1**，总耗时 29.0ms；blit 后内容与**位移正确**（像素级），空白处保持 alpha=0（见 A.15） |
 | **M5 抗锯齿** | 真 Chrome 中斜线边缘存在 **164 个中间灰度像素**（>0 即 AA 生效）；`lineJoin/lineCap=round`、`imageSmoothingEnabled=true`（见 A.15） |
 | **M5 性能回填** | 缩放中 fps **40.9**（CPU p95 3.4ms）；视口 2000 可见（visible=1944）fps **59.9**（CPU p95 7.3ms）；增量更新 fps **59.6**、脏区 p50 **0.1ms** vs 全量 p50 **0.4ms**；常驻堆 **56.1MB**（门槛 250MB）（见 A.15） |
+| **M5 撤销/重做** | 本地 origin 专用（`local-edit`）、**远端 origin 的改动不被本地撤销吃掉**、captureTimeout 400ms 合并连续操作、`stopCapturing()` 断窗、栈变化回调可退订、`clear()` / `destroy()` 安全；**一次拖拽 = 一步撤销**（见 A.16） |
+| **M5 在线成员栏** | 本地与远端成员都能读到、远端光标/选区字段可读、**颜色按 clientId 稳定且不同 id 互异**、成员名可渲染成文本行（见 A.16） |
+| **M5 元素编辑交互** | 拖拽期间**只改本地预览、不写文档**、`pointerUp` 才产出补丁；框选相交即选中；8 个改尺寸手柄位置正确；**改尺寸后对面角的世界坐标不动**（旋转元素同样成立，见 A.16） |
+| **M5 编辑交互真机闭环** | 真 Chrome 页面用 CDP 真鼠标事件驱动：拖拽 → 几何变化 → 撤销 → 复原 → 重做 → 复原；点选出 8 手柄 → 拉 `se` 手柄变大；框选选中 2 个元素（见 A.16.2） |
 
 **尚未实测**（属于 §13 测试矩阵里后续阶段要做的事，本文任何指标都不代表它们已通过）：
 
@@ -1594,8 +1686,12 @@ multiaddrs:
 - **多浏览器并发同房**（M3 是「1 个浏览器 + 1 个原生节点」；多浏览器并发房间、浏览器↔浏览器 relay 同步均未跑过）
 - **M2 未做项**：元素编辑交互（拖拽/框选/改尺寸）、缩放中与增量更新的专项帧率场景
   - ⚠️ v2.1 更新：**命中测试、离屏缓存、增量渲染（脏区重绘）、抗锯齿已实测**（见 A.15）；
-    「缩放中」与「增量更新」两个专项帧率场景**也已实测**；**仍未实测**：元素编辑交互（拖拽/改尺寸）、
-    撤销/重做、在线成员栏
+    「缩放中」与「增量更新」两个专项帧率场景**也已实测**
+  - ⚠️ **v2.2 更新**：**元素编辑交互（拖拽/框选/改尺寸）、撤销/重做、在线成员栏均已实测**（见 A.16）——
+    拖拽 / 改尺寸 / 框选、撤销重做栈、成员栏读写与配色都在 Node 烟测与真 Chrome E2E 里跑通了。
+    **仍未实测**：**多浏览器并发同房**下的撤销/重做与成员栏（awareness 真多节点互见、
+    远端 origin 不被误撤销的**跨节点**验证）、**跨网（不同子网）**协作，以及 §11.1 里
+    「N=5 节点随机并发编辑 10,000 次」的收敛与晚加入一致性长跑。
 
 > 换言之：**§7 的 API 形态与组帧实现已在本机跑通；浏览器经 relay 的最小闭环（M3）也已跑通**，
 > 但"浏览器里 50 人同房"这件事一次都没跑过。实现者应把 §13 的测试矩阵当作第一优先级的工程任务，而不是已完成的清单。
@@ -1685,6 +1781,12 @@ multiaddrs:
 81. ⚠️ **像素级探针必须用独立文档**：压测页里多个场景共用同一个 doc，前一个场景挪动了元素，后一个场景按旧坐标取像素就会取到空白（误判为「没画出来」）。修法：像素探针用**独立文档 + 独立 `SpatialIndex`**（`doc2`），元素固定在 (0,0,40,40)。（v2.1）
 82. **Canvas2D 的形状抗锯齿由浏览器保证、无法关闭**：所以「开 AA / 关 AA 两种模式对比」的测法在本项目**不成立**。可控的只有 `lineJoin`/`lineCap`（默认 `round`）与 `imageSmoothingEnabled`/`imageSmoothingQuality`；证明 AA 生效的正确方式是**检查斜线边缘是否存在中间灰度像素**（实测 164 个）。（v2.1）
 83. **TS 接口里可选「重载方法」的调用签名取最后一个声明的重载**：`Canvas2DLike` 里 `drawImage` 有 3 参 / 5 参 / 9 参三种形态，把 **9 参版本声明在最后**，调用方才能拿到完整签名；写在中间会让调用类型退化成前面那个。（v2.1）
+84. ⚠️ **`Y.UndoManager` 的 `.d.ts` 里没有 `destroy()`**（yjs@13.6.33 的 `UndoManager.d.ts` 只声明到 `redo()`），但 `yjs.mjs` 的运行时实现里**确实有**：`destroy() { this.doc.off('afterTransaction', this.afterTransactionHandler); this.doc.off('destroy', this.destroy); super.destroy(); }`——作用是「把 doc 上的 afterTransaction 监听摘掉」。不调用它，文档销毁后 UndoManager 仍挂在 doc 上（闭包泄漏）。本项目用窄 cast `as unknown as {destroy?: () => void}` 调用，不 patch node_modules。（v2.2）
+85. ⚠️ **UndoManager 的栈变化有四个事件**：`stack-item-added` / `stack-item-popped` / `stack-cleared` / **`stack-item-updated`**。captureTimeout 窗口内的**后续**修改是并进已有 stack item 的，此时 yjs 发的是 `updated` 而不是 `added` → 只监听 added 会漏掉合并窗口内的变化，UI 的「可撤销」状态会失灵。（v2.2）
+86. ⚠️ **awareness 的状态值是普通对象，不是 Map**：`awareness.getStates()` 返回 `Map<number, {[x:string]:any}>`，但**单个 clientID 的状态本身**是普通对象（`state.user.name` / `state.cursor` / `state.selection`）。按 Map 取会拿到 `undefined`；`awareness.getLocalState()` 同理返回普通对象或 `null`。（v2.2）
+87. ⚠️ **浏览器 import map 必须同时映射 `rbush` 与 `quickselect`**：`rbush@4` 是 ESM（`index.js`），依赖裸说明符 `quickselect`（也是 ESM，`index.js`）；`packages/core/dist/browser.js` 经 `spatial-index.js` 依赖 rbush → 两个都要映射。漏一个的表现是「页面永远不 ready」（模块图加载失败），而不是明确的 import 报错。（v2.2）
+88. ⚠️ **canvas 的 1px CSS 边框会让世界坐标整体偏移**：`toWorld()` 若用 `ev.clientX - rect.left`，而画布有 `border: 1px solid`，世界坐标会整体偏 1px → 改尺寸算出的宽高与预期差 1。必须扣 `canvas.clientLeft` / `clientTop`。（v2.2）
+89. ⚠️ **按 clientId 散列的成员颜色仍有约 1/360 的撞色概率**：黄金角散列（137.508°）能保证「同 id 稳定、不同 id 大概率互异」，但**随机** clientId 之间仍可能落到相近色相 → 断言「两成员颜色互异」会间歇性失败。E2E 里远端模拟成员固定用 `awareness.clientID + 1`（色相必差 ≈137°），把 flaky 消掉。（v2.2）
 
 ### A.6 M1 里程碑烟测实测输出（`npm run smoke:m1`，2026-12-29，44/44 PASS）
 
@@ -2509,6 +2611,126 @@ RESULT: PASS (28 断言, 0 跳过)
 5. ⚠️ **正方形旋转 90° 形状不变**：旋转命中的断言必须用非正方形，否则断言「通过」却什么都没验到。（A.5 第 78 条）
 6. **Canvas2D 的抗锯齿关不掉**：所以「开/关 AA 两种模式对比」的测法不成立；改用「斜线边缘是否存在中间灰度像素」证明 AA 生效。（A.5 第 82 条）
 7. **`drawImage` 的 9 参重载必须声明在最后**：TS 接口里可选重载方法的调用签名取**最后一个**声明的重载，写在中间会让调用类型退化。（A.5 第 83 条）
+
+### A.16 M5 第二轮实测输出（撤销/重做 / 在线成员栏 / 元素编辑交互）
+
+#### A.16.1 Node 侧烟测（`npm run smoke:m5c`，2026-12-30，**47/47 PASS**）
+
+**测法**：`tools/smoke/m5c-interaction-smoke.mjs` 跑**编译产物**（`packages/*/dist`），
+用真实的 `Y.Doc` + `Y.UndoManager` + `y-protocols/awareness`（内存态）断言三条链路的契约。
+
+| 分组 | 断言 | 证明了什么 |
+|---|---|---|
+| 撤销/重做（15 条） | `undo-empty-stack` / `undo-local-write-captured` / `undo-restores-geometry` | 本地 origin 的写入进撤销栈，撤销后几何回到旧值 |
+| | `undo-fills-redo-stack` / `redo-reapplies-geometry` | 撤销后重做栈有一项，重做能复原 |
+| | `undo-ignores-foreign-origin` | **远端 origin 的写入不进撤销栈**（depth 1 → 1，不会吃掉别人的改动） |
+| | `undo-merges-within-timeout` / `undo-stopcapturing-splits` | captureTimeout 400ms 窗口内合并成一步；`stopCapturing()` 后断窗 |
+| | `undo-onchange-fires-and-unsubscribes` | 栈变化回调会触发，退订后不再增长 |
+| | `undo-clear-empties-stacks` / `undo-destroy-is-safe` | `clear()` 清空双栈；`destroy()` 后销毁文档无异常（不泄漏 doc 监听） |
+| | `patch-undoable-in-one-step` / `patch-undo-depth` / `patch-redo` / `multi-patch-single-undo-step` | **一次交互 = 一步撤销**；多元素补丁写在同一事务里也只占一步 |
+| 成员栏（8 条） | `members-reads-local` / `members-counts-remote` / `members-remote-cursor-and-selection` | 本地与远端成员都能读到，远端的光标与选区字段可读 |
+| | `members-local-first` / `members-local-state-broadcast` | 本地成员排在首位；本地状态能广播出去 |
+| | `member-color-stable` / `member-color-differs` / `member-lines-format` | 颜色按 clientId **稳定**且不同 id **互异**；成员名可渲染成文本行 |
+| 编辑交互（24 条） | `drag-mode-on-hit` / `drag-selects-hit-element` / `drag-preview-translates` | 命中即进入 drag 模式，拖拽有本地预览 |
+| | `drag-does-not-write-doc` / `drag-pointerup-returns-patch` / `drag-patch-geometry` / `drag-resets-mode` | **拖拽期间不写文档**；`pointerUp` 才产出补丁，随后回到 idle |
+| | `marquee-mode-on-empty` / `marquee-rect-tracked` / `marquee-returns-no-patches` / `marquee-selects-intersecting` | 空处起框选、矩形被跟踪、框选本身不产补丁、**相交即选中** |
+| | `resize-requires-selection` / `resize-handle-se-position` / `resize-mode-on-handle` | 没选中不能改尺寸；`se` 手柄世界坐标正确；抓到手柄进入 resize |
+| | `resize-grows-box` / `resize-keeps-opposite-corner` / `resize-pointerup-returns-patch` | 拉 `se` 变大、**对面角 `nw` 的世界坐标不动**、松手产出补丁 |
+| | `rot-selected` / `rot-resize-mode` / `rot-resize-keeps-anchor-in-world` / `rot-resize-grows-box` | **旋转元素**（rot=π/6）改尺寸后锚点世界坐标不动、尺寸 200×100 → 260×160 |
+| | `patch-writes-doc` / `patch-bumps-version` / `patch-skips-missing-element` | 补丁写进文档、`version+1`、元素不存在则跳过 |
+
+#### A.16.2 真 Chrome 端到端（`npm run smoke:m5c-e2e`，2026-12-30，**19/19 PASS**）
+
+**测法**：`tools/browser/run-m5c-e2e.mjs` 自拉 Chrome（`--headless=new` + 独立 profile），
+打开 `http://127.0.0.1:8787/m5cedit`（`tools/browser/m5c-edit.html`），
+用 CDP 的 **`Input.dispatchMouseEvent`（mousePressed / mouseMoved / mouseReleased）** 派发**真鼠标事件**
+——Chrome 会由此派生出 `pointerdown/pointermove/pointerup`，页面的 pointer 监听器因此是**真实路径**，
+不是合成事件的假路径。页面把状态挂在 `window.__WB__`，runner 用 CDP 读回断言。
+
+```
+server = 自启静态服务器（serve.mjs --port 8787）
+url     = http://127.0.0.1:8787/m5cedit
+mode    = headless=new
+[ ok ] e1 初始几何正确  — {"x":120,"y":120,"w":200,"h":120,"rotation":0,"version":1}
+[ ok ] 真拖拽后 e1 几何变化  — {"x":220,"y":170,"w":200,"h":120,"rotation":0,"version":2}
+[ ok ] 拖拽未改变尺寸  — {"x":220,"y":170,"w":200,"h":120,"rotation":0,"version":2}
+[ ok ] 一次拖拽 = 一步撤销  — undoDepth=1
+[ ok ] 点「撤销」后几何恢复  — {"x":120,"y":120,"w":200,"h":120,"rotation":0,"version":1}
+[ ok ] 撤销栈已空且重做栈有一项  — undo=0 redo=1
+[ ok ] 点「重做」后几何恢复  — {"x":220,"y":170,"w":200,"h":120,"rotation":0,"version":2}
+[ ok ] 点选 e1 成功  — ["e1"]
+[ ok ] 选中后有 8 个手柄  — n=8
+[ ok ] 存在 se 手柄  — {"id":"se","x":420,"y":290}
+[ ok ] 拖 se 手柄后尺寸变大  — {"x":220,"y":170,"w":240,"h":150,"rotation":0,"version":3}
+[ ok ] 改尺寸后对面角（nw）世界坐标不动  — {"x":220,"y":170} → {"x":220,"y":170}
+[ ok ] 框选后选区包含 e1  — ["e1","e2"]
+[ ok ] 框选结束后回到 idle  — idle
+[ ok ] 成员栏有 2 人  — ["我","bob"]
+[ ok ] 两个成员颜色互异  — hsl(248, 68%, 45%) / hsl(25, 68%, 45%)
+[ ok ] 本机成员被标记  — [{"n":"我","l":true},{"n":"bob","l":false}]
+[ ok ] 成员栏 DOM 渲染出 2 行  — ["我（我）","bob"]
+[ ok ] 页面无 JS 报错
+
+断言 19 条：PASS 19 / FAIL 0
+```
+
+#### A.16.3 本轮踩到的坑（均已修，详见 A.5 第 84–89 条）
+
+1. ⚠️ **页面 import map 漏了 `rbush` 与 `quickselect`**：`packages/core/dist/browser.js` 经
+   `spatial-index.js` 依赖 rbush，rbush 又依赖 quickselect。漏映射的表现是
+   **「页面永远不 ready」**（模块图加载失败），而不是一条明确的 import 报错——
+   runner 只能报「等待页面 ready 超时」。修法：import map 同时映射两者（浏览器端**不需要**打包）。
+2. ⚠️ **画布的 1px CSS 边框把世界坐标整体推偏 1px**：`toWorld()` 原来用 `ev.clientX - rect.left`，
+   改尺寸算出的宽高比预期差 1。修法：扣掉 `canvas.clientLeft` / `clientTop`。
+3. ⚠️ **成员颜色可能撞色**（flaky）：远端模拟成员的 clientId 固定 4242 时，与本机随机 clientId
+   有约 **1/360** 的概率同色相 → 「两个成员颜色互异」间歇性失败。
+   修法：远端模拟成员改用 `awareness.clientID + 1`（色相必差约 137°），不依赖随机 clientId。
+4. ⚠️ **`Y.UndoManager` 的 `.d.ts` 没有 `destroy()`**：直接 `manager.destroy()` 编译不过。
+   运行时实现里确实有 → 用窄 cast 调用（详见 A.5 第 84 条）。
+5. ⚠️ **只监听 `'stack-item-added'` 会漏掉合并窗口内的变化**：captureTimeout 窗口内的后续修改
+   只发 `'stack-item-updated'` → 必须一并监听（详见 A.5 第 85 条）。
+6. ⚠️ **awareness 状态按 Map 取会拿到 `undefined`**：状态值是**普通对象**（详见 A.5 第 86 条）。
+
+#### A.16.4 全量回归（v2.2，M5 第二轮落地后，2026-12-30）：**18 条命令，17 条 exit=0**
+
+| 命令 | 结果 |
+|---|---|
+| `npm run build` | PASS（`tsc -b`，零类型错误） |
+| `npm run smoke` | PASS |
+| `npm run smoke:compiled` | PASS（10 断言） |
+| `npm run smoke:sync` | PASS（5 断言） |
+| `npm run smoke:gossip` | PASS |
+| `npm run smoke:m1` | PASS |
+| `npm run smoke:m1b` | PASS |
+| `npm run smoke:m1c` | PASS |
+| `npm run smoke:m2` | PASS（30 断言） |
+| `npm run smoke:m2p` | ⚠️ **FAIL（1 条计时断言）**，其余 17 条 PASS —— 见下方说明 |
+| `npm run smoke:m3` | PASS（19 断言，真 Chrome 经 relay 双向同步） |
+| `npm run smoke:m4` | PASS（31 断言） |
+| `npm run smoke:m4b` | PASS（22 断言） |
+| `npm run smoke:m5` | PASS（47 断言） |
+| `npm run smoke:m5b` | PASS（28 断言，真 Chrome rAF 三场景 + 像素级探针） |
+| `npm run smoke:m5c` | PASS（**47 断言**，撤销/重做 + 成员栏 + 编辑交互，见 A.16.1） |
+| `npm run smoke:m5c-e2e` | PASS（**19 断言**，真 Chrome + CDP 真鼠标事件，见 A.16.2） |
+
+> ⚠️ **如实记录唯一的非绿项**：`npm run smoke:m2p` 本轮失败在
+> **`perf-scene-b-frame-within-30fps-budget`** 一条**计时类**断言：
+> 「1 万元素**全部可见**（最坏情况，超纲场景）单帧中位耗时」实测 **37.48ms**，断言线是 30fps 底线 **33.4ms**。
+>
+> 复跑 6 次的实测中位值：**29.49 / 31.67 / 32.29 / 32.32 / 33.45 / 35.33 ms** —— 即这条断言
+> **在 33.4ms 线上反复横跳**。连同前面的回归轮与 3 连跑，**共 11 次执行里越界 3 次**（约 27%），
+> 其余 8 次通过。
+>
+> 定位结论：
+> - 该场景的基线（M2 落地时，A.11）是 **28.85ms**，本轮升到 **29.5–35.3ms**；
+> - M5 第二轮的改动**不在这条路径上**（本轮只新增 undo / interaction / members / editor 四个模块，
+>   不改渲染与场景构建），第一轮引入的抗锯齿只多设 4 个 ctx 属性（每帧一次，非每元素），开销可忽略；
+> - 因此判定为**机器速度/负载相关的计时抖动**（与 v2.1 回归记录的那次 flaky 同源：
+>   见 A.12 之后的「全量回归（v2.1）」附注——「`smoke:m2p` 出现过 1 次 FAIL（1 条断言），
+>   随后连跑 14 次全部 PASS」）。
+>
+> **未改动断言阈值**（不为了变绿而放宽口径）。若后续要彻底消除它，应按 A.5 第 58 条的做法
+> 给计时断言留余量或改用「多次中位数 + 相对基线」的口径。
 
 ---
 

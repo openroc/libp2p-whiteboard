@@ -93,8 +93,15 @@ export function metaMap(doc: Y.Doc): Y.Map<unknown> {
   return doc.getMap(DOC_MAPS.META)
 }
 
-/** 把一个普通对象写进 elements 表（元素整体原子更新） */
-export function writeElement(doc: Y.Doc, element: Element): void {
+/**
+ * 把一个普通对象写进 elements 表（元素整体原子更新）。
+ *
+ * @param origin 事务的 origin（可选）。
+ *   本地编辑请传 `LOCAL_ORIGIN`（见 undo.ts）—— UndoManager 只捕获
+ *   `trackedOrigins` 里的 origin，不带 origin 的写入（默认 null）不会被撤销栈记录。
+ *   不传时等价于 `null`，与历史行为一致。
+ */
+export function writeElement(doc: Y.Doc, element: Element, origin?: unknown): void {
   const map = elementsMap(doc)
   // ⚠️ 创建子 map 与写入字段必须在**同一个事务**里。
   // 若把 `map.set(element.id, ymap)` 放在事务外，Yjs 会把它当成一次独立提交，
@@ -125,7 +132,7 @@ export function writeElement(doc: Y.Doc, element: Element): void {
     if (element.deleted !== undefined) ymap!.set('deleted', element.deleted)
     if (element.points) ymap!.set('points', element.points)
     if (element.text) ymap!.set('text', element.text)
-  })
+  }, origin)
 }
 
 /** 读取一个样式子 map */

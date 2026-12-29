@@ -12,6 +12,7 @@
  *   - geometry.ts     包围盒 / 旋转 AABB
  *   - element-index.ts 元素 → 空间索引的接线
  *   - spatial-index.ts  R-Tree 封装
+ *   - undo.ts         撤销/重做（Y.UndoManager 封装，只依赖 yjs）
  * 它们的浏览器可达依赖只有 yjs / rbush / quickselect / lib0，可以直接裸跑。
  *
  * ⚠️ 这是**浏览器工具链**用的入口，不是给最终产品用的：
@@ -21,3 +22,4 @@ export * from './schema.js'
 export * from './geometry.js'
 export * from './element-index.js'
 export * from './spatial-index.js'
+export * from './undo.js'

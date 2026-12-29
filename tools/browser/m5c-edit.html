@@ -1,0 +1,313 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <title>M5 第二轮：编辑交互 + 撤销/重做 + 在线成员栏</title>
+    <style>
+      body {
+        font: 13px/1.6 ui-monospace, Menlo, Consolas, monospace;
+        margin: 16px;
+        color: #1c1c1c;
+        background: #fafafa;
+      }
+      h1 { font-size: 16px; margin: 0 0 4px; }
+      .hint { color: #666; margin: 0 0 10px; font-size: 12px; max-width: 900px; }
+      #wrap { display: flex; gap: 16px; align-items: flex-start; }
+      #stage { border: 1px solid #ccc; background: #fff; display: block; touch-action: none; }
+      #side { min-width: 220px; }
+      #members { margin: 8px 0 12px; }
+      .m { color: #fff; padding: 2px 6px; margin: 2px 0; border-radius: 3px; font-size: 12px; }
+      button { font: inherit; padding: 4px 10px; margin-right: 6px; }
+      #out { white-space: pre-wrap; margin-top: 12px; padding: 12px; background: #fff; border: 1px solid #ddd; }
+      .ok { color: #0a7a28; }
+      .fail { color: #c02828; font-weight: 600; }
+    </style>
+    <script type="importmap">
+      {
+        "imports": {
+          "yjs": "/node_modules/yjs/dist/yjs.mjs",
+          "lib0/": "/node_modules/lib0/",
+          "y-protocols/": "/node_modules/y-protocols/",
+          "rbush": "/node_modules/rbush/index.js",
+          "quickselect": "/node_modules/quickselect/index.js",
+          "@libp2p-whiteboard/core": "/packages/core/dist/browser.js",
+          "@libp2p-whiteboard/render": "/packages/render/dist/index.js"
+        }
+      }
+    </script>
+  </head>
+  <body>
+    <h1>M5 第二轮：真指针编辑交互 + 撤销/重做 + 在线成员栏</h1>
+    <p class="hint">
+      页面只提供画布与状态接口（window.__WB__），**断言由 Node 侧的 run-m5c-e2e.mjs
+      通过 CDP 派发真实鼠标事件后读取状态来做** —— 这样测的是真实输入路径，
+      不是页面里自说自话的假数据。
+    </p>
+    <div id="wrap">
+      <canvas id="stage" width="900" height="600"></canvas>
+      <div id="side">
+        <div><b>成员</b></div>
+        <div id="members"></div>
+        <button id="undo">撤销</button>
+        <button id="redo">重做</button>
+        <div id="status"></div>
+      </div>
+    </div>
+    <div id="out">ready…</div>
+
+    <script type="module">
+      import * as Y from 'yjs'
+      import * as awarenessProtocol from 'y-protocols/awareness.js'
+      import {
+        createDoc,
+        writeElement,
+        stylesMap,
+        createUndoController,
+      } from '@libp2p-whiteboard/core'
+      import {
+        buildScene,
+        createCamera,
+        screenToWorld,
+        WhiteboardRenderer,
+        createEditorState,
+        pointerDown,
+        pointerMove,
+        pointerUp,
+        resizeHandles,
+      } from '@libp2p-whiteboard/render'
+      import { readMembers, setLocalMember } from '/packages/app/dist/members.js'
+      import { applyElementPatches } from '/packages/app/dist/editor.js'
+
+      const W = 900
+      const H = 600
+      const canvas = document.getElementById('stage')
+      const membersEl = document.getElementById('members')
+      const statusEl = document.getElementById('status')
+      const outEl = document.getElementById('out')
+
+      const camera = createCamera(0, 0, 1)
+      const doc = createDoc()
+
+      // 样式
+      const styles = stylesMap(doc)
+      const s1 = new Y.Map()
+      s1.set('id', 's1')
+      s1.set('stroke', '#3355ff')
+      s1.set('fill', '#aabbff')
+      s1.set('strokeWidth', 2)
+      s1.set('opacity', 1)
+      styles.set('s1', s1)
+
+      const base = (id, extra) => ({
+        id,
+        type: 'rect',
+        x: 0,
+        y: 0,
+        w: 100,
+        h: 100,
+        rotation: 0,
+        z: 1,
+        styleId: 's1',
+        version: 1,
+        createdAt: 1,
+        updatedAt: 1,
+        ...extra,
+      })
+      writeElement(doc, base('e1', { x: 120, y: 120, w: 200, h: 120, z: 1 }))
+      writeElement(doc, base('e2', { x: 420, y: 320, w: 160, h: 100, rotation: Math.PI / 6, z: 2 }))
+
+      const undo = createUndoController(doc)
+      const editor = createEditorState()
+
+      // awareness：本人 + 一个模拟的远端成员
+      const awareness = new awarenessProtocol.Awareness(doc)
+      setLocalMember(awareness, { name: '我' })
+      // ⚠️ 远端 clientId 用 localId + 1：颜色由 clientId 的黄金角散列而来，
+      //    相差 1 的两个 id 色相必差 ~137°（不可能撞色），
+      //    用固定值 4242 则有 ~1/360 的概率与本机随机 clientId 撞色 → 断言会 flaky。
+      awareness.getStates().set(awareness.clientID + 1, {
+        user: { name: 'bob' },
+        cursor: { x: 300, y: 200 },
+        selection: ['e1'],
+      })
+
+      const ctx = canvas.getContext('2d')
+      const renderer = new WhiteboardRenderer(ctx)
+
+      /** 每一帧重新构建场景（元素很少，直接重建即可） */
+      function scene() {
+        return buildScene(doc, null, camera, W, H)
+      }
+
+      /** 应用本地预览（拖拽/改尺寸进行中，只改画面不写文档） */
+      function withPreview(s) {
+        if (editor.mode !== 'drag' && editor.mode !== 'resize') return s
+        for (const el of s.elements) {
+          const p = editor.preview.get(el.id)
+          if (!p) continue
+          el.x = p.x
+          el.y = p.y
+          el.w = p.w
+          el.h = p.h
+        }
+        return s
+      }
+
+      function draw() {
+        const s = withPreview(scene())
+        renderer.render(s, { background: '#ffffff', canvasWidth: W, canvasHeight: H })
+
+        // 预览框（虚线）
+        if (editor.mode === 'drag' || editor.mode === 'resize') {
+          ctx.save()
+          ctx.setLineDash([4, 3])
+          ctx.strokeStyle = '#ff5533'
+          ctx.lineWidth = 1
+          for (const [, p] of editor.preview) {
+            ctx.strokeRect(p.x, p.y, p.w, p.h)
+          }
+          ctx.restore()
+        }
+
+        // 选中的元素：画 8 个手柄
+        const selected = editor.selection[editor.selection.length - 1]
+        if (selected) {
+          const el = s.elements.find((e) => e.id === selected)
+          if (el) {
+            ctx.save()
+            ctx.fillStyle = '#ffffff'
+            ctx.strokeStyle = '#3355ff'
+            ctx.lineWidth = 1
+            for (const h of resizeHandles(el)) {
+              ctx.fillRect(h.x - 4, h.y - 4, 8, 8)
+              ctx.strokeRect(h.x - 4, h.y - 4, 8, 8)
+            }
+            ctx.restore()
+          }
+        }
+
+        statusEl.textContent =
+          `mode=${editor.mode} sel=${editor.selection.join(',') || '—'} ` +
+          `undo=${undo.undoDepth()} redo=${undo.redoDepth()}`
+      }
+
+      function renderMembers() {
+        const members = readMembers(awareness)
+        membersEl.innerHTML = members
+          .map(
+            (m) =>
+              `<div class="m" style="background:${m.color}">${m.name}${m.isLocal ? '（我）' : ''}</div>`,
+          )
+          .join('')
+      }
+      awareness.on('change', renderMembers)
+      renderMembers()
+
+      // ── 指针交互 ────────────────────────────────────────────────
+      let dragging = false
+
+      function toWorld(ev) {
+        const rect = canvas.getBoundingClientRect()
+        // ⚠️ 必须扣掉边框宽度（clientLeft/clientTop）：画布 CSS 宽度是 900，
+        //    但边框盒左边比内容盒左边小 1px —— 不扣的话世界坐标会整体偏 1px，
+        //    改尺寸算出来的宽高就会差 1（实测 e2e 里 w=241 而不是 240）。
+        const sx = ev.clientX - rect.left - canvas.clientLeft
+        const sy = ev.clientY - rect.top - canvas.clientTop
+        return screenToWorld(camera, { x: sx, y: sy })
+      }
+
+      canvas.addEventListener('pointerdown', (ev) => {
+        ev.preventDefault()
+        dragging = true
+        try {
+          canvas.setPointerCapture(ev.pointerId)
+        } catch {
+          /* 某些环境不支持指针捕获 */
+        }
+        pointerDown(editor, scene(), toWorld(ev), { additive: ev.shiftKey })
+        draw()
+      })
+
+      canvas.addEventListener('pointermove', (ev) => {
+        if (!dragging) return
+        pointerMove(editor, scene(), toWorld(ev))
+        draw()
+      })
+
+      canvas.addEventListener('pointerup', (ev) => {
+        if (!dragging) return
+        dragging = false
+        const patches = pointerUp(editor, scene())
+        // 一次交互 → 一次事务 → 一步撤销
+        if (patches.length) {
+          applyElementPatches(doc, patches)
+          undo.stopCapturing()
+        }
+        draw()
+      })
+
+      document.getElementById('undo').addEventListener('click', () => {
+        undo.undo()
+        draw()
+      })
+      document.getElementById('redo').addEventListener('click', () => {
+        undo.redo()
+        draw()
+      })
+
+      function loop() {
+        draw()
+        requestAnimationFrame(loop)
+      }
+      loop()
+
+      // ── 给 Node 侧驱动用的接口 ──────────────────────────────────
+      function elementGeometry(id) {
+        const ymap = doc.getMap('elements').get(id)
+        if (!ymap) return null
+        return {
+          x: ymap.get('x'),
+          y: ymap.get('y'),
+          w: ymap.get('w'),
+          h: ymap.get('h'),
+          rotation: ymap.get('rotation'),
+          version: ymap.get('version'),
+        }
+      }
+
+      /** 某个角的世界坐标（用于验证「对面的角在改尺寸时不动」） */
+      function corner(id, lx, ly) {
+        const el = elementGeometry(id)
+        if (!el) return null
+        const cx = el.x + el.w / 2
+        const cy = el.y + el.h / 2
+        const dx = lx - el.w / 2
+        const dy = ly - el.h / 2
+        const cos = Math.cos(el.rotation)
+        const sin = Math.sin(el.rotation)
+        return { x: cx + dx * cos - dy * sin, y: cy + dx * sin + dy * cos }
+      }
+
+      window.__WB__ = {
+        ready: true,
+        geometry: elementGeometry,
+        corner,
+        selection: () => [...editor.selection],
+        mode: () => editor.mode,
+        undoDepth: () => undo.undoDepth(),
+        redoDepth: () => undo.redoDepth(),
+        members: () => readMembers(awareness),
+        memberLines: () => [...membersEl.querySelectorAll('.m')].map((n) => n.textContent),
+        memberColors: () => [...membersEl.querySelectorAll('.m')].map((n) => n.style.background),
+        handles: () => {
+          const id = editor.selection[editor.selection.length - 1]
+          if (!id) return []
+          const el = scene().elements.find((e) => e.id === id)
+          return el ? resizeHandles(el) : []
+        },
+        screenSize: () => ({ w: W, h: H }),
+      }
+      outEl.textContent = 'ready'
+    </script>
+  </body>
+</html>

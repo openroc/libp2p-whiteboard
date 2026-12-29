@@ -24,7 +24,9 @@ import {
   generateRoomKey,
   buildInviteLink as buildInviteLinkCore,
   parseInviteLink as parseInviteLinkCore,
+  createUndoController,
   type RoomMaterial,
+  type UndoController,
 } from '@libp2p-whiteboard/core'
 import {
   MemoryPersistence,
@@ -32,6 +34,7 @@ import {
   openSqlitePersistence,
   type RoomPersistence,
 } from './persistence.js'
+import { setLocalMember } from './members.js'
 
 export interface RoomCredentials {
   /** 32 字节房间密钥 */
@@ -130,6 +133,8 @@ export interface RoomSession {
   provider: Libp2pYjsProvider
   /** 持久化后端 */
   persistence: RoomPersistence
+  /** 撤销/重做控制器（scope = elements 表，只回滚本地编辑） */
+  undo: UndoController
   /** 邀请链接 */
   inviteHref: string
   /** 离开房间：停 Provider、停节点、销毁持久化 */
@@ -186,7 +191,11 @@ export async function joinRoom(
   await provider.start()
 
   // awareness 入房：全量广播本地状态
-  awareness.setLocalStateField('user', { name: 'anonymous' })
+  setLocalMember(awareness, { name: 'anonymous' })
+
+  // 撤销/重做：只捕获本地编辑（origin = LOCAL_ORIGIN），
+  // 远端更新（gossipsub/sync/snapshot）不在 trackedOrigins 里 → 不会被误撤销。
+  const undo = createUndoController(doc)
 
   const inviteHref = buildInviteLink(baseUrl, {
     roomKey: material.roomKey,
@@ -201,8 +210,10 @@ export async function joinRoom(
     awareness,
     provider,
     persistence,
+    undo,
     inviteHref,
     async leave(): Promise<void> {
+      undo.destroy()
       await provider.stop().catch(() => {})
       await persistence.destroy().catch(() => {})
       // node.stop() 的返回类型在不同 libp2p 版本间可能是 void | Promise<void>，

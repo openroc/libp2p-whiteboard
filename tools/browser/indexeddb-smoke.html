@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <title>浏览器端 IndexedDB 实测</title>
+    <style>
+      body { font: 14px/1.6 ui-monospace, Menlo, Consolas, monospace; margin: 24px; color: #1c1c1c; }
+      h1 { font-size: 18px; margin: 0 0 12px; }
+      #out { white-space: pre-wrap; background: #f5f5f5; padding: 12px; border: 1px solid #ddd; }
+      .ok { color: #0a7a28; }
+      .fail { color: #c02828; font-weight: 600; }
+    </style>
+    <!--
+      import map：把裸模块说明符映射到仓库里的真实文件。
+      浏览器没有 node 的 node_modules 解析，所以必须显式声明。
+      'lib0/' 用的是**前缀映射**（以 / 结尾）：'lib0/encoding' → '/node_modules/lib0/encoding'
+      （服务器会再补 .js）。
+    -->
+    <script type="importmap">
+      {
+        "imports": {
+          "yjs": "/node_modules/yjs/dist/yjs.mjs",
+          "y-indexeddb": "/node_modules/y-indexeddb/src/y-indexeddb.js",
+          "lib0/": "/node_modules/lib0/"
+        }
+      }
+    </script>
+  </head>
+  <body>
+    <h1>浏览器端 IndexedDB 实测（y-indexeddb + 本仓库的 app 持久化适配器）</h1>
+    <div id="out">running…</div>
+
+    <script type="module">
+      import * as Y from 'yjs'
+      import { createDoc, elementsMap, writeElement } from '/packages/core/dist/schema.js'
+      import { openIndexedDbPersistence } from '/packages/app/dist/persistence.js'
+
+      const results = []
+      const out = document.getElementById('out')
+
+      function check(name, ok, detail = '') {
+        results.push({ name, ok: Boolean(ok), detail })
+        const line = `${ok ? 'ok  ' : 'FAIL'} ${name}${detail ? '  — ' + detail : ''}`
+        out.insertAdjacentHTML('beforeend', `<div class="${ok ? 'ok' : 'fail'}">${line}</div>`)
+      }
+
+      function el(id, extra = {}) {
+        return {
+          id,
+          type: 'rect',
+          x: 1,
+          y: 2,
+          w: 3,
+          h: 4,
+          rotation: 0,
+          z: 1,
+          styleId: 's1',
+          version: 1,
+          createdAt: 1,
+          updatedAt: 1,
+          ...extra,
+        }
+      }
+
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+
+      /** 直接用原生 IndexedDB API 数一下 updates 表里到底落了多少条增量 */
+      function countStoredUpdates(dbName) {
+        return new Promise((resolve, reject) => {
+          const req = indexedDB.open(dbName)
+          req.onerror = () => reject(req.error)
+          req.onsuccess = () => {
+            const db = req.result
+            try {
+              const store = db.transaction('updates', 'readonly').objectStore('updates')
+              const countReq = store.count()
+              countReq.onsuccess = () => resolve(countReq.result)
+              countReq.onerror = () => reject(countReq.error)
+            } catch (err) {
+              reject(err)
+            } finally {
+              db.close()
+            }
+          }
+        })
+      }
+
+      async function run() {
+        const dbName = `wb-browser-smoke-${Date.now()}`
+        try {
+          check('browser-has-indexeddb', typeof indexedDB !== 'undefined' && typeof IDBKeyRange !== 'undefined')
+
+
+          // ---- 阶段 1：写入一条元素，等它落到 IndexedDB，然后释放 ----
+          const doc1 = createDoc()
+          const p1 = await openIndexedDbPersistence(dbName, doc1)
+          await p1.restore(doc1)
+          check('adapter-kind-is-indexeddb', p1.kind === 'indexeddb', `kind=${p1.kind}`)
+
+          writeElement(doc1, el('browser-1'))
+          await sleep(800) // y-indexeddb 异步落盘
+          await p1.flush()
+          const stored = await countStoredUpdates(dbName)
+          check('indexeddb-store-has-rows', stored > 0, `updates 表 ${stored} 条`)
+          await p1.destroy()
+
+          // ---- 阶段 2：同一库重新打开，历史应被恢复 ----
+          const doc2 = createDoc()
+          const p2 = await openIndexedDbPersistence(dbName, doc2)
+          await p2.restore(doc2)
+          const keys2 = [...elementsMap(doc2).keys()]
+          check('restores-history-after-reopen', elementsMap(doc2).has('browser-1'), `keys: ${keys2.join('|')}`)
+
+          // ---- 阶段 3：再写一条并重开，验证增量追加与顺序重放 ----
+          writeElement(doc2, el('browser-2'))
+          await sleep(800)
+          await p2.flush()
+          await p2.destroy()
+
+          const doc3 = createDoc()
+          const p3 = await openIndexedDbPersistence(dbName, doc3)
+          await p3.restore(doc3)
+          const keys3 = [...elementsMap(doc3).keys()]
+          check(
+            'reopen-restores-both-elements',
+            elementsMap(doc3).has('browser-1') && elementsMap(doc3).has('browser-2'),
+            `keys: ${keys3.join('|')}`,
+          )
+          // 注意：浏览器里没有 Node 的 Buffer，用 btoa 自己编码
+          const svBytes = Y.encodeStateVector(doc3)
+          const sv = btoa(String.fromCharCode.apply(null, Array.from(svBytes)))
+          check('state-vector-present', sv.length > 0, `sv=${sv} (${svBytes.length} bytes)`)
+
+          // ---- 阶段 4：压缩存储层（走 y-indexeddb 官方导出的 storeState）----
+          writeElement(doc3, el('browser-3'))
+          await sleep(800)
+          await p3.flush()
+          const rowsBefore = await countStoredUpdates(dbName)
+          await p3.compact()
+          await sleep(600)
+          const rowsAfter = await countStoredUpdates(dbName)
+          check(
+            'indexeddb-compact-reduces-rows',
+            rowsAfter < rowsBefore,
+            `${rowsBefore} → ${rowsAfter} 条`,
+          )
+          await p3.destroy()
+
+          // 压缩后重开 → 数据必须一条不少
+          const doc4 = createDoc()
+          const p4 = await openIndexedDbPersistence(dbName, doc4)
+          await p4.restore(doc4)
+          const keys4 = [...elementsMap(doc4).keys()]
+          check(
+            'indexeddb-compact-preserves-content',
+            ['browser-1', 'browser-2', 'browser-3'].every((k) => keys4.includes(k)),
+            `keys: ${keys4.join('|')}`,
+          )
+          await p4.destroy()
+
+          // ---- 阶段 5：确认数据真的在浏览器持久化存储里（而不是只在内存）----
+          const finalCount = await countStoredUpdates(dbName)
+          check('persisted-beyond-session', finalCount >= 2, `updates 表 ${finalCount} 条`)
+        } catch (err) {
+          check('no-uncaught-error', false, String(err && err.stack ? err.stack : err))
+        } finally {
+          // 清掉测试库，避免污染浏览器存储（无论成败都清）
+          await new Promise((resolve) => {
+            const req = indexedDB.deleteDatabase(dbName)
+            req.onsuccess = () => resolve()
+            req.onerror = () => resolve()
+            req.onblocked = () => resolve()
+          })
+          const failed = results.filter((r) => !r.ok).length
+          const summary = failed === 0 ? 'RESULT: PASS' : `RESULT: FAIL (${failed})`
+          out.insertAdjacentHTML('beforeend', `<div class="${failed === 0 ? 'ok' : 'fail'}">\n${summary}\n</div>`)
+          // 供自动化读取
+          window.__RESULTS__ = { results, summary }
+          document.title = summary
+        }
+      }
+
+      run()
+    </script>
+  </body>
+</html>

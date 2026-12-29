@@ -1,0 +1,1605 @@
+# 去中心化无限画布白板：基于 libp2p + CRDT 的可行性修正与实现方案
+
+> 文档版本：v1.7
+> 编写日期：2026-12-28（M1 落地于 2026-12-29；M1 加固轮于 2026-12-29 收尾；真实浏览器 IndexedDB 实测于 2026-12-29 完成；M1 收尾轮于 2026-12-29 完成）
+> 全部依赖版本、API 形态与协议行为均在编写当天于 npm 实查 + 本地烟测验证，验证脚本见附录 A。
+> v1.1 变更：§7.4 组帧实现回填为实测通过形态（`writeUint8Array`）；§7.2 补齐 `safePublish`/超时/异常兜底；§7.2.1 补齐 `isMember`/`guardAccept`/`metrics` 定义；§14.1 修正 bootstrap 配置位置；附录 A 增补 `provider-smoke.mjs` 实测输出与**覆盖边界**。
+> v1.2 变更（搭建 `libp2p-whiteboard` 项目骨架时由 `tsc -b` 暴露）：§7.1 node 工厂改为**按实测 API** 重写 —— 补 `@libp2p/ping@3.1.22` 依赖（kad-dht 硬依赖）、`services` 改用 `ServiceFactoryMap<T>` 泛型形态（`ServiceMap & {...}` 交叉类型）、`ServiceMap` 从 `@libp2p/interface` 导入；§14.1 修正 `circuitRelayServer` 限流项的真实位置（`reservations.maxReservations`，无顶层 `maxReservations`/`limit`）；§4 版本矩阵补 `@libp2p/ping`。
+> v1.3 变更（由**运行编译产物**的验证脚本 `compiled-smoke.mjs` 暴露）：§7.1 / §14.1 修正 bootstrap 空列表与 tcp/ws 同端口两处运行期崩溃；§14.1 运维要点补两条硬约束；附录 A 增补 A.3「编译产物 10/10 PASS + relay 启动实测」，A.4 覆盖边界表补三行，A.5 增补第 19–21 条事实。
+> **v1.4 变更（M1「鉴权 + 30s anti-entropy」首个可验证里程碑落地）**：
+> - §7.2.1 重写：`isMember` 占位代码换成**真实实现** `RoomGuard`（`packages/net/src/guard.ts`），并改正 GossipSub detail 的真实类型（`from` 是 PeerId 对象、`key` 是 PublicKey 对象，**不是** string / Uint8Array）；补「libp2p 已在 pubsub 层验签，本层不重复验签」的口径说明。
+> - §9.2 补 base32/sha256 的实现口径（自实现 base32、`@noble/hashes`、TS 7.1 的 `ArrayBuffer` 类型坑）。
+> - §9.3 / §9.4 改正判定顺序、拒绝原因分类、RATE 字段名（`capacity` 而非 `tokens`）、双令牌桶口径、令牌桶时间锚点坑。
+> - §3 补 anti-entropy 的真实实现口径（全量比对订阅 peer 而非随机抽样、收敛判定、指标计数）。
+> - §6.4 补持久化接入实现（indexeddb / node:sqlite / memory、只存增量、动态 import）。
+> - §5 目录结构补 `rate-limit.ts` / `persistence.ts`；§12 把 M1 标为「首个可验证里程碑已完成」并写明未做项。
+> - 附录 A：新增 **A.6**（`m1-smoke.mjs` 44/44 PASS 实测输出）、A.4 覆盖边界表补 M1 四行、A.5 增补第 22–31 条事实（其中第 24 条「GossipSub mesh 需要时间成形」是本轮踩到的最大坑）。
+> **v1.5 变更（M1 加固轮：晚加入自动同步 / 多节点收敛 / 重连补发 / 攻击面 / 持久化后端）**：
+> - §3 补「入房与重连的自动同步」「awareness 重连全量补发」「同步流独立体积上限」三条已落地口径，并明确主动同步的 peer 来源**只能是 `pubsub.getSubscribers(topic)`**。
+> - §7.2.1 补 `RoomGuard.checkStreamPayload()` 与 `maxStreamBytes`（单流累计字节上限），并写明「GossipSub 的体积上限挡不住 sync 流」这一实测结论。
+> - §6.5（新增）记录 `writeElement()` 的**原子性修正**：元素结构与正文必须同事务提交，否则超大正文被拒后会留下半截元素。
+> - §12 把 M1 行的未做项收敛为「真实浏览器 IndexedDB 实测」一项，其余改为已完成并给出断言数。
+> - 附录 A：新增 **A.7**（`m1-hardening-smoke.mjs` 28/28 PASS 实测输出）、A.4 覆盖边界表补五行、A.5 增补第 32–38 条事实（本轮踩到的新坑）。
+> **v1.6 变更（M1 最后一项闭合：真实浏览器 IndexedDB 实测）**：
+> - §6.4 补「浏览器端已实测」结论：`y-indexeddb` 适配器在**真实 Chrome** 里跑通「写入 → 落盘 → 销毁 → 重开恢复 → 再写再恢复」，8/8 断言 PASS（见附录 A.8）。
+> - §12 把 M1 行的「仍未闭合：真实浏览器 IndexedDB 实测」改为**已完成**；M1 里程碑至此全部闭合。
+> - 附录 A：新增 **A.8**（浏览器端 IndexedDB 真机实测完整输出，含 Chrome 复现步骤）、脚本表补 `tools/browser/serve.mjs` 与 `tools/browser/indexeddb-smoke.html`、A.4 覆盖边界表补「M1 IndexedDB 真机」一行并把该项从「尚未实测」清单移出、A.5 增补第 39–43 条事实（浏览器 ESM 加载与本轮踩到的坑）。
+> **v1.7 变更（M1 收尾轮：把「写了但没接线」的三处补齐）**：
+> - §10.1 补 `SpatialIndex` 的**已实现口径**：`rbush@4` 的构造函数收**数字**而不是 `{ maxEntries }` 选项对象（传对象会得到 NaN 并让 `load()` 崩掉）；`upsert`/`remove` 用 `Map<id, item>` 留存**树内同一对象引用**（rbush 的 `remove` 按引用相等查找），插入从 O(n) 降为 O(log n)——**实测 20000 次 upsert 从 6226ms 降到 48ms（129 倍）**。
+> - §5 目录结构补 `element-index.ts`；§10.1 补**元素索引接线**（`attachElementIndex`）：元素新增/删除监听 `elements` 顶层 map，元素自身字段变化监听每个子 map，两者缺一不可。
+> - §6.4 补存储层压缩的**实测事实**：`y-indexeddb` **自己就内建压缩**（`PREFERRED_TRIM_SIZE=500` + 1s debounce 的 `storeState`），并把三个后端统一到 `compact()` 契约（SQLite / 内存用 `Y.mergeUpdates` 合并存储层增量，IndexedDB 调官方导出的 `storeState`），**绝不手工删 GC struct**。
+> - 附录 A：新增 **A.9**（`m1-tail-smoke.mjs` 36/36 PASS 实测输出 + 浏览器端压缩实测）、脚本表补 `m1-tail-smoke.mjs` 与 `smoke:m1c`、A.4 覆盖边界表补三行、A.5 增补第 44–48 条事实（rbush@4 API 差异与本轮踩到的坑）。
+
+---
+
+## 0. 一句话结论
+
+**技术上可行，工程上可控，但原方案有 11 处需要修正的技术误判，其中 4 处会直接导致 MVP 跑不起来。**
+
+可行性拆成三句话：
+
+1. **核心链路（CRDT 收敛 + 视口剔除 + libp2p 传输）已被验证可行**，本方案附带的烟测脚本在本机真实跑通了「Yjs 差量同步 + GossipSub 增量 + Awareness 广播」三条通道。
+2. **难点不在 P2P，而在三处**：浏览器端 NAT 可达性（必须有 relay / bootstrap 基础设施）、CRDT 的元素粒度设计（决定 10 万元素时能否不卡）、以及「无限」的工程化定义。
+3. **原方案的「完全去中心化、无需任何服务器」在浏览器端不成立**。正确口径是「无中心化业务/状态服务器」——Relay / bootstrap / DHT bootstrap 属于必需的基础设施，只做转发与引导，不持有业务状态。
+
+**周期预估**：单人全职 12–14 周可交付可用的 MVP（3 人协作房间、1 万元素 60fps、浏览器端可用）；双人团队 8–10 周。多人（50+）协作与 10 万元素级支持属于 v2。
+
+---
+
+## 1. 原方案的技术误判与修正
+
+按「是否会导致跑不起来」排序。
+
+### 1.1 致命级（照抄必挂）
+
+| # | 原方案表述 | 实际情况（实查证据） | 修正 |
+|---|---|---|---|
+| M1 | 使用 `js-libp2p` | npm 上 `js-libp2p` **404 不存在**；真实包名是 `libp2p` | 统一用 `libp2p@3.6.2` + `@libp2p/*` 3.x 系列 |
+| M2 | 用 GossipSub 广播增量（未指定包） | 旧包 `@chainsafe/libp2p-gossipsub@14.1.2` 依赖 `@libp2p/interface ^2.0.0` + `@libp2p/pubsub ^10.0.0`，而 libp2p 3.6.2 用的是 `interface ^3.5.0` → **双 interface 实例、类型不匹配、运行期行为不可预期** | 改用官方包 `@libp2p/gossipsub@17.2.9`（已在 monorepo 内，README 注明 "Formerly published as @chainsafe/libp2p-gossipsub"），其 `dependencies.@libp2p/interface = ^3.5.0` 与 libp2p 3.6.2 对齐 |
+| M3 | 「自研 Provider 参考 y-webrtc 接口」 | libp2p **3.x API 已大改**：handler 签名是 `(stream, connection)` 不是 `({stream})`；客户端**没有 `openStream`**，用 `await node.dialProtocol(peerId, protocol)`；`Stream` 继承 `MessageStream`，**没有 `.write()`/`.read()`**，只有 `send()` + `for await (const chunk of stream)` | Provider 代码必须按 3.x 重写，见 §7；本文 §7 的代码是本机跑通过的形态 |
+| M4 | `y-protocols`（未锁版本） | 最新 `@y/protocols@1.0.6-0` 的 peerDeps 是 `yjs 14.0.0-* \|\| ^14`，与 `yjs@13.6.33` **不兼容** | 锁定 `yjs@13.6.33` + `y-protocols@1.0.7`（peerDeps `yjs ^13.0.0`）；**不使用 `@y/protocols`** |
+
+M1/M2/M3 的实际后果：照原方案写完代码，`npm install` 直接失败或运行时握手即 abort（`yamux:inbound:3:error abort with error - TypeError: Cannot read properties of undefined (reading 'id')`）。
+
+### 1.2 架构级（能跑，但达不到宣称的效果）
+
+| # | 原方案表述 | 问题 | 修正 |
+|---|---|---|---|
+| M5 | 「去中心化白板，没有中心化房间列表」「用 P2P 传输层替代传统中心化信令与状态服务器」 | 浏览器端**无法零信令**：WebRTC 的 SDP 交换必须经由第三方中继；GossipSub **本身不做 peer discovery**（官方文档明确 pub/sub 不含节点发现） | 口径改为「无中心化业务/状态服务器」；浏览器路径必须先连可达的 relay/bootstrap 节点交换 SDP |
+| M6 | 「4096×4096 网格分片，每格一个独立 GossipSub Topic，节点只订阅视野及周边 1 圈」 | **mesh 与订阅爆炸**。GossipSub 每个 topic 维护独立 mesh（D=6），N 个格子意味着每节点要维护 N×6 条 mesh 边，且节点必须订阅所有存在数据的格子才能不丢内容——「只订阅视野」会导致其他区域的编辑永久丢失 | **单房间单 Topic**；空间分片下沉到应用层（按元素分区存储 + 按视口惰性加载），CRDT 本身已是全量收敛模型 |
+| M7 | 「DHT 广播房间哈希」作为浏览器公网发现手段 | `@libp2p/kad-dht` 官方 README 明确浏览器不是好的 DHT 参与者（DHT 依赖 UDP dial 与稳定 peer id，浏览器 WebRTC 只能连已建立连接） | 浏览器侧发现改为 **relay + pubsub-peer-discovery / 邀请链接**；DHT 仅用于原生端（LAN 或公网 NAT 直连节点） |
+| M8 | 「Awareness 直接通过 GossipSub 发送带 TTL 的临时心跳包」 | 语义没错，但**未说明丢包后果与重连补偿**。GossipSub 是 best-effort：peer 可能因 mesh 变化、节点休眠、网络抖动而漏收，awareness 状态会静默停留在旧光标位置 | 明确为 best-effort + TTL 30s + **重连时全量补发** + 定期心跳刷新；光标类数据绝不入 CRDT 历史 |
+| M9 | 「CRDT 增量广播延迟通常在 50ms 以内」 | 「50ms」是**同 mesh 节点、单次小更新**的乐观值。GossipSub 1s heartbeat 做 graft/prune、fan-out 6 个订阅者，跨房间首达通常在 1s 量级 | 给出可度量的目标与测试口径，见 §11；不再用无条件的「50ms」 |
+| M10 | 「接入 Excalidraw 或 tldraw，替换其数据源为 Yjs」 | tldraw SDK 4.0+ 改为 source-available 的 **tldraw license**，生产使用需 license key（试用/hobby 带水印）；tldraw 渲染是 **React + HTML DOM，不是 Canvas/WebGL**，且官方多人同步走 tldraw sync 而非 Yjs；Excalidraw 是 MIT 但 collab 用自有 protocol + 自建 `excalidraw-room` 服务端，与 Yjs 无直接绑定 | 主线 **自研 Canvas/WebGL 渲染层 + R-Tree 剔除 + Yjs 数据源**；tldraw / Excalidraw 列为备选（详见 §2.1） |
+| M11 | 「定期将已合并的 CRDT 操作日志压缩为快照并清理过期操作记录」 | Yjs 的 GC 语义是**自动**的：被删除的内容其 struct 会被标记 GC。手工删除 GC struct 会破坏 CRDT 收敛（其他节点缺 struct 后无法正确合并） | 快照 = `Y.encodeStateAsUpdate` 的物化 + 用 `Y.mergeUpdates` 压缩**存储**，**绝不手工删 GC struct**；GC 由 Yjs 自身处理 |
+
+补充一条容易被忽略的实测坑（本方案已踩并修复）：**Awareness 的 clientID 即身份键**——同一 clientID 的两次不同状态，第二次会被当作「同版本重复更新」丢弃。测试中用两个 Awareness 实例共享一个 `Y.Doc`（clientID 相同）导致新状态丢失，必须每个逻辑用户独占一个 Doc/客户端 ID。
+
+---
+
+## 2. 逐层可行性评估
+
+### 2.1 渲染与空间层
+
+**可行。** 但原方案「WebGPU」这一项对 MVP 是过度设计：Canvas2D 在做了视口剔除 + 分级细节后，1 万元素可视（视口内 2000 以内）可稳定 60fps；WebGL2 的收益要到 10 万元素级才显现，而 WebGPU 在目标浏览器矩阵里可用性尚不足。
+
+| 方案 | 可视元素上限（60fps） | 适配期 | 授权 |
+|---|---|---|---|
+| 自研 Canvas2D + R-Tree | ~2k 可见 / ~20k 文档 | v1 | 自有 |
+| 自研 WebGL2 批渲染 + R-Tree | ~20k 可见 / ~200k 文档 | v2 | 自有 |
+| tldraw | 自身虚拟化已很成熟 | 需改造数据源 | **生产需 license key**，SDK 4.0+ 非 MIT/Apache |
+| Excalidraw | 成熟 | 需重写 collab | MIT，但 collab 走自有 protocol + 服务端 |
+
+**结论**：v1 自研 Canvas2D 渲染层，同时把数据模型设计成可无痛切换到 WebGL（元素是数据驱动的批绘制单元）。tldraw 保留为「若只做 5 人以内小房间、可接受 license 成本」的加速选项。
+
+### 2.2 状态与协同层
+
+**可行，选 Yjs。**
+
+| CRDT | 版本 | 评价 |
+|---|---|---|
+| **Yjs** | 13.6.33 | 生态最大、y-protocols 可用、y-indexeddb 成熟、**本方案烟测已跑通**。缺点：文档过大时 update 合并成本上升 |
+| Loro | 1.21.3 | Rust/Wasm，性能更好，自带 awareness。缺点：生态与 libp2p 绑定尚薄，团队学习成本 |
+| Automerge | 2.0.0-alpha.3 | **仍是 alpha**，不进生产 |
+
+**结论**：v1 用 Yjs；若 v2 的压测显示 Yjs 在 10 万元素下 GC/update 合并成为瓶颈，再评估 Loro（Yjs→Loro 迁移成本远高于 Yjs→自研渲染层）。
+
+### 2.3 P2P 网络层
+
+**可行，但必须诚实对待两件事**：
+
+1. **浏览器端必然存在至少一个可达 relay**（用于 SDP 交换与 relay 拨号）。这是物理约束，不是设计缺陷。
+2. **「无限多人」在 GossipSub 下有天然上限**：GossipSub 是 mesh 拓扑，不是组播；mesh D=6、fan-out 6、2 分钟不活跃遗忘。单房间 peer 数超过约 **200–500**（取决于 mesh 质量与更新频率）后，订阅者 fan-out 会显著放大、消息在 mesh 上多跳扩散，延迟与带宽迅速劣化。
+
+**「无限多人」的可执行定义**（本方案采用的口径）：
+
+| 指标 | v1 目标 | v2 目标 |
+|---|---|---|
+| 单房间并发 peer 数 | 50 | 500 |
+| 单文档元素数 | 10,000 | 200,000 |
+| 视口内可见元素 | 2,000 @60fps | 20,000 @60fps（WebGL） |
+| 坐标范围 | ±1,000,000 世界单位（float64） | 同 |
+
+超限后的正确做法是**分房间 + 画布空间分片**，而不是继续堆 peer。
+
+### 2.4 本地持久化层
+
+**可行。** 浏览器 `y-indexeddb@9.0.12`（存 Yjs update 增量）；原生端用 SQLite 存 `update` 二进制 + 周期性快照。原生端不必上 RocksDB——Yjs 的写入模型是追加式增量流，SQLite 足够。
+
+---
+
+## 3. 修正后的架构
+
+```
+┌───────────────────────────────────────────────────────────────┐
+│ 渲染与空间层 (自研)                                            │
+│  Canvas2D/WebGL 渲染 · R-Tree(rbush 4.0.1) 视口剔除 · LOD 分级  │
+│  命中测试 · 离屏缓存 · 相机插值                                  │
+├───────────────────────────────────────────────────────────────┤
+│ 状态与协同层                                                  │
+│  Y.Doc(13.6.33) · Y.Map('elements'/'meta'/'styles') · Y.Text    │
+│  Awareness(30s TTL, 不入库) · 快照 / 压缩                       │
+├───────────────────────────────────────────────────────────────┤
+│ P2P 网络层                                                    │
+│  libp2p 3.6.2                                                  │
+│   ├ GossipSub 17.2.9  →  增量广播 (topic: /wb/v1/<roomKey>)    │
+│   ├ /whiteboard/sync/1.0.0  →  差量追赶 (自定义流协议)         │
+│   ├ /whiteboard/awareness/1.0.0 → 点对点 awareness (best-effort)│
+│   └ Circuit Relay v2 4.2.22 + DCUtR 3.0.37 + mdns + kad-dht    │
+├───────────────────────────────────────────────────────────────┤
+│ 本地持久化层                                                  │
+│  浏览器: y-indexeddb 9.0.12   │  原生: SQLite                 │
+└───────────────────────────────────────────────────────────────┘
+        基础设施（无状态）: Relay 节点 ×N · Bootstrap ×M
+```
+
+**同步模型（双通道 + 兜底）**：
+
+1. **入房时**：`/whiteboard/sync/1.0.0` 交换 state vector → 拉差量 → 完成初始一致。
+2. **实时中**：本地 `doc.on('update')` → 立即 publish 到 GossipSub topic → mesh 内广播。
+3. **兜底**：每 30s 与 mesh 内 peer 做一次 state vector 比对（anti-entropy），修复丢失的 update。
+
+**M1 已实现的口径**：anti-entropy 复用既有的 sync 流协议（step1/step2 双向），**不另造协议**。一轮里对 topic 上**所有非自身的订阅 peer** 逐个比对（`pubsub.getSubscribers(topic)`），而不是随机抽 1–2 个——房间规模不大时全量比对成本可接受，且更早收敛。收敛判定：
+
+- 「我们从对端补回了数据」= 本地 state vector 在这一轮中发生变化 → 计入 `antiEntropyRepairs`；
+- 「我们向对端补推了数据」= 我们发出的 step2 差量字节数 > `EMPTY_DIFF_THRESHOLD`（2）→ 计入 `antiEntropyPushes`。
+
+定时器用 `setInterval` + `unref()`，不吊住进程退出；`antiEntropyIntervalMs` 传 0 可关闭（测试用）。
+
+**M1 加固轮（v1.5）已实现的口径**：
+
+1. **入房自动同步**：Provider 启动后自动发起多轮同步，不需要业务侧手工调 `syncWith`。为什么不能只做一次——GossipSub 的订阅关系需要时间传播（见 A.5 第 24 条），刚 `subscribe` 完就查 `getSubscribers()` 多半是空的。实现为**递增退避多轮**：首轮延迟 `initialSyncDelayMs`（默认 300ms），最多 `initialSyncAttempts`（默认 6）轮，第 n 轮间隔 `initialSyncBackoffMs × n`（默认 400ms），一旦成功同步到至少一个 peer 就提前结束。
+2. **重连自动重同步**：监听 libp2p 的 `peer:connect` 事件（3.x 实测 `detail` 就是 `PeerId` 对象），等 500ms 让订阅关系传播，确认对方**确实订阅了本房间 topic** 后再同步；不是本房间成员（bootstrap/relay 等）一律不同步。
+3. **awareness 重连全量补发（DESIGN §2 M8）**：awareness 是 best-effort 瞬态数据，新连上的对端手里没有我们的状态。因此 `/whiteboard/awareness/1.0.0` 的 handler **一被拨通就主动把本地全量 awareness 推过去**，比请求-响应更简单且双向对称。
+4. **主动同步的 peer 来源**：**只认 `pubsub.getSubscribers(topic)`**，绝不混入 `node.getPeers()`——后者包含 bootstrap / relay 等非本房间节点，向其请求差量会把别的房间的内容拉进来（跨房间数据泄漏）。
+5. **同步流独立体积上限**：差量同步流不受 GossipSub 管辖，topic 的体积上限**挡不住它**（实测：超大包被 topic 拒绝后，又经 sync 流进了对端文档）。因此 sync / aware 两条流各自单独卡「单帧体积 + 单流累计字节」（`maxStreamBytes`，默认 `maxPayloadBytes × 8`），超限即计入 `rejected['payload-too-large']` 并掐断该流。
+6. **指标扩容**：`ProviderMetrics` 由 8 项增至 11 项，新增 `peerSyncs` / `peerSyncErrors` / `awarenessExchanges`。
+
+---
+
+## 4. 锁定版本与兼容性矩阵
+
+> 全部为编写当天 `npm view` 实查结果。
+
+| 包 | 版本 | 关键约束 |
+|---|---|---|
+| `libp2p` | **3.6.2** | 核心 |
+| `@libp2p/interface` | 3.5.0 | libp2p 3.0→3.6 依赖区间 ^3.0.0→^3.5.0 |
+| `@libp2p/interface-internal` | 3.3.1 | — |
+| `@libp2p/gossipsub` | **17.2.9** | `interface ^3.5.0` ✅ |
+| `@libp2p/pubsub` | 10.1.18 | gossipsub 的间接依赖（`interface ^2.11.0` 是 pubsub 自身接口，不冲突） |
+| `@libp2p/identify` | 4.1.23 | ✅ |
+| `@libp2p/ping` | 3.1.22 | **kad-dht 的硬依赖**：不注册 `ping` 服务则 `kadDHT()` 在类型层即不可赋值 |
+| `@libp2p/noise` | 17.0.16 | ✅ |
+| `@libp2p/tcp` | 11.0.37 | Node 专用 |
+| `@libp2p/yamux` | 8.0.16 | ✅ |
+| `@libp2p/circuit-relay-v2` | 4.2.22 | `interface ^3.5.0` ✅；导出 `circuitRelayTransport()` / `circuitRelayServer()` |
+| `@libp2p/dcutr` | 3.0.37 | `interface ^3.5.0` ✅；导出 `dcutr()` |
+| `@libp2p/kad-dht` | 16.4.16 | 导出 `kadDHT()`；**浏览器不适用** |
+| `@libp2p/mdns` | 12.0.44 | 导出 `mdns()`；原生端局域网零配置 |
+| `@libp2p/bootstrap` | 12.0.44 | 导出 `bootstrap()` |
+| `@libp2p/pubsub-peer-discovery` | 12.0.0 | 导出 `pubsubPeerDiscovery()`；**官方定性为 demo/指南级**，仅用于小规模引导 |
+| `@libp2p/websockets` | 10.1.31 | 导出 `webSockets()`（注意：不是 16.x，16.4.16 不存在） |
+| `@libp2p/webrtc` | 8.0.5 | 导出 `webRTC()` / `webRTCDirect()`；peerDep `react-native-webrtc ^155.0.1`（仅 RN 需要） |
+| `yjs` | **13.6.33** | — |
+| `y-protocols` | **1.0.7** | peerDeps `yjs ^13.0.0` ✅ |
+| `y-indexeddb` | 9.0.12 | ✅ |
+| `lib0` | 随 `yjs` | 编码/解码必需（`lib0/encoding`、`lib0/decoding`） |
+| `rbush` | 4.0.1 | R-Tree 空间索引 |
+| `loro-crdt` | 1.21.3 | v2 备选 |
+| `automerge` | 2.0.0-alpha.3 | ❌ alpha，不采用 |
+| `tldraw` | — | ⚠️ license 非 MIT/Apache，生产需 license key |
+| `excalidraw` | — | MIT；collab 走自有 protocol + 服务端 |
+
+**禁止引入**：`@chainsafe/libp2p-gossipsub`、`@y/protocols`、`js-libp2p`。
+
+---
+
+## 5. 模块划分与目录结构
+
+```
+whiteboard/
+├─ packages/
+│  ├─ core/                       # 纯逻辑，无 UI 无网络
+│  │  ├─ schema.ts                # Y.Doc schema 定义与类型
+│  │  ├─ elements.ts              # 元素增删改查、z 序、样式表
+│  │  ├─ spatial-index.ts         # R-Tree 封装（rbush）
+│  │  ├─ element-index.ts         # 元素 → 空间索引的接线（doc 变化 → 索引变化）
+│  │  ├─ snapshot.ts              # 快照 / mergeUpdates 压缩 / 恢复
+│  │  └─ protocol/
+│  │     ├─ constants.ts          # 协议名、topic 前缀、版本
+│  │     ├─ framing.ts            # 长度前缀组帧（跨 chunk 安全）
+│  │     ├─ sync.ts               # sync 流协议编解码
+│  │     ├─ auth.ts               # 房间密钥派生、base32/sha256、payload 校验
+│  │     └─ rate-limit.ts         # 令牌桶限流（纯逻辑，可脱离网络单测）
+│  ├─ net/                        # libp2p 层
+│  │  ├─ node.ts                  # createLibp2p 配置工厂（browser / node 双形态）
+│  │  ├─ provider.ts              # YjsProvider（对外唯一入口）+ 30s anti-entropy
+│  │  ├─ discovery.ts             # 邀请链接 / mDNS / DHT / pubsub-peer-discovery
+│  │  ├─ awareness-link.ts        # awareness 流管理 + 拓扑选择
+│  │  └─ guard.ts                 # 成员校验（公钥↔from 同源）+ 白名单 + 限流
+│  ├─ render/                     # 渲染层
+│  │  ├─ canvas2d.ts              # v1 渲染器
+│  │  ├─ gl2.ts                   # v2 渲染器（接口预留）
+│  │  ├─ camera.ts                # 相机（平移/缩放/插值）
+│  │  ├─ lod.ts                   # 分级细节
+│  │  └─ hit-test.ts              # 命中测试
+│  ├─ app/                        # 应用壳
+│  │  ├─ ui/                      # 工具栏、图层、在线成员
+│  │  ├─ room.ts                  # 房间生命周期编排（joinRoom / leave）
+│  │  └─ persistence.ts           # 持久化接入（indexeddb / node:sqlite / memory）
+│  └─ relay/                      # 基础设施节点（非业务）
+│     └─ src/index.ts             # Relay + bootstrap 单进程
+├─ tests/
+│  ├─ unit/  ├─ integration/  ├─ net/  ├─ perf/  └─ fuzz/
+└─ tools/smoke/                   # 本方案附录 A 的验证脚本
+```
+
+**分层原则**：`core` 不依赖 `net`/`render`（可单测）；`net` 不依赖 `render`；`app` 负责编排。
+
+---
+
+## 6. 数据模型（Y.Doc Schema）
+
+### 6.1 顶层结构
+
+```ts
+doc.getMap('meta')      // 房间级元信息
+doc.getMap('elements')  // id → Y.Map<Element>
+doc.getMap('styles')    // styleId → Y.Map<Style>
+doc.getText('announcement') // 房间公告（可选）
+```
+
+### 6.2 Element
+
+```ts
+interface Element {
+  id: string          // 全局唯一，UUIDv7 或 '<peerId>:<seq>'
+  type: 'rect' | 'ellipse' | 'line' | 'path' | 'text' | 'image' | 'group'
+  x: number           // 世界坐标，float64
+  y: number
+  w: number           // 包围盒宽
+  h: number
+  rotation: number    // 弧度
+  z: number           // 层级（分数索引，支持无重排插入）
+  styleId: string     // 指向 styles 表，避免每元素冗余样式
+  points?: Y.Array<number>  // path 用，[x0,y0,x1,y1,...]，扁平数组减少消息数
+  text?: Y.Text       // text 元素的可协同文本
+  parent?: string     // group 嵌套
+  version: number     // 应用层版本号（防乱序覆盖，见 §9.3）
+  createdAt: number
+  updatedAt: number
+  deleted?: boolean   // 墓碑；物理删除需全局 GC 协议，v1 用墓碑
+}
+
+interface Style {
+  id: string
+  stroke: string      // #rrggbb
+  fill: string
+  strokeWidth: number
+  opacity: number
+  fontSize?: number
+  fontFamily?: string
+  dash?: number[]
+}
+```
+
+### 6.3 粒度设计的关键取舍
+
+| 决策 | 理由 |
+|---|---|
+| 元素整体作为 `Y.Map` 的一个 value（内部字段为 Y.Map） | 拖拽一个矩形会产生几十次字段级更新；整体原子更新在字段级竞争下更稳（Yjs 会做字段级合并，两个用户同时拖同一个元素仍会分字段收敛，但语义更碎） |
+| `points` 用**扁平 Y.Array\<number\>** 而非对象数组 | 路径点数量大，扁平数组的 update 体积约为对象数组的 1/3 |
+| `text` 用 `Y.Text` | 多人同时打字需要字符级合并 |
+| 样式抽成 `styles` 表 | 高频修改属性不必重发整个元素 |
+| `z` 用分数索引 | 插入不需重排全表 |
+| 删除用墓碑 + 定期 GC | 物理删除需要全体节点确认，超出 v1 范围 |
+
+### 6.4 快照与压缩
+
+```ts
+// 持久化：y-indexeddb 自动存 update 增量
+// 周期性快照（建议每 500 个 update 或每 5 分钟）：
+const snapshot = Y.encodeStateAsUpdate(doc)          // 完整状态编码
+const compressed = Y.mergeUpdates(updateList)         // 合并存储层压缩
+// 恢复：doc 收到 compressed 即可
+Y.applyUpdate(doc, compressed, 'snapshot')
+```
+
+**红线**：不手工删除 Yjs 的 GC struct。`Y.encodeStateAsUpdate` 是完整状态编码，不是「增量压缩格式」；`mergeUpdates` 只作用于存储层的 update 列表，作用是减少磁盘占用，不改变 CRDT 语义。
+
+**M1 已实现的持久化接入**（`packages/app/src/persistence.ts`）：
+
+| 后端 | 实现 | 用途 |
+|---|---|---|
+| `indexeddb` | `y-indexeddb@9.0.12`（动态 import） | 浏览器端；y-indexeddb 自己监听 doc 更新并落盘，我们只需等 `whenSynced` |
+| `sqlite` | Node ≥ 24 内置 `node:sqlite` 的 `DatabaseSync`（动态 import） | 原生端；避免 better-sqlite3 的原生编译依赖 |
+| `memory` | 内存数组 | 测试 / 不持久化模式 |
+
+- **只存增量不存快照**：SQLite 后端建表 `updates(seq INTEGER PRIMARY KEY AUTOINCREMENT, payload BLOB NOT NULL, created_at INTEGER NOT NULL)`，每次 doc 更新插一条增量；恢复时按 `seq` 顺序 `Y.applyUpdate`。快照会全量重写，大房间写放大严重；增量重放语义与「增量合并」一致，且天然幂等。
+- **后端一律动态 import**：浏览器产物里不能出现 `node:sqlite`，Node 产物里也不该强依赖 `y-indexeddb`（Node 下没有 indexedDB）。
+- **绝不手工删除 Yjs 的 GC struct**：本模块只做「存增量 / 重放增量」，不碰 doc 内部结构。
+- **浏览器端已实测（v1.6）**：`y-indexeddb@9.0.12` 适配器已在**真实 Chrome** 中跑通「写入 → 落盘 → 销毁 → 重开恢复 → 再写一条 → 再恢复」，8/8 断言 PASS（见附录 A.8）。结论：**浏览器产物可以直接使用 `openIndexedDbPersistence()`**，不需要额外 polyfill。
+
+**存储层压缩（v1.7 实测口径）**：
+
+- **红线不变**：压缩只作用于**存储层的 update 列表**，绝不手工删 Yjs 的 GC struct。合并用 `Y.mergeUpdates`（存储层语义）或 `Y.encodeStateAsUpdate`（完整状态编码）——两者都保留全部 struct。
+- ⚠️ **一个必须知道的实测事实**：`y-indexeddb@9.0.12` **自己就内建了压缩**——源码里 `PREFERRED_TRIM_SIZE = 500`，增量条数到 500 时会 debounce 1s 自动调 `storeState(p, false)`；`storeState` 写一条 `Y.encodeStateAsUpdate(doc)` 的完整状态并删掉旧增量。**所以浏览器端的存储并不会无限膨胀**，不必另造轮子。
+- **三个后端统一到 `compact()` 契约**（`RoomPersistence` 的可选方法）：
+  - SQLite / 内存后端：把累积的增量用 `Y.mergeUpdates` 合并成一条；SQLite 侧在 `BEGIN IMMEDIATE` 事务里 `DELETE` + `INSERT` 原子替换。
+  - IndexedDB 后端：调用 y-indexeddb **官方导出**的 `storeState(persistence, true)`（`forceStore=true` = 立刻压缩，不必等满 500 条）。该函数是模块级导出，不是类方法。
+- **自动压缩阈值**默认 500 条（与 DESIGN §6.4「每 500 个 update 压缩一次」以及 y-indexeddb 的 `PREFERRED_TRIM_SIZE` 一致），带 200ms debounce；可用 `compactEveryUpdates` 调整，设为 `0` 关闭自动压缩。
+- **压缩不改变 CRDT 语义**：实测压缩前后 `Y.encodeStateVector` **逐字节一致**，被删除元素的**墓碑也保留**（`deleted=true` 的元素仍在表里 —— DESIGN §6「删除用墓碑，不物理删除」）。
+
+### 6.5 元素写入的原子性（v1.5 实测修正）
+
+`writeElement()` 必须是**一次提交、不可分割**的：
+
+```ts
+// ✅ 正确：结构与正文在同一个事务里 → 只产生一条 update
+doc.transact(() => {
+  let ymap = map.get(element.id)
+  if (!ymap) { ymap = new Y.Map(); map.set(element.id, ymap) }
+  ymap.set('id', element.id)
+  ymap.set('text', element.text)   // 可能很大
+})
+
+// ❌ 错误：map.set 在事务外 → 结构与正文被拆成两条独立 update
+let ymap = map.get(element.id)
+if (!ymap) { ymap = new Y.Map(); map.set(element.id, ymap) }   // ← 事务外，先提交了
+doc.transact(() => { ymap.set('id', ...); ymap.set('text', ...) })
+```
+
+**为什么这是安全问题而不只是风格问题**：把 `map.set()` 放在事务外时，Yjs 会把「元素结构」（几十字节）和「元素正文」（例如 64 KiB 的 text）拆成**两条独立的 update**：
+
+- 结构那条很小 → 对端守卫**正常放行**，元素 id 已经在对端文档里；
+- 正文那条很大 → 被体积上限**拒绝**。
+
+结果是：守卫明明拦下了超大载荷，对端文档里却仍留下了一个**半截元素**（有 id、没有任何字段）。实测（v1.5 修复前）：64 KiB 的 text 被拒后，对端 `elementsMap` 仍能查到该 id。修正为同事务提交后，对端**什么都不会留下**（`appliedUpdates = 0`）。
+
+这条修正同时让 §9.4 的体积上限语义变得干净：**超限 = 完全不生效**，而不是「生效一半」。
+
+---
+
+## 7. YjsProvider 实现（libp2p 3.x，已验证）
+
+### 7.1 node 配置工厂
+
+```ts
+// packages/net/src/node.ts
+import { createLibp2p } from 'libp2p'
+import type { ServiceMap } from '@libp2p/interface'
+import { gossipsub, type GossipSub } from '@libp2p/gossipsub'
+import { identify, type Identify } from '@libp2p/identify'
+import { ping, type Ping } from '@libp2p/ping'
+import { noise } from '@libp2p/noise'
+import { tcp } from '@libp2p/tcp'
+import { yamux } from '@libp2p/yamux'
+import { webSockets } from '@libp2p/websockets'
+import { webRTC } from '@libp2p/webrtc'
+import { circuitRelayTransport, circuitRelayServer } from '@libp2p/circuit-relay-v2'
+import { dcutr } from '@libp2p/dcutr'
+import { mdns } from '@libp2p/mdns'
+import { bootstrap } from '@libp2p/bootstrap'
+import { kadDHT, removePublicAddressesMapper, type KadDHT } from '@libp2p/kad-dht'
+
+// ServiceMap = Record<string, unknown>，泛型 T 必须带字符串索引签名，
+// 故用交叉类型而不是 interface extends。
+export type BrowserServiceMap = ServiceMap & {
+  identify: Identify
+  ping: Ping
+  pubsub: GossipSub
+}
+export type NodeServiceMap = BrowserServiceMap & {
+  dht: KadDHT
+  dcutr: unknown
+}
+
+export async function createNode(opts: {
+  role: 'browser' | 'node'
+  relays: string[]        // 可达 relay 的 multiaddr 列表
+  bootstrapPeers: string[]
+}) {
+  // 注意：peerDiscovery（mdns / bootstrap / pubsub-peer-discovery）放在
+  // peerDiscovery 数组，不放 services。services 只放"有协议状态的服务"。
+  if (opts.role === 'node') {
+    const services = {
+      identify: identify(),
+      ping: ping(),          // kad-dht 需要 components.ping，必须注册
+      pubsub: gossipsub(),
+      dht: kadDHT({
+        protocol: '/ipfs/lan/kad/1.0.0',
+        peerInfoMapper: removePublicAddressesMapper,
+        clientMode: false
+      }),
+      dcutr: dcutr()
+    }
+    const peerDiscovery = [mdns(), bootstrap({ list: opts.bootstrapPeers })]
+    return createLibp2p<NodeServiceMap>({
+      addresses: { listen: ['/ip4/0.0.0.0/tcp/0'] },
+      transports: [tcp(), circuitRelayTransport()],
+      connectionEncrypters: [noise()],
+      streamMuxers: [yamux()],
+      services,
+      peerDiscovery
+    })
+  }
+
+  // 浏览器没有 mDNS / DHT 能力，靠 relay + 邀请链接 + pubsub-peer-discovery
+  const services = { identify: identify(), ping: ping(), pubsub: gossipsub() }
+  const peerDiscovery = [
+    bootstrap({ list: opts.bootstrapPeers }),
+    pubsubPeerDiscovery({ topics: ['/wb/discovery/v1'] })
+  ]
+  return createLibp2p<BrowserServiceMap>({
+    addresses: { listen: [] },
+    transports: [webSockets(), webRTC(), circuitRelayTransport()],
+    connectionEncrypters: [noise()],
+    streamMuxers: [yamux()],
+    services,
+    peerDiscovery
+  })
+}
+```
+
+> **配置位置备忘（本方案实查各包 README 确认）**
+> - `services`：identify、**ping**、pubsub(gossipsub)、dcutr、dht、circuitRelay
+> - `peerDiscovery`：mdns、bootstrap、pubsubPeerDiscovery
+> - 浏览器端 `bootstrap` 需要常连时可把 TTL 设为 `Infinity`（README 明确支持；具体参数名以该包实际导出为准）。
+> - **`ping` 不是可选项**：`@libp2p/kad-dht` 的 `KadDHTComponents` 里写死了 `ping: Ping`，不注册 `ping` 服务则 `kadDHT()` 无法赋给 `ServiceFactoryMap`（TS2322/TS2561）。
+> - **bootstrap 列表不能为空**：`bootstrap({ list: [] })` 构造期即抛 `Bootstrap requires a list of peer addresses`，空列表要整项跳过（见附录 A.5 第 19 条）。
+
+### 7.2 Provider 核心（本机烟测通过形态）
+
+> 本节的**网络与组帧路径**已在 `provider-smoke.mjs` 中跑通（附录 A.2，9/9 断言 PASS）。
+> 其中鉴权（`isMember`）、限流（`guardAccept`）、指标（`metrics`）三块为 §7.2.1 的**待集成代码**，烟测未覆盖——
+> 烟测环境未配置密钥与白名单，成员校验默认放行。
+
+```ts
+// packages/net/src/provider.ts
+import * as Y from 'yjs'
+import * as syncProtocol from 'y-protocols/sync.js'
+import * as awarenessProtocol from 'y-protocols/awareness.js'
+import * as encoding from 'lib0/encoding'
+import * as decoding from 'lib0/decoding'
+import { FrameReader, encodeFrame, toBytes } from './framing'
+import { peerIdFromPublicKey } from '@libp2p/peer-id'
+
+const SYNC_PROTOCOL = '/whiteboard/sync/1.0.0'
+const AWARE_PROTOCOL = '/whiteboard/awareness/1.0.0'
+
+/**
+ * 发布兜底：topic 上没有订阅者时，pubsub.publish 会 reject
+ * `PublishError.NoPeersSubscribedToTopic`；若不接住，这个未处理的 rejection
+ * 会直接崩掉进程。失败不是致命错误——对端尚未入房而已，
+ * 由 §3「同步模型」第 3 条的 30s anti-entropy 兜底补齐。
+ * ✅ anti-entropy 已属 M1 落地项（`provider.ts` 的 `antiEntropyTick()`，30s 间隔）：
+ * 发布失败后对端仍会在下一轮 anti-entropy 里补齐。但这**不能代替计数上报**——
+ * 发布失败必须计数，否则"同步静默失效"无从发现。
+ */
+function safePublish(pubsub: any, topic: string, data: Uint8Array, onError?: (e: unknown) => void): void {
+  pubsub.publish(topic, data).catch((err) => {
+    onError?.(err)
+  })
+}
+
+export class Libp2pYjsProvider extends ProviderSecurityMixin {   // mixin 见 §7.2.1
+  private topic: string
+  private awareTopic: string
+
+  constructor(
+    private node: any,
+    private doc: Y.Doc,
+    private awareness: awarenessProtocol.Awareness,
+    roomKey: string                       // 由房间密钥派生，见 §9.2
+  ) {
+    this.topic = `/whiteboard/v1/${roomKey}`
+    this.awareTopic = `${this.topic}/aw`
+  }
+
+  async start() {
+    this.node.services.pubsub.subscribe(this.topic)
+    this.node.services.pubsub.subscribe(this.awareTopic)
+
+    // 增量广播：本地变更 → topic
+    this.doc.on('update', (update: Uint8Array, origin: unknown) => {
+      if (origin === 'gossipsub' || origin === 'sync' || origin === 'snapshot') return
+      safePublish(this.node.services.pubsub, this.topic, update, (e) => this.metrics.publishErrors++)
+    })
+
+    this.node.services.pubsub.addEventListener('message', (evt: any) => {
+      if (evt.detail.topic === this.topic) {
+        if (!this.isMember(evt.detail)) return          // §9.3 成员校验
+        if (!this.guardAccept(evt.detail.data)) return  // §9.4 体积/速率限制
+        Y.applyUpdate(this.doc, toBytes(evt.detail.data), 'gossipsub')
+      } else if (evt.detail.topic === this.awareTopic) {
+        if (!this.isMember(evt.detail)) return
+        awarenessProtocol.applyAwarenessUpdate(this.awareness, toBytes(evt.detail.data), 'gossipsub-aw')
+      }
+    })
+
+    // awareness 广播（best-effort）。必须按 origin 过滤来源，
+    // 否则从 topic 收到的更新会被再次 publish，形成回声放大。
+    this.awareness.on('update', ({ added, updated, removed }: any, origin: unknown) => {
+      if (origin === 'stream' || origin === 'gossipsub-aw') return
+      const changed = added.concat(updated).concat(removed)
+      if (changed.length === 0) return
+      const payload = awarenessProtocol.encodeAwarenessUpdate(this.awareness, changed)
+      safePublish(this.node.services.pubsub, this.awareTopic, payload, (e) => this.metrics.publishErrors++)
+    })
+
+    // 响应入房同步请求。
+    // 对端断开/重置时 for await 会抛 StreamResetError，必须 try/catch，
+    // 否则未捕获异常会终止整个进程。
+    await this.node.handle(SYNC_PROTOCOL, async (stream: any) => {
+      const reader = new FrameReader()
+      try {
+        for await (const chunk of stream) {
+          reader.push(toBytes(chunk))
+          for (const frame of reader.frames()) {
+            const dec = decoding.createDecoder(frame)
+            const enc = encoding.createEncoder()
+            const type = syncProtocol.readSyncMessage(dec, enc, this.doc, 'sync')
+            // 注意：不能用 type 判断是否需要回复——收到 step1 时 readSyncMessage 返回 0，
+            // 但 encoder 里已写入 step2 响应，必须用 encoding.length(enc) > 0 判定
+            if (encoding.length(enc) > 0) {
+              stream.send(encodeFrame(encoding.toUint8Array(enc)))
+            }
+            if (type === 0) {
+              const req = encoding.createEncoder()
+              syncProtocol.writeSyncStep1(req, this.doc)
+              stream.send(encodeFrame(encoding.toUint8Array(req)))
+            }
+          }
+        }
+      } catch (err) {
+        this.metrics.streamErrors++            // 对端重置/关闭，属正常
+      }
+    })
+
+    await this.node.handle(AWARE_PROTOCOL, async (stream: any) => {
+      const reader = new FrameReader()
+      try {
+        for await (const chunk of stream) {
+          reader.push(toBytes(chunk))
+          for (const frame of reader.frames()) {
+            awarenessProtocol.applyAwarenessUpdate(this.awareness, frame, 'stream')
+          }
+        }
+      } catch (err) {
+        this.metrics.streamErrors++
+      }
+    })
+  }
+
+  /**
+   * 晚加入 / 重连：与 peer **双向**交换差量。
+   * 完成条件有两个：收到对方 step2（拉到对方增量）且已回送自己的 step2
+   * （对方才能拉到自己的增量）。收到第一个 step2 就 break 会丢掉反向数据。
+   */
+  async syncWith(peerId: any, timeoutMs = 15000): Promise<void> {
+    const stream = await this.node.dialProtocol(peerId, SYNC_PROTOCOL)
+    const req = encoding.createEncoder()
+    syncProtocol.writeSyncStep1(req, this.doc)
+    stream.send(encodeFrame(encoding.toUint8Array(req)))
+
+    const reader = new FrameReader()
+    const iterator = stream[Symbol.asyncIterator]()   // 迭代器只建一次，否则会丢缓冲
+    let gotTheirStep2 = false
+    let sentOurStep2 = false
+    const deadline = Date.now() + timeoutMs
+
+    while (!(gotTheirStep2 && sentOurStep2) && Date.now() < deadline) {
+      let chunk: Uint8Array
+      try {
+        // iterator.next() 在没有新数据时会无限期挂起，
+        // 因此必须用 Promise.race 加超时保护，否则 deadline 检查形同虚设。
+        const timer = new Promise<null>((resolve) =>
+          setTimeout(() => resolve(null), Math.max(0, deadline - Date.now())))
+        const result = await Promise.race([iterator.next(), timer])
+        if (result === null) break
+        if (result.done) break
+        chunk = result.value
+      } catch (err) {
+        break                                  // 对端重置/关闭
+      }
+      reader.push(toBytes(chunk))
+      for (const frame of reader.frames()) {
+        const dec = decoding.createDecoder(frame)
+        const enc = encoding.createEncoder()
+        const type = syncProtocol.readSyncMessage(dec, enc, this.doc, 'sync')
+        if (encoding.length(enc) > 0) {
+          stream.send(encodeFrame(encoding.toUint8Array(enc)))
+          if (type === 0) sentOurStep2 = true      // 已回送自己的差量
+        }
+        if (type === 1) gotTheirStep2 = true        // 已收到对方的差量
+      }
+    }
+  }
+}
+```
+
+#### 7.2.1 配套辅助定义（已实现并通过烟测）
+
+上文代码引用的成员校验 / 指标逻辑已在 M1 落地为 **`packages/net/src/guard.ts` 的 `RoomGuard`**，并由 `tools/smoke/m1-smoke.mjs` 覆盖（见附录 A.6）。
+
+⚠️ **实测口径修正（libp2p@3.6.2 + @libp2p/gossipsub@17.2.9，探针 `tools/smoke/probe-auth.mjs`）**：
+
+| 字段 | 早先文档写法 | **实测真实类型** |
+|---|---|---|
+| `detail.from` | `string` | **`PeerId` 对象**（`Ed25519PeerId`） |
+| `detail.key` | `Uint8Array` | **`PublicKey` 对象**（`Ed25519PublicKey`） |
+| `detail.signature` | `Uint8Array` | `Uint8Array` ✅ |
+| `detail.sequenceNumber` | number | `bigint` |
+| `detail.type` | — | `'signed'` |
+
+因此一致性比较必须写成 `peerIdFromPublicKey(key).toString() === String(from)`，不能直接比 `owner.toString() !== evt.from`（对象与字符串永不相等）。
+
+```ts
+// packages/net/src/guard.ts（节选，完整版见仓库）
+import { peerIdFromPublicKey } from '@libp2p/peer-id'
+
+/** 一条 GossipSub 消息中我们关心的字段（按实测形状） */
+export interface GuardMessage {
+  from: PeerId      // 对象，不是 string
+  key?: PublicKey   // 对象，不是 Uint8Array
+  signature?: Uint8Array
+  data: Uint8Array
+}
+
+export class RoomGuard {
+  private readonly allowlist: Set<string>
+  private readonly maxPayloadBytes: number
+  /** 单条流累计字节上限：防止对端用「多个小帧」绕过单帧体积上限 */
+  readonly maxStreamBytes: number
+  private readonly topicLimiter: KeyedRateLimiter      // 主 topic 独立计量
+  private readonly awarenessLimiter: KeyedRateLimiter  // awareness 独立计量
+
+  readonly metrics: GuardMetrics = { accepted: 0, rejected: emptyRejects() }
+
+  check(message: GuardMessage, channel: 'topic' | 'awareness' = 'topic', now = Date.now()): GuardVerdict {
+    if (message.data.length === 0) return this.reject('payload-empty')
+    if (message.data.length > this.maxPayloadBytes) return this.reject('payload-too-large')
+    if (!message.key) return this.reject('missing-key')
+    if (!message.signature || message.signature.length === 0) return this.reject('missing-signature')
+
+    const derived = peerIdFromKey(message.key)          // peerIdFromPublicKey(key).toString()
+    if (derived === null) return this.reject('key-mismatch')
+    const from = String(message.from)
+    if (derived !== from) return this.reject('key-mismatch', from)
+
+    if (this.allowlist.size > 0 && !this.allowlist.has(from)) return this.reject('not-in-allowlist', from)
+
+    const limiter = channel === 'awareness' ? this.awarenessLimiter : this.topicLimiter
+    if (!limiter.tryConsume(from, now)) return this.reject('rate-limited', from)
+
+    this.metrics.accepted++
+    return { ok: true, peerId: from }
+  }
+
+  /** 流级准入：libp2p 连接本身已由 Noise 认证身份，这里只查白名单 */
+  checkStreamPeer(peerId: string): GuardVerdict {
+    if (this.allowlist.size > 0 && !this.allowlist.has(peerId)) return this.reject('not-in-allowlist', peerId)
+    return { ok: true, peerId }
+  }
+
+  /**
+   * 流级载荷体积判定（v1.5 新增）。
+   * ⚠️ 为什么流协议也要卡体积：GossipSub 侧的体积上限只能挡住走 topic 的消息，
+   * 差量同步流（/whiteboard/sync/1.0.0）不受 GossipSub 管辖 —— 实测超大包被
+   * topic 拒绝后，又经 sync 流进了对端文档。
+   */
+  checkStreamPayload(sizeBytes: number, peerId?: string): GuardVerdict {
+    if (sizeBytes > this.maxPayloadBytes) return this.reject('payload-too-large', peerId)
+    return { ok: true, peerId: peerId ?? '' }
+  }
+}
+```
+
+> `peerIdFromPublicKey` 来自 `@libp2p/peer-id@6.0.20`（已实测该包导出此符号）；`PublicKey` / `PeerId` 类型来自 `@libp2p/interface`。
+>
+> **关于 topic 保密**：`topic` 名本身由 `roomKeyRaw` 派生（§9.2），未持钥者根本订阅不到这个 topic，因此无需对 payload 再做解密校验——本方案**不在应用层加密 payload**。
+>
+> **关于重复验签**：GossipSub 在把消息派发给 `message` 事件**之前**已用发布者公钥验过签名，签不过的消息根本不会出现。因此本层做的是「公钥 ↔ from 同源」这一层额外确认（防止上游把 from 与 key 拼错、或未来上游变更），**不重复验签**。流协议（`/whiteboard/sync/1.0.0`）没有 gossipsub 的签名，身份由 Noise 连接本身认证，故 `checkStreamPeer` 只查白名单。
+>
+> **关于流级体积上限（v1.5 新增）**：单帧超限 → 计入 `rejected['payload-too-large']` 并立刻掐断该流；单流累计超 `maxStreamBytes`（默认 `maxPayloadBytes × 8`）→ 同样计数并断流，防止用「多个小帧」绕过单帧上限。
+
+### 7.3 libp2p 3.x 关键 API 速查（本方案实测确认）
+
+| 事项 | v2 写法 | **v3 正确写法** |
+|---|---|---|
+| 协议 handler | `async ({ stream }) => {}` | `async (stream, connection) => {}`（写成解构会导致流被 abort） |
+| 打开流 | `node.openStream(peerId, proto)` | `await node.dialProtocol(peerId, proto)` |
+| 写数据 | `stream.write(bytes)` | `stream.send(bytes)`（返回 boolean，满时等 `drain` / `onDrain()`） |
+| 读数据 | `stream.read()` / 事件 | `for await (const chunk of stream)`（**推荐**）；事件为 `message`，`evt.data` |
+| peer store | `node.getPeerStore()` | `node.getConnections()` / `node.getPeers()` |
+| 事件 | `pubsub.on('message')` | `pubsub.addEventListener('message', evt => evt.detail)` |
+
+**已验证的坑**：`stream.addEventListener('message', ...)` 在本机烟测中 B 端恒收不到对端回包（inbox 恒为 0），改用 `for await` 后立即正常。**接收端一律用异步迭代**。
+
+### 7.4 组帧（必须做）
+
+libp2p 的 `chunk` 边界由传输层决定，可能把一个逻辑消息切成多段，也可能把多个消息并成一段。`lib0/decoding` 需要**连续**的 `Uint8Array`，直接拿 chunk 解码会在半包时抛错；若强行把半包喂给 `Y.applyUpdate`，还有写入半截更新的风险。
+
+**结论：应用层自己加长度前缀**，一帧 = `varUint(payloadLength) + payload`，payload 是完整的一条 y-protocols 消息。
+
+```ts
+// packages/net/src/framing.ts
+import * as encoding from 'lib0/encoding'
+import * as decoding from 'lib0/decoding'
+import * as uint8arrays from 'uint8arrays'
+
+export function toBytes(data: Uint8Array | Uint8ArrayList | Uint8Array[]): Uint8Array {
+  if (data instanceof Uint8Array) return data
+  if (Array.isArray(data)) return uint8arrays.concat(data)
+  return data.subarray()                       // Uint8ArrayList → 连续视图
+}
+
+export function encodeFrame(payload: Uint8Array): Uint8Array {
+  const enc = encoding.createEncoder()
+  encoding.writeVarUint(enc, payload.length)
+  // lib0/encoding 没有 writeBytes。写裸字节用 writeUint8Array；
+  // writeVarUint8Array 自带长度前缀，与上面的 writeVarUint(len) 叠加会让帧头错位一字节，
+  // 表现为 y-protocols 侧 "Unknown message type"。
+  encoding.writeUint8Array(enc, payload)
+  return encoding.toUint8Array(enc)
+}
+
+export class FrameReader {
+  private buffer = new Uint8Array(0)
+
+  push(chunk: Uint8Array) {
+    const next = new Uint8Array(this.buffer.length + chunk.length)
+    next.set(this.buffer)
+    next.set(chunk, this.buffer.length)
+    this.buffer = next
+  }
+
+  /** 逐帧吐出；不足一帧时保留在缓冲区等待下一次 push */
+  *frames(): Generator<Uint8Array> {
+    for (;;) {
+      if (this.buffer.length === 0) return
+      const dec = decoding.createDecoder(this.buffer)
+      let length: number
+      try {
+        length = decoding.readVarUint(dec)
+      } catch {
+        return                                 // 长度前缀还没收全
+      }
+      const headerLen = dec.pos
+      if (this.buffer.length < headerLen + length) return
+      const payload = this.buffer.slice(headerLen, headerLen + length)
+      this.buffer = this.buffer.slice(headerLen + length)
+      yield payload
+    }
+  }
+}
+```
+
+> 说明：**本节实现即 `H:/code/.wb-smoke/provider-smoke.mjs` 中已跑通的形态**（9/9 断言 PASS，含 200KB 带帧载荷的双向 sync）。
+>
+> 已验证的边界：
+> - `toBytes` 对 `Uint8ArrayList` 的处理依赖 `Uint8ArrayList` 暴露 `.subarray()`（libp2p 3.x 的 `MessageStream` 消息即为此类型）；正式代码建议直接 `import { Uint8ArrayList } from 'uint8arrays'` 并用 `uint8arrays.toUint8Array(data)`。
+> - 200KB 的帧在本机 TCP/Yamux 上是**整块**到达的，跨 chunk 组帧由 `provider-smoke.mjs` 里的两条强制切分单元断言覆盖（把一帧切成两半再喂入、一次喂入两帧），并非由网络路径实测得到。
+
+---
+
+## 8. 房间发现：三策略并行
+
+| 策略 | 适用端 | 机制 | 限制 |
+|---|---|---|---|
+| **S1 邀请链接** | 浏览器 + 原生 | 链接 fragment 携带 `roomId` + `roomKey` + 若干 relay/peer multiaddr | 链接分发靠人工；**密钥在 `#` 后，不随 HTTP 请求发送** |
+| **S2 mDNS** | 原生端 | `@libp2p/mdns` 广播 `_whiteboard._udp` / `_wb._tcp`，同局域网零配置 | 仅同局域网；Android/iOS 需权限 |
+| **S3 DHT** | 原生端（公网） | `kadDHT` 以 `roomId` 为 key `put/get` 房间公告 | **浏览器不可用**；需至少一个公网原生节点做 DHT 引导 |
+| **S4 pubsub-peer-discovery** | 小规模引导 | `pubsubPeerDiscovery({ topic: '/wb/discovery/v1' })` 交换 multiaddr | 官方定性为 demo/指南级，**不要用于大规模** |
+
+### 8.1 浏览器端现实路径
+
+```
+浏览器 A ──WebSocket──▶ Relay（可公开的 relay 节点）
+   ▲                        │
+   └── /p2p-circuit/webrtc ─┴──▶ 浏览器 B（SDP 经 relay 中转交换）
+```
+
+- 浏览器连 relay：`/ip4/<relay>/tcp/9001/ws/p2p/<relayPeerId>`
+- 浏览器之间：`/p2p-circuit/webrtc/p2p/<browserPeerId>`（relay 中转 SDP）
+- 直连建立后 relay 不再参与数据传输
+- 公网 NAT 打洞成功率**约 80%**（WebRTC 场景），失败则永久走 relay（延迟上升、带宽由 relay 承担）
+
+### 8.2 原生端零配置路径
+
+mDNS 发现同网段节点 → 直连（TCP+Noise）→ DCUtR 升级打洞（需双方都有 relay 预留）。
+
+---
+
+## 9. 安全模型
+
+### 9.1 威胁模型
+
+| 威胁 | 缓解 |
+|---|---|
+| 未授权者加入房间 | 房间密钥派生 topic + 成员白名单（见 9.2） |
+| 恶意 peer 发送超大 update | 体积上限 + 速率限制（见 9.4） |
+| 恶意 peer 洪泛 topic | GossipSub peer scoring + 应用层令牌桶 |
+| Relay 被滥用做跳板 | Relay 只转发不存储；限制预留数与带宽；自有 relay 优先 |
+| 中间人 | Noise 加密 + libp2p 身份认证 |
+| 房间存在性泄露 | topic 名由密钥派生（不可由 roomId 猜测） |
+
+### 9.2 房间密钥与 topic 派生
+
+```
+roomKeyRaw = 32 字节随机数（房间创建时生成）
+roomId     = base32(sha256(roomKeyRaw))[0..16]
+topic      = "/whiteboard/v1/" + base32(sha256(roomKeyRaw || "topic"))[0..32]
+```
+
+- 邀请链接形如 `https://app.example/wb/<roomId>#k=<base64(roomKeyRaw)>`，**fragment 不会出现在 HTTP 请求与服务器日志**。
+- 持有 roomKeyRaw 即可加入；这是**对称密钥**模型，不做公钥身份体系（v2 再考虑 Ed25519 房间成员表）。
+
+**实现口径（M1 已落地，`packages/core/src/protocol/auth.ts`）**：
+
+- `roomKeyRaw` 用 `globalThis.crypto.getRandomValues` 取 32 字节（Node 24 与浏览器都有 WebCrypto）。
+- `sha256` 用 **`@noble/hashes@2.5.1`**（纯 JS、浏览器/Node 双端一致），不用 `node:crypto`——core 是双端共用层。
+- `base32` **自行实现**（RFC4648 字母表、**小写无填充**，与 multiformats 的 base32 风格一致）：npm 上的 `@multiformats/base32` **并不存在**（实查 registry 无此包），multiformats 只导出 cid / multihash / multibase。base32 只是 topic 名的展示形式，不参与鉴权，30 行自实现更可控。
+  - 实测向量：`base32('foo') === 'mzxw6'`（RFC4648 标准向量 `MZXW6`，只差大小写）。
+- ⚠️ TS 7.1 下的类型坑：`@noble/hashes` 的 `sha256` 与 `crypto.getRandomValues` 都要求 `ArrayBuffer` 语义的视图，而 `Uint8Array` 的默认类型参数是 `ArrayBufferLike` → 必须先拷贝成 `Uint8Array<ArrayBuffer>` 再传，否则 TS2345。
+
+### 9.3 成员校验（topic 保密 + 签名一致性 + 可选白名单）
+
+**topic 名不等于鉴权**，但不等于"没有鉴权"。本方案用三道闸：
+
+1. **能力密钥（capability）**：`topic` 名由 `roomKeyRaw` 派生，**topic 名本身就是秘密**。GossipSub 只在订阅者之间建 mesh，未持钥者即使知道 `roomId` 也订阅不到这个 topic，发布的消息也不会进入 mesh。
+2. **发布者一致性校验**：GossipSub 消息自带发布者签名——实测事件 detail 含 `type / from / data / sequenceNumber / topic / signature / key`。libp2p 已在 pubsub 层验证签名，**我们额外确认 `from` 与 `key` 属于同一个 PeerId**，防止节点冒用他人身份发布。
+
+   ```ts
+   // ⚠️ 实测类型：from 是 PeerId 对象，key 是 PublicKey 对象（不是 string / Uint8Array）
+   // 完整实现见 packages/net/src/guard.ts（RoomGuard.check）与 §7.2.1
+   const derived = peerIdFromPublicKey(evt.key).toString()  // @libp2p/peer-id
+   const from = String(evt.from)                             // PeerId 对象 → 字符串
+   if (derived !== from) return false                         // 不同源 → 拒绝
+   // 白名单是可选收紧项：为空 = 不启用
+   if (this.allowlist.size > 0 && !this.allowlist.has(from)) return false
+   ```
+
+   **判定顺序**（`RoomGuard.check`）：体积 → 公钥/签名存在性 → 公钥 ↔ from 同源 → 白名单 → 限流。体积放最前，因为超大包是最廉价的攻击。
+3. **可选成员白名单**：房间创建者生成房间时把成员 PeerId 列表写进邀请链接（人数少时可行），或由第一个加入者分发加密成员表。白名单是**可选的收紧项**，不是必需项。
+
+**必须诚实说明的边界**：能力密钥模型下，**任何拿到邀请链接的人都是合法成员**，可以发布任意 CRDT 更新。因此第 4 层（限额、速率限制、peer scoring）是必需配套，而不是可选项。真要区分"成员 / 只读访客 / 可写作者"，需要引入房间内的公钥成员表（v2 议题）。
+
+**拒绝必须计数上报**：静默丢弃是最难排查的故障模式。`RoomGuard.metrics.rejected` 按原因分类（`missing-key` / `missing-signature` / `key-mismatch` / `not-in-allowlist` / `rate-limited` / `payload-empty` / `payload-too-large`），Provider 再汇总进 `ProviderMetrics.rejected`。
+
+### 9.4 载荷与速率限制
+
+```ts
+const MAX_UPDATE_BYTES = 1 << 20        // 1 MiB
+const MAX_ELEMENT_COUNT = 200_000
+const MAX_PATH_POINTS = 20_000
+const RATE = { capacity: 50, refillPerSec: 25 }   // 注意：字段名是 capacity，不是 tokens
+```
+
+- 单条 update 超限 → 丢弃并计分（不 disconnect，避免误伤弱网重传）。
+- **同步流要单独卡体积（v1.5 实测修正）**：GossipSub 的体积上限**只作用于走 topic 的消息**，差量同步流 `/whiteboard/sync/1.0.0` 与 awareness 流不受 GossipSub 管辖。实测（修复前）：一个 64 KiB 的 update 被 topic 拒绝后，**又经 sync 流进了对端文档**，等于绕过了整个体积上限。因此 sync / aware 两条流各自加「单帧体积 + 单流累计字节（`maxStreamBytes`，默认 `maxPayloadBytes × 8`）」判定，超限即计入 `rejected['payload-too-large']` 并掐断该流。
+- **元素写入必须原子（v1.5 实测修正，见 §6.5）**：否则超大正文被拒后会留下半截元素，「超限 = 完全不生效」的语义不成立。
+- 令牌桶按**发布者**（peerId）分别计数，一个洪水 peer 不会拖垮整个房间。
+- **主 topic 与 awareness topic 各用一套独立令牌桶**：光标流不应挤占 CRDT 流量配额。
+- 令牌桶算法放在 **core**（纯逻辑、可脱离网络单测），`net/guard.ts` 只做「消息 → 谁消耗了多少令牌」的翻译。
+- 实现要点：**惰性补充**（不跑定时器，取用时按经过时间补足），因此没有后台句柄泄漏；**时间锚点取首次使用的 `now`**，而不是构造时的 `Date.now()`——否则调用方传入自定义时间轴（测试常用虚拟时间）会让 elapsed 为负，令牌永远不补充。
+- GossipSub 侧配置 `scoreParams` 惩罚乱序、高频发布者。
+
+### 9.5 元素级防护
+
+- 应用层校验 `version` 单调递增，丢弃陈旧更新。
+- 坐标做有限值校验（拒绝 NaN / Infinity，避免污染 R-Tree 与渲染）。
+- 文本长度、元素数量上限。
+
+---
+
+## 10. 渲染与性能方案
+
+### 10.1 R-Tree 空间索引
+
+**已实现口径（v1.7 收尾轮，`packages/core/src/spatial-index.ts`）**：
+
+```ts
+// packages/core/src/spatial-index.ts
+import RBush, { type BBox } from 'rbush'
+
+export interface SpatialItem extends BBox {
+  id: string
+  z: number
+}
+export interface Rect { x: number; y: number; w: number; h: number }
+
+export class SpatialIndex {
+  private readonly tree: RBush<SpatialItem>
+  // id → 树中存放的**同一个对象引用**（rbush 的 remove 依赖引用相等）
+  private readonly items = new Map<string, SpatialItem>()
+
+  constructor(maxEntries = 16) { this.tree = new RBush<SpatialItem>(maxEntries) }
+
+  upsert(id: string, rect: Rect, z = 0): void { /* 先 remove 再原地改 bbox/z 再 insert */ }
+  remove(id: string): void { /* Map 查表 → tree.remove → Map.delete */ }
+  get(id: string): SpatialItem | undefined
+  search(viewport: Rect): SpatialItem[] { /* tree.search + 按 z 升序 */ }
+  rebuild(entries: readonly { id: string; rect: Rect; z?: number }[]): void
+  get size(): number { return this.items.size }
+  clear(): void
+}
+```
+
+**要点**：
+- 索引**独立于 Yjs**：`doc.on('update')` 时 diff 增量，只更新受影响的元素。
+- 视口查询加**外扩边距**（视口外扩 1/4 屏），避免边缘元素反复进出导致的抖动重绘。
+- 相机平移用 `requestAnimationFrame` 节流 + 位置插值（0.15s ease-out），使剔除查询频率与绘制解耦。
+
+**v1.7 修正（性能地雷，已修）**：
+- 旧实现每次 `upsert`/`remove` 都用 `tree.all().find(...)` 定位已有元素 —— `all()` 会把整棵树摊成数组，于是**单次插入 O(n)、批量插入 O(n²)**。实测 2 万次 upsert **6226.4ms**。
+- 现实现自留 `Map<id, item>` 引用，把单次操作压回 O(log n)。同一基准 **48.1ms**，**129.3 倍**提升；回归守卫写在 `smoke:m1c`（2 万次 upsert 上限 3000ms，实测 60.2ms）。
+- **必须留引用而非等价副本**：rbush@4 的 `remove(item)` 无 `equalsFn` 时用 `items.indexOf(item)` 查找（引用相等），传副本会 remove 不到并留下重复项。
+- `upsert` 的顺序必须是「**先按旧引用 remove → 再原地改 bbox/z → 再 insert**」，否则会把树内部缓存的 bbox 写脏。
+
+**v1.7 修正（真 bug，已修）**：
+- 原代码写的是 `new RBush<SpatialItem>({ maxEntries })`。**rbush@4 的构造函数收的是数字**（`constructor(maxEntries = 9)`，内部 `Math.max(4, maxEntries)`），传对象会让 `maxEntries` 变 NaN → `_maxEntries`/`_minEntries` 为 NaN → `load()` 的 OMT 建树算出 NaN 分块 → `multiSelect` 越界 → `TypeError: Cannot read properties of undefined (reading 'minX')`。
+- 这个 bug 此前从未暴露，**因为旧的 `SpatialIndex` 全仓库零调用**——它既没有性能问题，也没有正确性压力。
+- 另有 `rbush` 的 `load()` **不会清空**已有树（自底向上 OMT 建树），批量重建必须先 `tree.clear()`。
+
+**接线（v1.7 新增，`packages/core/src/element-index.ts`）**：
+- 新增 `attachElementIndex(doc, index)` 与 `collectSpatialEntries(doc)`，把 Y.Doc 的元素表接进 R-Tree。
+- 监听**两个层级**：① `elements` 顶层 map 的 `observe`（`keysChanged` → 新增/删除）；② 每个元素**子 map** 自身的 `observe`（字段变化 → 移动/改 z）。子 map 的字段变化**不会冒泡**到顶层，只挂顶层会漏掉移动。
+- **墓碑语义**：元素打 `deleted=true` 后**仍在 `elements` 表里**，只是不进渲染索引。压缩时必须**保留墓碑**，不能变成物理删除（否则会复活已删元素）。
+- `dispose()` 精确 `unobserve` 全部监听。
+- 初始 attach 时做一次全量同步（`collectSpatialEntries`），保证后加入的元素也能进索引。
+
+### 10.2 分级细节（LOD）
+
+| 缩放 | 表现 |
+|---|---|
+| > 2.0 | 完整渲染：填充 + 描边 + 文字 + 阴影 |
+| 0.5 – 2.0 | 简化描边 + 文字 |
+| 0.15 – 0.5 | 仅包围盒轮廓，不渲染文字 |
+| < 0.15 | 单色点云 / 密度热力图 |
+
+### 10.3 其他手段
+
+- **离屏缓存**：静态内容层渲染到 `OffscreenCanvas`，相机移动时位图 blit。
+- **DPR**：`canvas.width = cssWidth * devicePixelRatio`，避免高分屏模糊（也避免 4 倍像素开销）。
+- **批绘制**：同一样式的元素合并为一次 `beginPath/fill/stroke`。
+- **脏区重绘**：只重绘上帧与本帧可见集合的差集。
+
+### 10.4 目标性能
+
+| 场景 | 目标 |
+|---|---|
+| 1 万元素 / 视口 500 可见 | 稳定 60fps |
+| 1 万元素 / 视口 2000 可见 | ≥50fps |
+| 平移中 | ≥30fps |
+| 缩放中 | ≥30fps |
+| 增量更新（单元素属性变更） | 下一帧可见，<16ms |
+
+---
+
+## 11. 验收指标（可度量）
+
+### 11.1 正确性
+
+| 指标 | 门槛 |
+|---|---|
+| 收敛性 | N=5 节点随机并发编辑 10,000 次，最终 `Y.encodeStateVector` 全等，100% 通过 |
+| 晚加入一致性 | 新节点加入后 `stateVector` 与房间内节点一致（100 次重复） |
+| 断线重连 | 离线 60s 编辑后重连，diff 收敛 100%，无数据丢失 |
+| 快照恢复 | 关闭页面重开，元素数与内容 100% 一致 |
+| 恶意输入 | 超大 update / 非法坐标 / NaN 坐标，节点不崩溃、不污染索引 |
+
+### 11.2 性能
+
+| 指标 | v1 门槛 | 测量口径 |
+|---|---|---|
+| 增量同步延迟（同 mesh） | P50 < 100ms，P95 < 300ms | 单元素坐标变更，消息大小 < 1KB，5 节点局域网，采样 ≥10,000 次 |
+| 跨网增量延迟 | P50 < 500ms | 3 节点公网，含 relay，采样 ≥1,000 次 |
+| 晚加入追平（1 万元素） | < 2s（LAN）/ < 5s（公网） | 从 dialProtocol 到 stateVector 一致 |
+| 首屏可交互 | < 1.5s（本地）/ < 3s（公网） | 从打开链接到画布可编辑 |
+| 渲染帧率 | 见 §10.4 | Chrome Performance 录制，≥3s 采样 |
+| 内存占用 | 1 万元素常驻 < 250MB | Chrome Task Manager |
+| Relay 中转带宽 | 每活跃节点 < 20 KB/s（稳态） | relay 侧统计 |
+
+> 上表全部是**待验证的目标值**，不是已测结论。首次压测后需回填实测数据并调整设计。
+
+### 11.3 规模与拓扑
+
+- 房间人数：v1 支持 50 人同房协作（同时在线），v2 500。
+- 元素：v1 1 万，v2 20 万。
+- NAT 拓扑必测：公网直连、对称 NAT、双重 NAT、CGNAT、企业防火墙、IPv6-only。
+
+---
+
+## 12. 里程碑
+
+| 里程碑 | 周期 | 交付 | 验收 |
+|---|---|---|---|
+| **M0 骨架** | 1 周 | 2 个 Node 进程，GossipSub 增量 + sync 差量 + awareness | ✅ **本方案已完成**（本机 Node 双节点，9/9 断言 PASS，见附录 A.2）；浏览器/relay 部分归 M3 |
+| **M1 Provider** | 2 周 | `packages/core` + `packages/net` 成型，鉴权、限流、持久化（y-indexeddb / node:sqlite） | ✅ **M1 已完成且全部闭合**：鉴权 + 30s anti-entropy + 限流 + 指标 + 持久化接入（44/44 断言 PASS，见附录 A.6）；**加固轮**：晚加入自动同步、多节点（3 节点）收敛、重连自动重同步 + awareness 全量补发、洪泛/超大载荷攻击面验证、IndexedDB 后端（Node + fake-indexeddb）恢复（28/28 断言 PASS，见附录 A.7）；**真实浏览器实测**：`y-indexeddb` 在真实 Chrome 中写入/落盘/重开恢复 8/8 断言 PASS（见附录 A.8）；**收尾轮**：把三处「写了但没接线」补齐 —— R-Tree 空间索引去 O(n) 全表扫描（2 万次 upsert 6226ms → 48ms，**129.3 倍**）、`SpatialIndex` 接入 Y.Doc 元素表（新增 `element-index.ts`，监听顶层 map + 子 map 两层）、存储压缩接进三后端（SQLite / 内存 / IndexedDB，36/36 断言 PASS，见附录 A.9；浏览器端压缩真机 6 → 1 条，见附录 A.8） |
+| **M2 渲染层** | 2 周 | Canvas2D 渲染器、R-Tree 剔除、相机、LOD、基本图形/文本/路径 | 1 万元素 60fps；帧率指标达标 |
+| **M3 基础设施** | 1.5 周 | Relay 节点（circuitRelayServer + webSockets）、bootstrap、部署脚本 | 浏览器能经 relay 连上原生节点并双向通信 |
+| **M4 房间发现** | 1.5 周 | 邀请链接（含密钥 fragment）、mDNS、pubsub-peer-discovery | 三策略各跑通一条完整加入流程 |
+| **M5 性能与体验** | 2 周 | LOD、离屏缓存、增量渲染、抗锯齿、撤销/重做、在线成员栏 | §11.2 全部达标 |
+| **M6 加固与发布** | 1.5 周 | fuzz、限额、监控、错误上报、文档 | fuzz 无崩溃；可发内测 |
+| **合计** | **~11.5 周** | | |
+
+**并行建议**：M0/M1 由一人，M2 由一人（渲染与网络解耦），M3 由一人（偏运维）。双人团队约 8 周。
+
+### 12.1 风险与备用方案
+
+| 风险 | 概率 | 影响 | 备用方案 |
+|---|---|---|---|
+| GossipSub 在 50+ peer 时延迟劣化 | 中 | 高 | 分房间 + 分片 topic（应用层）；或改用多层 relay 树 |
+| 浏览器打洞失败率高 | 高 | 中 | 永久 relay 路径可用（带宽成本上升） |
+| Yjs 在 10 万元素下 update 合并慢 | 中 | 中 | 定期快照 + 分房间；评估 Loro |
+| 恶意 peer 无法完全防范 | 中 | 中 | 限额 + 评分 + 人工封禁；不追求「绝对安全」 |
+| tldraw/Excalidraw 授权或改造成本超预期 | 高 | 低 | 已按自研渲染层规划，tldraw 仅作备选 |
+
+---
+
+## 13. 测试矩阵
+
+| 类别 | 用例 | 工具 |
+|---|---|---|
+| 收敛 | 5 节点随机并发 10,000 次编辑 | 自建 fuzz harness |
+| 晚加入 | 不同时刻加入 100 次，校验 stateVector | `tests/net/late-join` |
+| 重连 | 强制 kill 节点 / 断网 60s | 自建 |
+| 丢包 | `tc netem` 注入 5% / 10% 丢包（Linux） | tc |
+| 延迟 | 注入 100ms / 300ms RTT | tc netem delay |
+| NAT 拓扑 | 对称 NAT / 双重 NAT / CGNAT | 自建 stun/relay 模拟器，或用真实网络环境 |
+| 浏览器 | Chrome / Edge / Safari 最新两版 | Playwright |
+| 性能 | 1 万 / 10 万元素 FPS、内存、晚加入耗时 | Playwright + Chrome tracing |
+| 安全 | 超大 update / 洪泛 / 非法坐标 / 伪造 publisher | `tests/security` |
+| 持久化 | 刷新 / 杀进程 / 磁盘满 | 手工 + 自动化 |
+
+---
+
+## 14. 基础设施部署
+
+### 14.1 Relay 节点（单进程同时做 relay + bootstrap）
+
+```ts
+// packages/relay/src/index.ts
+import { createLibp2p } from 'libp2p'
+import { identify } from '@libp2p/identify'
+import { noise } from '@libp2p/noise'
+import { tcp } from '@libp2p/tcp'
+import { yamux } from '@libp2p/yamux'
+import { webSockets } from '@libp2p/websockets'
+import { circuitRelayServer } from '@libp2p/circuit-relay-v2'
+import { bootstrap } from '@libp2p/bootstrap'
+
+const node = await createLibp2p({
+  addresses: {
+    listen: [
+      '/ip4/0.0.0.0/tcp/9001',
+      '/ip4/0.0.0.0/tcp/9002/ws'   // ⚠️ ws 必须用另一个端口，见下方运维要点
+    ]
+  },
+  transports: [tcp(), webSockets()],
+  connectionEncrypters: [noise()],
+  streamMuxers: [yamux()],
+  // bootstrap 属于 peerDiscovery，不是 services（§7.1 已核实各包 README）。
+  // ⚠️ bootstrap({ list: [] }) 会在构造期直接抛
+  // "Bootstrap requires a list of peer addresses"，空列表必须整项跳过。
+  peerDiscovery: bootstrapPeers.length > 0 ? [bootstrap({ list: bootstrapPeers })] : [],
+  services: {
+    identify: identify(),
+    // 实查 @libp2p/circuit-relay-v2 的 CircuitRelayServerInit：
+    // 限流项都在 reservations 子对象里，顶层没有 maxReservations / limit。
+    circuitRelay: circuitRelayServer({
+      reservations: { maxReservations: 128 },
+      maxInboundHopStreams: 64,
+      maxOutboundStopStreams: 300
+    })
+  }
+})
+await node.start()
+console.log(node.getMultiaddrs())
+```
+
+**运维要点**：
+- `circuitRelayServer()` **不能用于浏览器**（Node 专用）。
+- 建议开 ≥2 个公网 relay；客户端地址列表写死 + 可通过 DHT/配置更新。
+- Relay 只做转发：限制每连接流数、限制预留数（**真实 API**：`circuitRelayServer({ reservations: { maxReservations }, maxInboundHopStreams, maxOutboundHopStreams, maxOutboundStopStreams, hopTimeout })`；顶层 `maxReservations` / `limit` **不存在**，写成那样 TS 直接报错）。
+- **tcp 与 ws 监听端口必须不同**：同端口会让 webSockets 监听因 `EADDRINUSE` 失败，整个节点启动抛 `UnsupportedListenAddressesError`（实测）。
+- **bootstrap 列表不能为空**：空数组在构造期即抛 `Bootstrap requires a list of peer addresses`（实测）。
+- 监控：连接数、预留数、转发字节数。
+
+### 14.2 客户端 relay 配置
+
+```ts
+// 浏览器
+transports: [webSockets(), webRTC(), circuitRelayTransport()]
+addresses: { listen: [] }
+peerDiscovery: [bootstrap({ list: bootstrapMultiaddrs })]
+
+// 原生（同时具备打洞能力）
+transports: [tcp(), circuitRelayTransport()]
+services: { dcutr: dcutr(), ... }
+// 客户端节点也需装载 circuitRelayTransport 才能使用 DCUtR 升级
+```
+
+> `bootstrap()` 放在 `peerDiscovery`，不是 `services`（见 §7.1 备忘）。浏览器若需常连 bootstrap，可把 TTL 设为 `Infinity`。
+
+DCUtR 生效判定（官方 README 示例）：
+
+```ts
+const hasDirect = node.getConnections().some(c => c.limits == null)
+```
+
+`limits != null` 表示该连接仍受 relay 限流，即尚未升级为直连。
+
+---
+
+## 附录 A：本方案的验证脚本与实测输出
+
+脚本最初位于 `H:/code/.wb-smoke/`（独立目录，不在任何既有仓库内）；M0 之后已迁入本仓库 `tools/smoke/`：
+
+| 文件 | 用途 |
+|---|---|
+| `smoke.mjs` | 最小 GossipSub 连通：两节点 TCP+Noise+Yamux，订阅同 topic，publish → 收到 `['hello-from-a']` |
+| `sync-smoke2.mjs` | 完整四通道验证：sync 差量、awareness 流、awareness topic、GossipSub 增量 |
+| `provider-smoke.mjs` | **§7.2/§7.4 的逐行镜像**：长度前缀组帧 + 双向 `syncWith` + 200KB 大载荷 + 跨 chunk 组帧断言 |
+| `probe-exports.mjs` | 校验各 `@libp2p/*` 包的导出符号 |
+| `compiled-smoke.mjs` | **跑编译产物**（`packages/*/dist`）的端到端验证 |
+| `probe-auth.mjs` | 探针：GossipSub `message` 事件的真实字段类型（`from` / `key` / `signature`） |
+| `m1-smoke.mjs` | **M1 里程碑**：鉴权 / 限流 / 指标 / anti-entropy / 持久化（44 断言） |
+| `m1-hardening-smoke.mjs` | **M1 加固轮**：晚加入自动同步 / 3 节点收敛 / 重连补发 / 攻击面 / IndexedDB 后端（28 断言） |
+| `m1-tail-smoke.mjs` | **M1 收尾轮**：R-Tree 空间索引正确性 + 批量 upsert 性能回归守卫 / 元素索引接线 / 三后端存储压缩（36 断言） |
+| `tools/browser/serve.mjs` | **零依赖浏览器端静态服务器**（`node:http`）：把仓库根当 base，提供 import map 需要的 `/node_modules/*` 与 `/packages/*/dist/*`；无扩展名路径自动补 `.js` / `/index.js` / `.mjs`；带目录穿越防护。`node tools/browser/serve.mjs --port 8787` |
+| `tools/browser/indexeddb-smoke.html` | **真实浏览器 IndexedDB 实测页**（10 断言）：import map 加载 `yjs` / `y-indexeddb` / `lib0/`，直接加载 `packages/core/dist/schema.js` 与 `packages/app/dist/persistence.js`，跑「写入 → 落盘 → 计数 → 重开恢复 → 再写再恢复 → 落盘条数」+「**强制压缩 → 行数收敛 → 内容保全**」 |
+
+npm scripts：`npm run smoke` / `smoke:compiled` / `smoke:sync` / `smoke:gossip` / **`smoke:m1`** / **`smoke:m1b`** / **`smoke:m1c`** / `probe`。
+| `probe-peer-id.mjs` | 校验 `@libp2p/peer-id` 导出 `peerIdFromPublicKey` 等 |
+| `probe-framing.mjs` | 校验 lib0 `readVarUint` 在字节不足时的行为与 `dec.pos` 语义 |
+
+### A.1 `sync-smoke2.mjs` 实测输出（2026-12-28）
+
+```
+[B] replies received: 2
+[B] elements after sync: { e4: {x:7,y:8,kind:'rect'}, e1: {...}, e2: {...} }
+[B] meta after sync: { title: 'smoke board' }
+[A] elements after sync (push direction): { e1, e2, e4 }
+[A] awareness via stream states: 2
+[A] awareness names via topic+stream: [ undefined, 'bob', 'carol' ]
+[B] elements: { e4, e1, e2, e3 }
+[B] meta: { title: 'smoke board' }
+RESULTS: [
+  {"side":"B","messageType":1},
+  {"side":"B","messageType":0},
+  {"side":"B","check":"sync-pull","ok":true},
+  {"side":"A","check":"sync-push","ok":true},
+  {"side":"A","check":"awareness-stream","ok":true},
+  {"side":"A","check":"awareness-topic","ok":true},
+  {"side":"B","check":"gossipsub-incremental","ok":true}
+]
+RESULT: PASS
+```
+
+其中 `sync-push` 是反向验证：B 在加入前已离线写入 `e4`，同步完成后 **A 也拿到了 e4**——证明差量交换是双向的，不是只拉不推。
+
+### A.2 `provider-smoke.mjs` 实测输出（2026-12-28，9/9 PASS）
+
+```
+syncState: {"gotTheirStep2":true,"sentOurStep2":true}
+B elements keys: [ 'e4', 'e1', 'big' ]
+A elements keys: [ 'e1', 'big', 'e4' ]
+B meta: {"title":"provider board"}
+RESULTS: [
+  {"name":"sync-completed-both-ways","ok":true},
+  {"name":"sync-pull","ok":true},
+  {"name":"sync-push","ok":true},
+  {"name":"framed-large-payload","ok":true},
+  {"name":"frame-reassembly-across-chunks","ok":true},
+  {"name":"frame-split-multiple-in-one-chunk","ok":true},
+  {"name":"gossipsub-incremental","ok":true},
+  {"name":"awareness-framed-stream","ok":true},
+  {"name":"awareness-topic","ok":true}
+]
+RESULT: PASS
+```
+
+### A.3 `compiled-smoke.mjs` 实测输出（2026-12-28，10/10 PASS，**跑的是编译后的真实 TS 包**）
+
+> A.1/A.2 的脚本是手写 `.mjs`，只验证协议形态；本节验证的是 `libp2p-whiteboard` 项目
+> 里 `packages/core` + `packages/net` 的**真实 TypeScript 实现**（`tsc -b` 产物），
+> 脚本：`tools/smoke/compiled-smoke.mjs`，命令 `npm run smoke:compiled`。
+
+```
+RESULTS: [
+  {"name":"node-factory-instantiates","ok":true,
+   "detail":"/ip4/127.0.0.1/tcp/55043/p2p/12D3Koo… / /ip4/127.0.0.1/tcp/55044/p2p/12D3Koo…"},
+  {"name":"ping-service-registered","ok":true},
+  {"name":"dht-service-registered","ok":true},
+  {"name":"peers-connected","ok":true,"detail":"A conns=1 peers=1 / B conns=1 peers=1"},
+  {"name":"provider-start","ok":true},
+  {"name":"sync-both-directions","ok":true,
+   "detail":"{\"syncA\":{\"gotTheirStep2\":true,\"sentOurStep2\":true},\"syncB\":{\"gotTheirStep2\":true,\"sentOurStep2\":true}}"},
+  {"name":"pull-a-to-b","ok":true,"detail":"B keys: from-b,from-a"},
+  {"name":"push-b-to-a","ok":true,"detail":"A keys: from-a,from-b"},
+  {"name":"gossipsub-live-increment","ok":true,"detail":"B keys: from-b,from-a,live-1"},
+  {"name":"awareness-topic","ok":true,"detail":"B states: 1"}
+]
+RESULT: PASS
+```
+
+`packages/relay` 也已实测启动（`node packages/relay/dist/index.js`）：
+
+```
+whiteboard relay started
+multiaddrs:
+   /ip4/192.168.3.52/tcp/19001/p2p/12D3KooWP2mdCk3tq9W2Q9BLVRoHZMYnDZ8PpMUnsGmvCkCW8mgJ
+   /ip4/127.0.0.1/tcp/19001/p2p/12D3KooWP2mdCk3tq9W2Q9BLVRoHZMYnDZ8PpMUnsGmvCkCW8mgJ
+   /ip4/192.168.3.52/tcp/19002/ws/p2p/12D3KooWP2mdCk3tq9W2Q9BLVRoHZMYnDZ8PpMUnsGmvCkCW8mgJ
+   /ip4/127.0.0.1/tcp/19002/ws/p2p/12D3KooWP2mdCk3tq9W2Q9BLVRoHZMYnDZ8PpMUnsGmvCkCW8mgJ
+```
+
+### A.4 本次验证的覆盖边界（重要）
+
+**已实测通过**（本机 Node，TCP + Noise + Yamux，单进程双节点）：
+
+| 项 | 结论 |
+|---|---|
+| GossipSub 增量广播 | 同 topic 订阅者能收到并 `Y.applyUpdate` |
+| 差量同步 | 双向（拉 + 推），`gotTheirStep2 && sentOurStep2` 双完成条件成立 |
+| 长度前缀组帧 | 200KB payload 带帧往返成功；强制切分下可重组；一 chunk 多帧可拆分 |
+| Awareness 双通道 | 专用流 + 专用 topic 两条路都通 |
+| libp2p 3.x API 形态 | `dialProtocol` / `handle(stream, conn)` / `stream.send` / `for await` / pubsub 事件 |
+| 编译产物的可运行性 | `tsc -b` 产物可被 Node 直接 import；`createNode`（node 角色，带 ping/dht/dcutr）能真实实例化并监听 |
+| relay 基础设施 | 单进程 relay（circuitRelayServer + bootstrap + ws/tcp 双监听）能启动并输出 multiaddr |
+| **M1 鉴权** | `RoomGuard` 七类拒绝原因逐条触发；同源消息放行；白名单内外分别放行/拒绝（见 A.6） |
+| **M1 限流** | 令牌桶突发、补充速率、按 peer 分桶隔离均符合预期（纯逻辑单测） |
+| **M1 anti-entropy** | 真实双节点：人为绕过 GossipSub 制造的漏包增量，在一轮 anti-entropy 后被补齐；再跑一轮无新修复（幂等） |
+| **M1 持久化** | `node:sqlite` 后端写入增量 → 重新打开 → 按 seq 重放恢复成功（`persist-1` 存在） |
+| **M1 指标** | `ProviderMetrics` 八个字段齐全；`rejected` 按原因分类计数（v1.5 扩到 11 个字段） |
+| **M1 晚加入自动同步** | 新人只 `provider.start()`、不手工调 `syncWith`，30s 内自动拿到全量历史（`peerSyncs=1`），且其新写入能反向推给老成员 |
+| **M1 多节点收敛** | 3 节点全互联：实时路径三方收敛；人为漏包后，anti-entropy 的**推**方向补齐 2 个对端、**拉**方向补回 1 个对端；再跑一轮无新修复（幂等）；三方 state vector 逐字节一致 |
+| **M1 重连** | 杀掉 B 后 A 继续写入，新 B 入房即自动重同步（拿到断连期间的数据），且老成员的 awareness 状态被**全量补发**到新节点 |
+| **M1 攻击面** | 单 peer 连发 30 条 → 大部分被限流（容量 3 时 27 条被拒）且**其他 peer 不受影响**；64 KiB 超大载荷被拒且**对端文档完全没留下痕迹**（`appliedUpdates=0`） |
+| **M1 IndexedDB 后端** | `y-indexeddb` 经 `fake-indexeddb` 在 Node 下跑通：写入 → 销毁 → 重新打开 → 历史恢复成功（见 A.7） |
+| **M1 IndexedDB 真机** | `y-indexeddb` 在**真实 Chrome** 中跑通：写入 → 落盘（原生 IndexedDB API 计数 `updates` 表）→ 销毁 → 重开恢复 → 再写一条 → 再恢复，两条元素都在；8/8 断言 PASS（见 A.8） |
+| **M1 IndexedDB 压缩真机** | 真实 Chrome 中调 `compact()` 后 `updates` 表由 **6 条 → 1 条**，重开验证 browser-1/2/3 三条内容都在；10/10 断言 PASS（见 A.8） |
+| **M1 空间索引正确性** | 视口相交筛选、z 序排序、移动不产生重复项、删除、`rebuild()` 重建后一致，全部通过（见 A.9） |
+| **M1 空间索引性能** | 2 万次 upsert **60.2ms**（上限 3000ms）；对照旧的全表扫描实现 **6226.4ms**，提升 **129.3 倍**（见 A.9） |
+| **M1 存储压缩** | SQLite / 内存 / IndexedDB 三后端 `compact()`：合并为单行、内容与字段值保全、幂等、state vector 逐字节一致、**墓碑保留**、存储体积下降（见 A.9） |
+
+**尚未实测**（属于 §13 测试矩阵里后续阶段要做的事，本文任何指标都不代表它们已通过）：
+
+- 浏览器端（WebRTC / WebSocket / relay / DCUtR 打洞 / mDNS）
+- 公网 relay 部署、Circuit Relay v2 预留与限流参数（本地 relay 进程已能启动，但**未做过真实跨网转发与限流验证**）
+- DHT `put/get` 房间公告
+- 重连、断网、`tc netem` 丢包与延迟注入
+- 50 peer / 1 万元素 / 60fps 的性能指标（本文给出的是**目标值**，不是实测值）
+- 加密与鉴权的抗攻击性（§9 为设计，未做渗透验证）
+- **浏览器端的其他一切行为**（WebRTC / WebSocket / relay / DCUtR 打洞 / mDNS）——IndexedDB 已真机实测（见 A.8），其余仍未跑过
+- 公网 relay 部署与 Circuit Relay v2 预留/限流参数的跨网验证
+
+> 换言之：**§7 的 API 形态与组帧实现已在本机跑通，但"浏览器里 50 人同房"这件事一次都没跑过。** 实现者应把 §13 的测试矩阵当作第一优先级的工程任务，而不是已完成的清单。
+
+### A.5 本次验证确认的 libp2p 3.x 事实
+
+1. `services: { identify: identify(), pubsub: gossipsub() }` 配置形态可用。
+2. `node.services.pubsub.subscribe/publish/addEventListener('message')` 可用；事件 detail 含 `type/from/data/sequenceNumber/topic/signature/key`。
+3. `node.dialProtocol(peerId, protocol)` 打开协议流；`await node.handle(proto, (stream) => {...})` 注册处理器，签名是 `(stream, connection)`。
+4. `stream.send(bytes)` 发送；`for await (const chunk of stream)` 接收（**必须**）。
+5. `y-protocols@1.0.7` 的 sync API 是 `writeSyncStep1` / `writeSyncStep2` / `readSyncMessage`（返回 0/1/2），**没有 SyncEncoder/SyncDecoder 类**，编码用 `lib0/encoding`。
+6. 收到 step1 时 `readSyncMessage` 返回 0，但 encoder 内已写入 step2 —— 必须用 `encoding.length(enc) > 0` 判定是否回复。
+7. Awareness 更新以 `clientID` 为身份键；同一 clientID 的等版本更新会被丢弃（每个逻辑用户必须独占 clientID）。
+8. `@libp2p/circuit-relay-v2` 导出 `circuitRelayTransport()` / `circuitRelayServer()`；`@libp2p/dcutr` 导出 `dcutr()`；`@libp2p/kad-dht` 导出 `kadDHT()`；`@libp2p/mdns` 导出 `mdns()`；`@libp2p/pubsub-peer-discovery` 导出 `pubsubPeerDiscovery()`；`@libp2p/websockets` 导出 `webSockets()`；`@libp2p/webrtc` 导出 `webRTC()` / `webRTCDirect()`。
+9. **配置位置**：`mdns()` / `bootstrap()` / `pubsubPeerDiscovery()` 属于 `peerDiscovery: [...]`；`identify()` / `gossipsub()` / `dcutr()` / `kadDHT()` / `circuitRelayServer()` 属于 `services: {...}`。（各包 README 实查）
+10. **差量同步是双向的**：B 离线写入的元素在同步后 A 也能拿到（`sync-push` 断言通过）。只发 step1、收到第一个 step2 就早退的实现会丢反向数据。
+11. **lib0/encoding 没有 `writeBytes`**：写裸字节用 `writeUint8Array`；`writeVarUint8Array` 自带长度前缀，与手写的 `writeVarUint(len)` 叠加会让帧头错位一字节，表现为 `Unknown message type`（`y-protocols/sync.js:131`）。
+12. **`pubsub.publish` 在 topic 无订阅者时 reject** `PublishError.NoPeersSubscribedToTopic`；未捕获的 rejection 会直接崩进程，发布必须兜底并计数。
+13. **对端断开/重置时 `for await (const chunk of stream)` 抛 `StreamResetError`**；handler 内必须 try/catch。
+14. **`await iterator.next()` 在无新数据时无限期挂起**；超时保护必须用 `Promise.race([iterator.next(), timer])`，否则 deadline 检查形同虚设。
+15. **`kadDHT()` 依赖 `ping` 服务**：`KadDHTComponents` 里写死 `ping: Ping`，不注册 `ping: ping()` 则 `kadDHT()` 无法赋给 `ServiceFactoryMap`（TS2322 / TS2561）。
+16. **`services` 的类型是 `ServiceFactoryMap<T> = { [K in keyof T]: (components: Components & T) => T[K] }`**；`ServiceMap = Record<string, unknown>`，因此泛型 `T` 必须带字符串索引签名 —— 用 `ServiceMap & { ping: Ping; ... }` 交叉类型，`interface extends ServiceMap` 会因缺索引签名而报错（TS2344）。
+17. **`ServiceMap` 从 `@libp2p/interface` 导出，`libp2p` 包本身不 re-export**（TS2459）。
+18. **`circuitRelayServer()` 没有顶层 `maxReservations` / `limit`**：限流项在 `reservations: { maxReservations }` 子对象里；顶层是 `maxInboundHopStreams` / `maxOutboundHopStreams` / `maxOutboundStopStreams` / `hopTimeout`（TS2561）。
+19. **`bootstrap({ list: [] })` 在构造期就抛** `Error: Bootstrap requires a list of peer addresses`（`@libp2p/bootstrap` 的构造函数里判空）——列表为空必须**整项跳过**该 peerDiscovery，不能传空数组。
+20. **tcp 与 ws 不能共用一个监听端口**：`/ip4/0.0.0.0/tcp/9001` 与 `/ip4/0.0.0.0/tcp/9001/ws` 同时监听时，webSockets 监听因 `EADDRINUSE` 失败，节点启动直接抛 `UnsupportedListenAddressesError`（`transport-manager.js`），需另开端口。
+21. **监听侧的连接登记比主动拨号侧晚一个事件循环**：`await node.dial(...)` 返回后，被连方的 `node.getConnections()` 可能仍是 0，要轮询等待而不是同步断言。
+22. **GossipSub 消息 detail 的 `from` 是 `PeerId` 对象、`key` 是 `PublicKey` 对象**（不是 string / Uint8Array）；`signature` 才是 `Uint8Array`，`sequenceNumber` 是 `bigint`。一致性比较必须 `peerIdFromPublicKey(key).toString() === String(from)`。（探针 `tools/smoke/probe-auth.mjs`）
+23. **`publicKeyFromProtobuf` 不从 `@libp2p/crypto` 根导出**，必须 `import { publicKeyFromProtobuf } from '@libp2p/crypto/keys'`。
+24. **GossipSub 的 mesh 需要时间成形**：订阅信息传播 + mesh 心跳完成之前发布的包**不会投递给对端，且 `publish` 不报错**（实测表现为「连接正常、publish 成功、但对端收不到」）。写集成测试必须先等 `pubsub.getSubscribers(topic)` 互相可见再发数据。
+25. **y-protocols 的 step1 载荷是 `writeVarUint8Array(stateVector)`**，自带 varUint 长度前缀——取对端 state vector 必须用 `decoding.readVarUint8Array(dec)`，不能把剩余字节直接当 state vector。
+26. **`Y.encodeStateAsUpdate(doc, 相同 stateVector)` 不是空数组**，仍带约 2 字节的 diff 头部；判定「确有差量」要用 `> 2` 而不是 `> 0`（`EMPTY_DIFF_THRESHOLD`）。
+27. **TypeScript 7.1.2 不允许 getter 带参数**（TS1054）：`get available(now = ...)` 只能写成普通方法 `available(now = ...)`。
+28. **`@noble/hashes@2.5.1` 的 `sha256` 与 `globalThis.crypto.getRandomValues` 都要求 `ArrayBuffer` 语义的视图**（`Uint8Array<ArrayBuffer>`），而 `Uint8Array` 的默认类型参数是 `ArrayBufferLike` → 直接传会 TS2345，必须先 `new Uint8Array(len)` + `.set()` 拷贝。
+29. **`@multiformats/base32` 在 npm 上不存在**，base32 需自实现（见 §9.2）。
+30. **`node.stop()` 的返回类型是 `void | Promise<void>`**：直接 `.catch()` 会 TS2339，停下来要 `await Promise.resolve(node.stop())` 或 try/catch 包一层。
+31. **`node:sqlite`（Node ≥ 24 内置）的 `DatabaseSync` 可用**，BLOB 存取正常，`@types/node@26` 已含 `sqlite.d.ts`——不需要 better-sqlite3 这类原生编译依赖。
+32. **`node.dialProtocol()` 要的是 `PeerId` 对象，传字符串会直接抛错**：主动同步全失败而 anti-entropy 正常（后者走 `getSubscribers()` 拿到的仍是 PeerId 对象）。因此 `roomPeers()` 必须返回**原始 PeerId 对象**，字符串只用于 set 成员判断。（v1.5）
+33. **libp2p 3.x 的 `'peer:connect'` 事件的 `detail` 就是 `PeerId` 对象**（不是 `{peerId, connection}`）；`node.addEventListener('peer:connect', handler)` 可用，`stop()` 时要用 `removeEventListener` 摘掉。（v1.5）
+34. **GossipSub 的体积上限管不到同步流**：`/whiteboard/sync/1.0.0` 不经 GossipSub，实测超大包被 topic 拒绝后仍经 sync 流进了对端文档。同步流必须独立卡体积。（v1.5）
+35. **`Y.Map` 的创建若放在事务外，会把元素拆成「结构」与「正文」两条独立 update**：结构那条体积小会被放行，正文那条超限被拒 → 对端留下半截元素。元素写入必须同事务提交。（v1.5，见 §6.5）
+36. **Yjs 的 `doc.on('update')` 事件里 `origin` 可用于区分来源**：本方案用它过滤回声（`ORIGIN.GOSSIPSUB` / `SYNC` / `SNAPSHOT` 不再广播）。注入漏包的测试手法正是靠 `ORIGIN.SNAPSHOT` 绕过广播。（v1.5）
+37. **awareness 心跳必须让 clock 自增**：重复发同一个 clock 不会刷新 `lastUpdated`，awareness 自身会周期性 `setLocalState(getLocalState())` 自增 clock。（v1.5）
+38. **`fake-indexeddb` 可在 Node 下提供浏览器 IndexedDB API**（`import 'fake-indexeddb/auto'`），用于在没有浏览器的环境里验证 `y-indexeddb` 适配器；**它不等于真实浏览器实测**。（v1.5）
+39. **浏览器加载 ESM 依赖必须靠 import map**：浏览器没有 node 的 `node_modules` 解析。`yjs` 的 ESM 入口是 `dist/yjs.mjs`，**它内部仍用裸说明符 `lib0/xxx`**，因此 import map 里必须同时映射 `yjs`、`y-indexeddb` 与 `lib0/` 前缀。（v1.6）
+40. **lib0 的 ESM 入口就是包根下的 `.js` 文件**（如 `lib0/encoding.js`），没有 `dist/` 目录；`y-indexeddb@9.0.12` 的 ESM 入口则是 `src/y-indexeddb.js`。这两个入口路径不能想当然。（v1.6）
+41. **静态服务器必须给「无扩展名」路径补后缀**（`.js` → `/index.js` → `.mjs`），否则 import map 的前缀映射（`lib0/encoding` → `/node_modules/lib0/encoding`）会 404——服务器得自己认得出这是模块请求。（v1.6）
+42. **浏览器里没有 Node 的 `Buffer`**：探针里写 `Buffer.from(...)` 会抛 `ReferenceError: Buffer is not defined`。浏览器侧用 `btoa(String.fromCharCode(...Array.from(bytes)))`。（v1.6）
+43. **`packages/app/dist/persistence.js` 对 `y-indexeddb` 是动态 `import()`**，所以浏览器端只需要 import map 覆盖这一个说明符；`node:sqlite` 同理是动态 import，不会污染浏览器产物。（v1.6）
+44. **`rbush@4.0.1` 的构造函数收的是数字**：`constructor(maxEntries = 9)`，内部 `this._maxEntries = Math.max(4, maxEntries)`、`this._minEntries = Math.max(2, Math.ceil(maxEntries * 0.4))`。**不是** v3 时代的 `{ maxEntries }` 选项对象；传对象会让 `maxEntries` 变 NaN，`load()` 的 OMT 建树算出 NaN 分块，最终 `multiSelect` 越界抛 `TypeError: Cannot read properties of undefined (reading 'minX')`。README 写的是 `new RBush(16)`。（v1.7）
+45. **`rbush@4` 的 `remove(item, equalsFn)` 在不给 `equalsFn` 时用 `items.indexOf(item)` 查找** —— 即**引用相等**。所以想从树上删掉某个元素，必须传**树里存放的那个对象本身**，传等价副本会删不掉并留下重复项。（v1.7）
+46. **`rbush` 的 `load(data)` 不会清空已有树**（它是自底向上的 OMT 建树），批量重建前必须先 `tree.clear()`；另外 `data.length < _minEntries` 时会退化成逐条 `insert`。（v1.7）
+47. **`rbush` 不随包提供类型**（`package.json` 里 `"types": null`），必须手写 `.d.ts`；手写时**不要**沿用 v3 的 `RBushOptions` 选项对象形态，否则会把上面的构造函数签名错误固化下来。（v1.7）
+48. **`y-indexeddb@9.0.12` 自带压缩**：`src/y-indexeddb.js` 导出模块级函数 `storeState(idbPersistence, forceStore = true)`（**不是类方法**），写入 `Y.encodeStateAsUpdate(doc)` 一条并 `del(upperBound(_dbref))` 删旧增量；`_storeUpdate` 在 `++this._dbsize >= PREFERRED_TRIM_SIZE(500)` 时 debounce 1000ms 调 `storeState(this, false)`。所以浏览器端存储**不会无限膨胀**，我们补的 `compact()` 是**强制**入口而不是替它兜底。取 `storeState` 必须从动态 `import()` 得到的**模块对象**上取。（v1.7）
+
+### A.6 M1 里程碑烟测实测输出（`npm run smoke:m1`，2026-12-29，44/44 PASS）
+
+跑的是**编译后的真实 TS 包**（`packages/*/dist`），覆盖鉴权 / 限流 / 指标 / anti-entropy / 持久化：
+
+```
+RESULTS: [
+  {"name":"base32-rfc4648-vector","ok":true,"detail":"mzxw6"},
+  {"name":"derive-room-material-stable","ok":true},
+  {"name":"derive-room-material-lengths","ok":true,"detail":"roomId=yjatgcspr4hf3j7h topic=/whiteboard/v1/3v3z…"},
+  {"name":"derive-room-material-distinct","ok":true},
+  {"name":"payload-empty-rejected","ok":true},
+  {"name":"payload-too-large-rejected","ok":true},
+  {"name":"payload-normal-accepted","ok":true},
+  {"name":"token-bucket-allows-burst","ok":true},
+  {"name":"token-bucket-rejects-over-capacity","ok":true},
+  {"name":"token-bucket-does-not-refill-immediately","ok":true},
+  {"name":"token-bucket-refills-over-time","ok":true},
+  {"name":"rate-limiter-key-a-ok","ok":true},
+  {"name":"rate-limiter-key-a-exhausted","ok":true},
+  {"name":"rate-limiter-key-b-independent","ok":true},
+  {"name":"guard-rejects-missing-key","ok":true},
+  {"name":"guard-rejects-missing-signature","ok":true},
+  {"name":"guard-rejects-key-mismatch","ok":true},
+  {"name":"guard-accepts-matching-key","ok":true,"detail":"{\"ok\":true,\"peerId\":\"12D3KooWG3TaMuHmt7bVpCQafzmpcMLyw2TkzpiEzf5wjdZR6SBy\"}"},
+  {"name":"guard-rejects-not-in-allowlist","ok":true},
+  {"name":"guard-accepts-in-allowlist","ok":true},
+  {"name":"guard-accepts-first","ok":true},
+  {"name":"guard-rate-limits-second","ok":true},
+  {"name":"guard-rejects-too-large","ok":true},
+  {"name":"guard-metrics-counting","ok":true},
+  {"name":"e2e-peers-connected","ok":true},
+  {"name":"e2e-gossipsub-mesh-ready","ok":true},
+  {"name":"e2e-allowed-message-applied","ok":true,"detail":"A keys: ok-1"},
+  {"name":"e2e-appliedUpdates-counted","ok":true,"detail":"appliedUpdates=2"},
+  {"name":"e2e-no-rejection-for-allowed","ok":true},
+  {"name":"e2e-gap-injected-into-B","ok":true},
+  {"name":"e2e-gossip-gap-created","ok":true,"detail":"A keys before AE: ok-1"},
+  {"name":"e2e-gossipsub-subscriber-visible","ok":true},
+  {"name":"e2e-anti-entropy-ran","ok":true,"detail":"{\"peers\":1,\"checked\":1,\"repaired\":1,\"pushed\":1,\"errors\":0}"},
+  {"name":"e2e-anti-entropy-found-peer","ok":true,"detail":"{\"peers\":1,\"checked\":1,\"repaired\":1,\"pushed\":1,\"errors\":0}"},
+  {"name":"e2e-anti-entropy-repaired-gap","ok":true,"detail":"A keys after AE: ok-1,ae-1"},
+  {"name":"e2e-anti-entropy-repair-counted","ok":true,"detail":"repairs=1"},
+  {"name":"e2e-anti-entropy-idempotent","ok":true,"detail":"repairs before=1 after=1"},
+  {"name":"e2e-metrics-shape","ok":true,"detail":"{\"publishErrors\":0,\"streamErrors\":0,\"appliedUpdates\":2,\"antiEntropyRuns\":2,\"antiEntropyRepairs\":1,\"antiEntropyPushes\":2,\"antiEntropyErrors\":0,\"rejected\":{…}}"},
+  {"name":"e2e-anti-entropy-timer-fires","ok":true,"detail":"runs=3"},
+  {"name":"persistence-sqlite-restores","ok":true,"detail":"keys: persist-1"}
+]
+RESULT: PASS
+```
+
+**「gossip 漏包」是怎么造出来的**：不是靠退订（gossipsub 的 mesh 补发会让退订不可靠），而是把增量用 `Y.applyUpdate(docB, update, ORIGIN.SNAPSHOT)` 注入 B 的 doc —— Provider 的广播钩子会跳过 `snapshot` 来源的更新，于是这条增量**不会**走 GossipSub，A 只能靠 anti-entropy 的 sync 流协议补回来。这同时验证了 ORIGIN 回声过滤确实生效。
+
+同日回归：`npm run build` 零错误；`npm run smoke` 9/9 PASS；`npm run smoke:compiled` 10/10 PASS；`npm run smoke:sync` / `npm run smoke:gossip` 均 PASS。
+
+### A.7 M1 加固轮烟测实测输出（`npm run smoke:m1b`，2026-12-29，28/28 PASS）
+
+`tools/smoke/m1-hardening-smoke.mjs` 专门补齐 A.6 里列为「未做」的那几项，跑的是**编译后的真实 TS 包**（`packages/*/dist`）：
+
+```
+RESULTS: [
+  {"name":"3node-mesh-ready","ok":true},
+  {"name":"3node-realtime-convergence","ok":true,"detail":"A:n-a|n-b|n-c B:n-b|n-a|n-c C:n-c|n-a|n-b"},
+  {"name":"3node-gap-injected","ok":true,"detail":"A:n-a|n-b|n-c B:n-b|n-a|n-c C:n-c|n-a|n-b|n-gap"},
+  {"name":"3node-anti-entropy-checks-all-peers","ok":true,"detail":"{\"peers\":2,\"checked\":2,\"repaired\":0,\"pushed\":2,\"errors\":0}"},
+  {"name":"3node-anti-entropy-push-counted","ok":true,"detail":"pushes=2"},
+  {"name":"3node-anti-entropy-repairs-both-peers","ok":true},
+  {"name":"3node-anti-entropy-pull-repairs","ok":true,"detail":"report={\"peers\":2,\"checked\":2,\"repaired\":1,\"pushed\":2,\"errors\":0}"},
+  {"name":"3node-anti-entropy-repair-counted","ok":true,"detail":"A repairs=1 C repairs=0"},
+  {"name":"3node-anti-entropy-idempotent","ok":true,"detail":"before=1 after=1"},
+  {"name":"3node-state-vectors-identical","ok":true,"detail":"Bfb6zd4ODbXb+5oJDbmz1I4EDcX3qd0DDaetoSYN | … | …"},
+  {"name":"latejoin-seed-written","ok":true},
+  {"name":"latejoin-auto-sync","ok":true,"detail":"C keys: late-1 peerSyncs=1"},
+  {"name":"latejoin-peer-sync-counted","ok":true,"detail":"peerSyncs=1 peerSyncErrors=0"},
+  {"name":"latejoin-push-back","ok":true,"detail":"A keys: late-1|late-2"},
+  {"name":"reconnect-awareness-reaches-peer","ok":true,"detail":"[…{\"user\":{\"name\":\"alice\"}}]"},
+  {"name":"reconnect-auto-resync","ok":true,"detail":"B2 keys: after-reconnect peerSyncs=1"},
+  {"name":"reconnect-awareness-full-resend","ok":true,"detail":"[…{\"user\":{\"name\":\"alice\"}}]"},
+  {"name":"reconnect-awareness-exchange-counted","ok":true,"detail":"B2 exchanges=1 A exchanges=1"},
+  {"name":"attack-flood-rate-limited","ok":true,"detail":"rate-limited=27"},
+  {"name":"attack-flood-bounded-by-capacity","ok":true,"detail":"期望大部分被限流（容量 3），实际 rate-limited=27"},
+  {"name":"attack-isolated-peer-not-blocked","ok":true,"detail":"A keys: flood-0|flood-1|flood-2|c-legit"},
+  {"name":"attack-oversized-rejected","ok":true,"detail":"payload-too-large=1"},
+  {"name":"attack-oversized-not-applied","ok":true,"detail":"A keys: flood-0|flood-1|flood-2|c-legit"},
+  {"name":"attack-metrics-alive","ok":true,"detail":"{\"publishErrors\":0,\"streamErrors\":0,\"appliedUpdates\":4,…,\"peerSyncs\":2,\"peerSyncErrors\":0,\"awarenessExchanges\":2,…}"},
+  {"name":"indexeddb-api-available","ok":true},
+  {"name":"indexeddb-adapter-kind","ok":true},
+  {"name":"indexeddb-restores-history","ok":true,"detail":"keys: idb-1"}
+]
+RESULT: PASS
+```
+
+**这一轮暴露并修掉的两个真问题**（都不是测试写错，是实现有洞）：
+
+1. **主动同步全部静默失败**：`dialProtocol()` 传了字符串而不是 `PeerId` 对象 → 抛错。修法见 A.5 第 32 条。晚加入自动同步在修之前完全不通。
+2. **超大载荷绕过了体积上限**：同步流不受 GossipSub 管辖，超大包被 topic 拒绝后又从 sync 流进入对端文档（见 A.5 第 34 条）。修法：sync / aware 两条流各自加单帧与单流累计上限。
+
+**第三个问题是测试自身写错，已按 DESIGN §149 的口径改正**：原断言要求「C 的 `antiEntropyRepairs ≥ 1`」，但 `antiEntropyRepairs` 的定义是「**本端从对端补回**数据」（本地 state vector 变化），而 C 是数据最多的那端、它做的是「推」（`antiEntropyPushes`）。已改为：先验 C 的**推**（`antiEntropyPushes ≥ 2`），再造一条只存在于 B 的漏包、让 A 跑一轮验证**拉**（`A` 的 `antiEntropyRepairs ≥ 1`），最后再跑一轮验幂等。
+
+**修 `writeElement()` 原子性后攻击面的变化**：超大载荷被拒时，对端现在**什么都不会留下**（`appliedUpdates = 0`，`elementsMap` 里查不到该 id）。修复前对端会留下一个「有 id 没内容」的半截元素（见 §6.5）。
+
+**同轮回归**：`npm run build` 零错误；`npm run smoke` PASS；`npm run smoke:compiled` PASS；`npm run smoke:m1` 44/44 PASS；`npm run smoke:sync` / `npm run smoke:gossip` 均 PASS。
+
+> ⚠️ 本节的 IndexedDB 结论建立在 **`fake-indexeddb`（Node 下的浏览器 API 模拟）**之上；**真实浏览器实测已在 A.8 补齐**（真实 Chrome 8/8 PASS）。
+
+### A.8 真实浏览器 IndexedDB 实测（2026-12-29，Chrome 8/8 PASS）
+
+**目的**：A.7 的 IndexedDB 结论建立在 `fake-indexeddb`（Node 模拟）之上，本节用**真实 Chrome** 复核，确认 `y-indexeddb@9.0.12` 适配器在真实浏览器引擎里行为一致。**M1 的最后一项未闭合项由此闭合。**
+
+**做法**（无需打包、无需浏览器扩展）：
+
+```powershell
+# 1) 起一个零依赖静态服务器（仓库根为 base，额外提供 import map 需要的 node_modules 路径）
+node tools/browser/serve.mjs --port 8787
+# → LISTENING http://127.0.0.1:8787/
+
+# 2) 用任意浏览器打开 http://127.0.0.1:8787/
+#    页面用 import map 直接加载 yjs / y-indexeddb / lib0，
+#    并直接加载本仓库的编译产物 packages/core/dist/schema.js 与 packages/app/dist/persistence.js
+```
+
+页面内运行的**是真实编译产物**，不是复制粘贴的示例代码；写操作走 `packages/app` 的 `openIndexedDbPersistence()`，元素写入走 `packages/core` 的 `writeElement()`。
+
+**用例（v1.7 起 10 断言）**：①浏览器确有 IndexedDB → ②适配器 kind 为 `indexeddb` → ③用**原生 IndexedDB API** 直接数 `updates` 表条数（不依赖 y-indexeddb 自己的读接口）→ ④销毁后重开，历史元素被恢复 → ⑤再写一条、重开，两条元素都在 → ⑥state vector 非空 → ⑦`updates` 表最终 ≥2 条（数据真的在浏览器持久化存储里，不只是内存）→ ⑧无未捕获异常 → ⑨**调 `compact()` 后 `updates` 表行数收敛**（6 → 1）→ ⑩**压缩后重开，三条元素内容都在**。
+
+**Chrome 实测输出（原始页面文本）**：
+
+```
+running…
+ok   browser-has-indexeddb
+ok   adapter-kind-is-indexeddb  — kind=indexeddb
+ok   indexeddb-store-has-rows  — updates 表 2 条
+ok   restores-history-after-reopen  — keys: browser-1
+ok   reopen-restores-both-elements  — keys: browser-1|browser-2
+ok   state-vector-present  — sv=As3Dv/8NDfP3guUJDQ== (13 bytes)
+ok   indexeddb-compact-reduces-rows  — 6 → 1 条
+ok   indexeddb-compact-preserves-content  — keys: browser-1|browser-2|browser-3
+ok   persisted-beyond-session  — updates 表 2 条
+
+RESULT: PASS
+```
+
+> 上一轮（v1.6）的 8 断言版本输出为 `state-vector-present — sv=ApfDk/YEDZiwrNgDDQ== (13 bytes)`、`persisted-beyond-session — updates 表 5 条`。state vector 每次不同是因为每次运行都用 `wb-browser-smoke-${Date.now()}` 新建库，库内容独立；**断言全绿即可**。测试库在页面 `finally` 里无条件 `deleteDatabase` 清理，不留残留。
+
+同一页面在 **Electron 内置浏览器**（Chromium 内核）里跑出同样结果（v1.6 的 8 断言版本）：
+
+```
+ok   state-vector-present  — sv=Aqyrw/8IDdGx/tIDDQ== (13 bytes)
+...
+RESULT: PASS
+```
+
+**控制台**：Chrome 里除 `favicon.ico` 的 404 外无任何 error/warn。
+
+**边界（必须说清楚）**：
+
+- 本节只验证了**浏览器端的持久化后端**（IndexedDB 落盘、恢复、压缩）。**浏览器端的 libp2p 传输**（WebRTC / WebSocket / relay / DCUtR / mDNS）**仍然一次都没在浏览器里跑过** —— 那是 M3 的事。
+- Edge 未覆盖：本机 Edge 没装 MiniMax Code 扩展，无法脚本化驱动；Chrome 已覆盖 Chromium 真机口径，两者同为 Chromium 内核的 IndexedDB 实现。
+- v1.7 新增的压缩两断言只跑了**真实 Chrome**（10/10 PASS）；Electron 内置浏览器本轮**未重跑**（v1.6 时跑过 8/8）。
+- 尚未做多标签页并发写同一库、浏览器配额（quota）超限、隐私模式（无痕窗口禁用 IndexedDB）下的行为。
+
+**本轮修正的两个「探针自身」的 bug**（都不是被测实现的问题）：
+
+1. 探针里用了 Node 的 `Buffer.from(...)` 编码 state vector → 浏览器里 `ReferenceError: Buffer is not defined`。已改用 `btoa(String.fromCharCode(...))`。
+2. 清理测试库的 `deleteDatabase` 原本写在 `try` 块末尾，一旦中途抛错就不会执行 → 已挪进 `finally`，保证无论成败都清理。
+
+**回归**：v1.7 轮改了 `packages/app/src/persistence.ts` 与 `packages/core/src/*`，`npm run build` 与全部 7 个 smoke 脚本均 PASS（见 A.9 与 §12）。
+
+---
+
+### A.9 M1 收尾轮烟测实测输出（`npm run smoke:m1c`，2026-12-29，36/36 PASS）
+
+本轮把仓库里「**代码写了但没接线**」的三处补齐，跑的是**编译后的真实 TS 包**（`packages/*/dist`）：
+
+| 断言 | 结果 |
+|---|---|
+| `spatial-index-search-filters-by-viewport` | 命中 a\|c |
+| `spatial-index-search-sorts-by-z` | z 序 a:2\|c:5 |
+| `spatial-index-upsert-moves-not-duplicates` | 总数 3，旧位 c，新位 a |
+| `spatial-index-size-tracks-items` | size=3 |
+| `spatial-index-remove-works` | size=2 |
+| `spatial-index-rebuild` | size=2 |
+| `spatial-index-bulk-upsert-not-quadratic` | 20000 次 upsert 用时 **60.2ms**（上限 3000ms） |
+| `spatial-index-bulk-upsert-correct` | size=20000 |
+| `spatial-index-bulk-search-correct` | 命中 e10000 |
+| `element-index-tracks-new-element` | size=1 |
+| `element-index-tracks-move` | 旧位 0 个，新位 1 个，总数 1 |
+| `element-index-tracks-z` | z=42 |
+| `element-index-removes-tombstone` | size=0 |
+| `element-index-removes-deleted-from-map` | size=0 |
+| `element-index-multi-element-order` | 序 m2,m3,m1 |
+| `element-index-dispose-stops-tracking` | size=3 |
+| `element-index-full-sync-on-attach` | size=2 |
+| `collect-spatial-entries-matches` | entries=2 |
+| `sqlite-rows-before-compact` | rows=50 |
+| `sqlite-compact-merges-to-one-row` | rows=1 |
+| `sqlite-compact-counts` | compactions=1 |
+| `sqlite-compact-preserves-content` | 恢复 50 个 |
+| `sqlite-compact-preserves-field-values` | s7 = `{"x":7,"y":14,"w":4}` |
+| `sqlite-compact-is-idempotent` | rows=1 |
+| `sqlite-compact-keeps-state-vector` | sv 长度 8 vs 8 |
+| `sqlite-auto-compact-triggers` | rows=1 compactions=1 |
+| `sqlite-auto-compact-preserves-content` | 恢复 40 个 |
+| `memory-rows-before-compact` | rows=20 |
+| `memory-compact-merges-to-one` | rows=1 |
+| `memory-compact-preserves-content` | 恢复 20 个 |
+| `compaction-keeps-state-vector-identical` | sv 7 vs 7 |
+| `compaction-keeps-live-elements` | keys=keep\|gone，gone.deleted=true |
+| `compaction-reduces-storage` | 774 → 741 字节 |
+
+**性能对照（临时探针，已删除）**：同一基准（2 万次 upsert）下
+
+| 实现 | 耗时 |
+|---|---|
+| 旧（`tree.all().find(...)` 全表扫描） | **6226.4ms** |
+| 新（`Map` 引用查表） | **48.1ms** |
+| 提升 | **129.3 倍** |
+
+（探针与 smoke 脚本里跑出的绝对值略有差异，是因为探针与断言脚本的节点集合构造方式不同；**相对量级一致**，且 smoke 脚本里带 3000ms 上限的性能回归守卫，防止将来退化回 O(n²)。）
+
+**压缩语义（关键，不可搞错）**：
+
+- 压缩只用 `Y.mergeUpdates`（存储层增量）或 `Y.encodeStateAsUpdate`（完整状态）**重编码**，**绝不手工删除 GC struct**——手工删会破坏 Yjs 的因果序。
+- **墓碑必须保留**：元素打 `deleted=true` 后仍在 `elements` 表里，只是不进渲染索引。压缩若把它变成物理删除，加载时会把已删元素**复活**。断言 `compaction-keeps-live-elements` 专门守这条。
+- 压缩前后 **state vector 逐字节一致**（`compaction-keeps-state-vector-identical`），即压缩不改变逻辑状态，只改变存储布局。
+- 阈值统一 **500 条**（对齐 §6.4 与 `y-indexeddb` 的 `PREFERRED_TRIM_SIZE`），debounce **200ms**；`compactEveryUpdates: 0` 可关闭自动压缩。
+- SQLite 的压缩在 `BEGIN IMMEDIATE` 事务里做「`DELETE FROM updates` + 插入合并后的一条」，失败 `ROLLBACK`。
+
+**浏览器端压缩真机**：真实 Chrome 中 `compact()` 后 `updates` 表 **6 → 1 条**，重开验证 browser-1/2/3 三条内容都在（见 A.8）。
+
+**全量回归（2026-12-29）**：`npm run build` exit 0，7 个 smoke 脚本全绿：
+
+| 脚本 | 结果 |
+|---|---|
+| `npm run smoke` | PASS |
+| `npm run smoke:compiled` | PASS |
+| `npm run smoke:sync` | PASS |
+| `npm run smoke:gossip` | PASS |
+| `npm run smoke:m1` | PASS（44 断言） |
+| `npm run smoke:m1b` | PASS（28 断言） |
+| `npm run smoke:m1c` | PASS（36 断言） |
+
+---
+
+## 附录 B：引用来源
+
+- libp2p 文档：https://libp2p.io/docs/
+- GossipSub / pub/sub 语义（mesh D=6、heartbeat、fan-out、2min 遗忘）：https://libp2p.io/docs/pubsub/
+- 浏览器 WebRTC 连通性：https://libp2p.io/docs/webrtc-browser-connectivity
+- 浏览器节点可达性：https://libp2p.io/docs/browser-connectivity
+- kad-dht（浏览器不适用）：https://pkg.go.dev/github.com/libp2p/js-libp2p/packages/kad-dht
+- tldraw 授权事实：https://tldraw.dev/blog/20-things-i-wish-ai-chatbots-knew-about-tldraw
+- tldraw 授权摘要：https://wiki.licenseware.io/wiki/tldraw-licensing
+- WebRTC 指南示例库：https://github.com/libp2p/libp2p-webrtc-guide

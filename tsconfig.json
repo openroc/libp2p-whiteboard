@@ -1,0 +1,10 @@
+{
+  "files": [],
+  "references": [
+    { "path": "packages/core" },
+    { "path": "packages/net" },
+    { "path": "packages/render" },
+    { "path": "packages/app" },
+    { "path": "packages/relay" }
+  ]
+}

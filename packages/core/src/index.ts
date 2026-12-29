@@ -1,0 +1,14 @@
+/**
+ * @libp2p-whiteboard/core —— 纯逻辑层：无 UI、无网络依赖，可独立单测。
+ *
+ * 分层原则（DESIGN.md §5）：core 不依赖 net / render；net 不依赖 render；app 负责编排。
+ */
+export * from './protocol/auth.js'
+export * from './protocol/constants.js'
+export * from './protocol/framing.js'
+export * from './protocol/rate-limit.js'
+export * from './protocol/sync.js'
+export * from './schema.js'
+export * from './element-index.js'
+export * from './spatial-index.js'
+export * from './snapshot.js'

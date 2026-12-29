@@ -1,0 +1,94 @@
+/**
+ * 浏览器端实测用的极简静态服务器（零依赖，node:http）。
+ *
+ * 用途：让浏览器能以 ESM 方式加载仓库里的
+ *   - packages/core/dist/schema.js   （createDoc / writeElement / elementsMap）
+ *   - packages/app/dist/persistence.js（openIndexedDbPersistence）
+ *   - node_modules/yjs、y-indexeddb、lib0（通过 import map 映射裸模块说明符）
+ * 并在浏览器里真实访问 IndexedDB。
+ *
+ * 路由规则：
+ *   /                      → tools/browser/indexeddb-smoke.html
+ *   /node_modules/...      → 仓库 node_modules
+ *   /packages/...          → 仓库 packages
+ *   其余按仓库根解析；**无扩展名时自动补 .js / /index.js**
+ *   （import map 的前缀映射会把 'lib0/encoding' 变成 '/node_modules/lib0/encoding'，
+ *    这种裸路径没有扩展名，必须由服务器补齐）
+ *
+ * 用法：node tools/browser/serve.mjs [--port 8787]
+ */
+import http from 'node:http'
+import fs from 'node:fs/promises'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const here = path.dirname(fileURLToPath(import.meta.url))
+const repoRoot = path.resolve(here, '..', '..')
+
+const argv = process.argv.slice(2)
+const portArgIdx = argv.indexOf('--port')
+const port = portArgIdx >= 0 ? Number(argv[portArgIdx + 1]) : 0
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.cjs': 'text/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.map': 'application/json; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+}
+
+/** 依次尝试原路径、补 .js、补 /index.js */
+async function resolveFile(urlPath) {
+  const rel = decodeURIComponent(urlPath).replace(/^\/+/, '')
+  const base = path.resolve(repoRoot, rel)
+  // 防目录穿越：必须仍在仓库内
+  if (!base.startsWith(repoRoot)) return null
+  const candidates = [base]
+  if (!path.extname(base)) {
+    candidates.push(`${base}.js`, path.join(base, 'index.js'), `${base}.mjs`)
+  }
+  for (const candidate of candidates) {
+    try {
+      const stat = await fs.stat(candidate)
+      if (stat.isFile()) return candidate
+    } catch {
+      /* 继续试下一个 */
+    }
+  }
+  return null
+}
+
+const server = http.createServer(async (req, res) => {
+  try {
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+    let file = null
+    if (url.pathname === '/' || url.pathname === '/index.html') {
+      file = path.join(here, 'indexeddb-smoke.html')
+    } else {
+      file = await resolveFile(url.pathname)
+    }
+    if (!file) {
+      res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' })
+      res.end(`404 ${url.pathname}`)
+      return
+    }
+    const body = await fs.readFile(file)
+    res.writeHead(200, {
+      'content-type': MIME[path.extname(file)] ?? 'application/octet-stream',
+      'cache-control': 'no-store',
+    })
+    res.end(body)
+  } catch (err) {
+    res.writeHead(500, { 'content-type': 'text/plain; charset=utf-8' })
+    res.end(String(err && err.stack ? err.stack : err))
+  }
+})
+
+server.listen(port, '127.0.0.1', () => {
+  const address = server.address()
+  const actual = typeof address === 'object' && address ? address.port : port
+  console.log(`LISTENING http://127.0.0.1:${actual}/`)
+  console.log(`repoRoot=${repoRoot}`)
+})

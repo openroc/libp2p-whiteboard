@@ -1,0 +1,59 @@
+{
+  "name": "libp2p-whiteboard",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "去中心化无限画布白板：libp2p P2P 传输层 + Yjs CRDT 协同",
+  "license": "MIT",
+  "engines": {
+    "node": ">=24.22.1"
+  },
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc -b --pretty",
+    "clean": "tsc -b --clean",
+    "smoke": "node tools/smoke/provider-smoke.mjs",
+    "smoke:compiled": "node tools/smoke/compiled-smoke.mjs",
+    "smoke:sync": "node tools/smoke/sync-smoke2.mjs",
+    "smoke:gossip": "node tools/smoke/smoke.mjs",
+    "smoke:m1": "node tools/smoke/m1-smoke.mjs",
+    "smoke:m1b": "node tools/smoke/m1-hardening-smoke.mjs",
+    "smoke:m1c": "node tools/smoke/m1-tail-smoke.mjs",
+    "probe": "node tools/smoke/probe-exports.mjs",
+    "relay": "node packages/relay/dist/index.js"
+  },
+  "dependencies": {
+    "@libp2p/bootstrap": "12.0.44",
+    "@libp2p/circuit-relay-v2": "4.2.22",
+    "@libp2p/crypto": "5.2.2",
+    "@libp2p/dcutr": "3.0.37",
+    "@libp2p/gossipsub": "17.2.9",
+    "@libp2p/identify": "4.1.23",
+    "@libp2p/kad-dht": "16.4.16",
+    "@libp2p/mdns": "12.0.44",
+    "@libp2p/noise": "17.0.16",
+    "@libp2p/peer-id": "6.0.20",
+    "@libp2p/ping": "3.1.22",
+    "@libp2p/pubsub-peer-discovery": "12.0.0",
+    "@libp2p/tcp": "11.0.37",
+    "@libp2p/webrtc": "8.0.5",
+    "@libp2p/websockets": "10.1.31",
+    "@libp2p/yamux": "8.0.16",
+    "@noble/hashes": "2.5.1",
+    "lib0": "0.2.121",
+    "libp2p": "3.6.2",
+    "rbush": "4.0.1",
+    "uint8arrays": "6.1.1",
+    "y-indexeddb": "9.0.12",
+    "y-protocols": "1.0.7",
+    "yjs": "13.6.33"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.12",
+    "fake-indexeddb": "^6.2.9",
+    "typescript": "7.1.2"
+  }
+}

@@ -1,0 +1,6 @@
+const m = await import('@libp2p/peer-id')
+console.log('peer-id exports:', Object.keys(m).join(', '))
+const rs = await import('@libp2p/circuit-relay-v2')
+console.log('relay exports:', Object.keys(rs).join(', '))
+const gs = await import('@libp2p/gossipsub')
+console.log('gossipsub exports:', Object.keys(gs).join(', '))

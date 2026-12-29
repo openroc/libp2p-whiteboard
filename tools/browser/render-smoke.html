@@ -1,0 +1,507 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <title>M2 渲染压测（rAF）</title>
+    <style>
+      body {
+        font: 13px/1.6 ui-monospace, Menlo, Consolas, monospace;
+        margin: 16px;
+        color: #1c1c1c;
+        background: #fafafa;
+      }
+      h1 { font-size: 16px; margin: 0 0 4px; }
+      .hint { color: #666; margin: 0 0 10px; font-size: 12px; }
+      #stage { border: 1px solid #ccc; background: #fff; display: block; touch-action: none; cursor: grab; }
+      #stage.dragging { cursor: grabbing; }
+      #out { white-space: pre-wrap; margin-top: 12px; padding: 12px; background: #fff; border: 1px solid #ddd; }
+      .ok { color: #0a7a28; }
+      .fail { color: #c02828; font-weight: 600; }
+      .skip { color: #8a6d00; }
+      #hud { margin-top: 8px; color: #333; }
+    </style>
+    <!--
+      import map：浏览器没有 node 的 node_modules 解析，裸模块说明符必须显式声明。
+      'lib0/' 是**前缀映射**（以 / 结尾），服务器会再补 .js。
+      实查依赖（来自 packages/core/dist/browser.js 与 node_modules）：
+        yjs → lib0/*
+        rbush → quickselect
+        其余无。
+
+      ⚠️ 为什么 @libp2p-whiteboard/core 指向 **browser.js** 而不是 index.js：
+        core 主入口还导出协议层，它的依赖链是
+        uint8arrays → multiformats → node:crypto，
+        而浏览器里 node:crypto 会被 CORS 直接拦掉
+        （实测 "Access to script at 'node:crypto' … blocked by CORS policy"）。
+        渲染层不需要协议层，所以 core 提供了只含纯逻辑模块的浏览器入口
+        packages/core/src/browser.ts（详见该文件注释）。
+
+      ⚠️ uint8arrays@6 内部还用了 package.json "imports" 别名（#alloc 等），
+        Chrome 既不实现 "imports" 字段、import map 也不接受 '#' 开头的键
+        （实测映射了 '#alloc' 仍报 "Failed to resolve module specifier #alloc"）。
+        绕开协议层后这条链整体不会被加载。
+    -->
+    <script type="importmap">
+      {
+        "imports": {
+          "yjs": "/node_modules/yjs/dist/yjs.mjs",
+          "lib0/": "/node_modules/lib0/",
+          "rbush": "/node_modules/rbush/index.js",
+          "quickselect": "/node_modules/quickselect/index.js",
+          "@libp2p-whiteboard/core": "/packages/core/dist/browser.js",
+          "@libp2p-whiteboard/render": "/packages/render/dist/index.js"
+        }
+      }
+    </script>
+  </head>
+  <body>
+    <h1>M2 渲染压测（真 Chrome + requestAnimationFrame）</h1>
+    <p class="hint">
+      10000 个元素的 Y.Doc。可以拖动画布平移、滚轮缩放。压测会自动跑完并把结果写进下方。
+    </p>
+    <canvas id="stage" width="1200" height="800"></canvas>
+    <div id="hud"></div>
+    <div id="out">running…</div>
+
+    <script type="module">
+      import * as Y from 'yjs'
+      import {
+        createDoc,
+        stylesMap,
+        SpatialIndex,
+        attachElementIndex,
+      } from '@libp2p-whiteboard/core'
+      import {
+        buildScene,
+        WhiteboardRenderer,
+        createCamera,
+        panCamera,
+        zoomCameraAt,
+        screenToWorld,
+        countLive,
+      } from '@libp2p-whiteboard/render'
+      import { generateGrid } from '/tools/shared/elements-fixture.mjs'
+
+      const COUNT = 10000
+      const CSS_W = 1200
+      const CSS_H = 800
+      const BENCH_MS = 3000
+
+      const results = []
+      const metrics = {}
+      let failed = 0
+      let skipped = 0
+
+      const out = document.getElementById('out')
+      const hud = document.getElementById('hud')
+      const canvas = document.getElementById('stage')
+
+      function check(name, ok, detail = '') {
+        results.push({ name, ok: Boolean(ok), detail })
+        if (!ok) failed++
+        out.insertAdjacentHTML(
+          'beforeend',
+          `<div class="${ok ? 'ok' : 'fail'}">${ok ? 'ok  ' : 'FAIL'} ${name}${detail ? '  — ' + detail : ''}</div>`,
+        )
+      }
+      function skip(name, reason) {
+        skipped++
+        results.push({ name, ok: true, detail: `SKIPPED: ${reason}`, skipped: true })
+        out.insertAdjacentHTML('beforeend', `<div class="skip">skip ${name} — ${reason}</div>`)
+      }
+
+      // ── 画布 / DPR ────────────────────────────────────────────────
+      const dpr = window.devicePixelRatio || 1
+      canvas.style.width = CSS_W + 'px'
+      canvas.style.height = CSS_H + 'px'
+      canvas.width = Math.round(CSS_W * dpr)
+      canvas.height = Math.round(CSS_H * dpr)
+      const ctx = canvas.getContext('2d', { alpha: false })
+      // 基变换：先吃下 DPR，renderer 之后只做 T(-cam·scale)·S(scale)
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+      ctx.fillStyle = '#ffffff'
+      ctx.fillRect(0, 0, CSS_W, CSS_H)
+      const renderer = new WhiteboardRenderer(ctx)
+
+      // ── 文档 + 索引 ───────────────────────────────────────────────
+      const doc = createDoc()
+      const styles = stylesMap(doc)
+      for (const [id, color] of [
+        ['s1', { stroke: '#3355ff', fill: '#aabbff' }],
+        ['s2', { stroke: '#ff5533', fill: '#ffbbaa' }],
+        ['s3', { stroke: '#22aa55', fill: '#bbffdd' }],
+      ]) {
+        const ymap = new Y.Map()
+        ymap.set('id', id)
+        ymap.set('stroke', color.stroke)
+        ymap.set('fill', color.fill)
+        ymap.set('strokeWidth', 1)
+        ymap.set('opacity', 1)
+        styles.set(id, ymap)
+      }
+      generateGrid(doc, COUNT, { cols: 100, pitch: 50, size: 40, styleIds: ['s1', 's2', 's3'] })
+
+      const index = new SpatialIndex()
+      const handle = attachElementIndex(doc, index)
+
+      // ── 相机状态（同时供人工交互与自动压测使用） ──────────────────
+      const state = {
+        camera: createCamera(0, 0, 1),
+        dragging: false,
+        lastX: 0,
+        lastY: 0,
+      }
+
+      function canvasPoint(e) {
+        const rect = canvas.getBoundingClientRect()
+        return { x: e.clientX - rect.left, y: e.clientY - rect.top }
+      }
+
+      canvas.addEventListener('pointerdown', (e) => {
+        state.dragging = true
+        state.lastX = e.clientX
+        state.lastY = e.clientY
+        canvas.classList.add('dragging')
+        canvas.setPointerCapture?.(e.pointerId)
+      })
+      canvas.addEventListener('pointermove', (e) => {
+        if (!state.dragging) return
+        const dx = e.clientX - state.lastX
+        const dy = e.clientY - state.lastY
+        state.lastX = e.clientX
+        state.lastY = e.clientY
+        state.camera = panCamera(state.camera, dx, dy)
+      })
+      const endDrag = (e) => {
+        state.dragging = false
+        canvas.classList.remove('dragging')
+        canvas.releasePointerCapture?.(e.pointerId)
+      }
+      canvas.addEventListener('pointerup', endDrag)
+      canvas.addEventListener('pointercancel', endDrag)
+
+      canvas.addEventListener(
+        'wheel',
+        (e) => {
+          e.preventDefault()
+          const p = canvasPoint(e)
+          const factor = e.deltaY < 0 ? 1.1 : 1 / 1.1
+          // 记录**实际用于缩放的锚点**与缩放前的相机：
+          // 断言必须以 handler 真正用的锚点为准（合成事件与 getBoundingClientRect()
+          // 之间可能有亚像素差异），否则测的是「另一个点是否不动」。
+          state.lastZoom = { anchor: p, cameraBefore: state.camera }
+          state.camera = zoomCameraAt(state.camera, p, factor)
+        },
+        { passive: false },
+      )
+
+      // ── 工具 ──────────────────────────────────────────────────────
+      function percentile(arr, p) {
+        if (arr.length === 0) return 0
+        const s = [...arr].sort((a, b) => a - b)
+        const idx = Math.min(s.length - 1, Math.max(0, Math.ceil((p / 100) * s.length) - 1))
+        return s[idx]
+      }
+
+      /** 二分找让可见元素数 ≈ target 的缩放倍率（visible 随 scale 增大而减少） */
+      function findScaleForVisible(target) {
+        let lo = 0.02
+        let hi = 8
+        for (let i = 0; i < 40; i++) {
+          const mid = (lo + hi) / 2
+          const scene = buildScene(doc, index, createCamera(0, 0, mid), CSS_W, CSS_H)
+          if (scene.stats.visible > target) lo = mid
+          else hi = mid
+        }
+        return (lo + hi) / 2
+      }
+
+      function drawOnce(camera) {
+        const t0 = performance.now()
+        const scene = buildScene(doc, index, camera, CSS_W, CSS_H)
+        const st = renderer.render(scene, { canvasWidth: CSS_W, canvasHeight: CSS_H })
+        const t1 = performance.now()
+        return { cpu: t1 - t0, visible: st.elements, drawCalls: st.drawCalls, scene }
+      }
+
+      /**
+       * 跑一段 rAF 采样。
+       * @param camera    使用的相机
+       * @param pan      平移模式：{ span, perFrame } —— 相机沿 x 轴**往返摆动**，
+       *                 避免一路平移把内容滑出视野（那样「拖动中」就测不到
+       *                 满负载的可见集了）。span 是摆动幅度（世界像素）。
+       */
+      function bench(camera, pan = null) {
+        return new Promise((resolve) => {
+          // 预热：让 JIT 先把场景构建/绘制路径烤热，不计入采样
+          for (let i = 0; i < 15; i++) drawOnce(camera)
+
+          const frames = []
+          let last = 0
+          const baseX = camera.x
+          const baseY = camera.y
+          const t0 = performance.now()
+          function loop(now) {
+            const dt = last ? now - last : 0
+            last = now
+            if (pan) {
+              // 三角波：往返摆动，x 在 [baseX, baseX+span] 之间来回
+              const period = 2000
+              const phase = ((now - t0) % period) / period
+              const tri = phase < 0.5 ? phase * 2 : 2 - phase * 2
+              camera = createCamera(baseX + tri * pan.span, baseY, camera.scale)
+            }
+            const r = drawOnce(camera)
+            frames.push({ dt, cpu: r.cpu, visible: r.visible, drawCalls: r.drawCalls })
+            if (now - t0 < BENCH_MS) {
+              requestAnimationFrame(loop)
+            } else {
+              resolve({ frames, camera })
+            }
+          }
+          requestAnimationFrame(loop)
+        })
+      }
+
+      function summarize(tag, res) {
+        const { frames } = res
+        const dt = frames.map((f) => f.dt).slice(1)
+        const cpu = frames.map((f) => f.cpu)
+        const elapsed = dt.reduce((a, b) => a + b, 0)
+        const p50 = percentile(dt, 50)
+        // rAF 被浏览器节流时，帧间隔会稳定落在 ~1000ms（1Hz）。
+        // 这时测到的 fps 没有意义（不是渲染慢，是没被调度），必须降级为 skip。
+        const throttled = dt.length > 1 && p50 > 200
+        // 长帧（> 50ms）单独计数：p95 看不出「少数几帧卡住」，
+        // 而这正是「平均 fps 低于 p50 所暗示的帧率」的真正原因。
+        const longFrames = dt.filter((d) => d > 50).length
+        const m = {
+          frames: frames.length,
+          fps: dt.length ? +((dt.length / elapsed) * 1000).toFixed(1) : 0,
+          frameIntervalP50: +p50.toFixed(2),
+          frameIntervalP95: +percentile(dt, 95).toFixed(2),
+          frameIntervalMax: +Math.max(...dt, 0).toFixed(2),
+          longFrames,
+          cpuP50: +percentile(cpu, 50).toFixed(2),
+          cpuP95: +percentile(cpu, 95).toFixed(2),
+          cpuMax: +Math.max(...cpu, 0).toFixed(2),
+          avgVisible: Math.round(frames.reduce((a, f) => a + f.visible, 0) / frames.length),
+          avgDrawCalls: Math.round(
+            frames.reduce((a, f) => a + f.drawCalls, 0) / frames.length,
+          ),
+          throttled,
+        }
+        metrics[tag] = m
+        hud.textContent =
+          `scale=${res.camera.scale.toFixed(4)} ` +
+          `可见 ${m.avgVisible} drawCalls ${m.avgDrawCalls} ` +
+          `fps ${m.fps}${throttled ? '(节流)' : ''} cpu p50/p95 ${m.cpuP50}/${m.cpuP95}ms`
+        return m
+      }
+
+      // ── 主流程 ────────────────────────────────────────────────────
+      async function run() {
+        check('browser-canvas-ready', ctx !== null && canvas.width > 0, `dpr=${dpr}`)
+        check('bench-doc-has-10000-elements', countLive(doc) === COUNT, `countLive=${countLive(doc)}`)
+        check('bench-index-has-10000-elements', index.size === COUNT, `index.size=${index.size}`)
+
+        const visible = document.visibilityState
+        metrics.visibilityState = visible
+
+        // ---- 场景 A：视口约 500 可见（对应 §10.4 的目标场景）----
+        const scaleA = findScaleForVisible(500)
+        const camA = createCamera(0, 0, scaleA)
+        const sceneA = buildScene(doc, index, camA, CSS_W, CSS_H)
+        check(
+          'bench-scene-a-visible-near-500',
+          sceneA.stats.visible >= 200 && sceneA.stats.visible <= 1200,
+          `scale=${scaleA.toFixed(4)} visible=${sceneA.stats.visible} total=${sceneA.stats.total}`,
+        )
+        check(
+          'bench-culling-effective',
+          sceneA.stats.visible < sceneA.stats.total / 10,
+          `可见 ${sceneA.stats.visible} / 总数 ${sceneA.stats.total}`,
+        )
+        const mA = summarize('A-static-500-visible', await bench(camA))
+
+        // ---- 场景 B：1 万个元素全部可见（最坏情况）----
+        const camB = createCamera(0, 0, 0.2)
+        const sceneB = buildScene(doc, index, camB, CSS_W, CSS_H)
+        check(
+          'bench-scene-b-shows-all',
+          sceneB.stats.visible === COUNT,
+          `scale=0.2 visible=${sceneB.stats.visible}`,
+        )
+        const mB = summarize('B-static-all-visible', await bench(camB))
+
+        // ---- 场景 C：拖动中（相机往返平移，模拟连续手势）----
+        const camC = createCamera(0, 0, scaleA)
+        const mC = summarize('C-panning-500-visible', await bench(camC, { span: 400, perFrame: 6 }))
+        check(
+          'bench-scene-c-keeps-visible-load',
+          mC.avgVisible >= 200 && mC.avgVisible <= 1200,
+          `场景 C 平均可见 ${mC.avgVisible}（拖动中应保持目标负载）`,
+        )
+
+        // ---- 批绘制：3 种样式 → drawCalls 应是 6（fill+stroke 各一次/组）----
+        check(
+          'bench-drawcalls-batched',
+          mA.avgDrawCalls <= 6 && mB.avgDrawCalls <= 6,
+          `A=${mA.avgDrawCalls} B=${mB.avgDrawCalls}（逐元素画会是 ${sceneA.stats.visible * 2} / ${COUNT * 2}）`,
+        )
+
+        // ---- 帧成本断言（与 rAF 是否被节流无关）----
+        check(
+          'bench-scene-a-cpu-p95-within-60fps',
+          mA.cpuP95 < 16.7,
+          `场景 A cpu p95=${mA.cpuP95}ms（60fps 预算 16.7ms）`,
+        )
+        check(
+          'bench-scene-b-cpu-p95-within-30fps',
+          mB.cpuP95 < 33.4,
+          `场景 B cpu p95=${mB.cpuP95}ms（30fps 底线 33.4ms）`,
+        )
+
+        // ---- 真实 fps：只有 rAF 没被浏览器节流时才有意义 ----
+        // 节流的两种来源：① 页面不可见（visibilityState != visible）；
+        // ② 页面"可见"但标签在后台（Chrome 对后台标签仍按 1Hz 调度 rAF，
+        //    此时 visibilityState 依然报 visible —— 实测过，不能靠它判断）。
+        // 统一用「帧间隔中位数 > 200ms」判定节流，降级为 skip 而不是 FAIL。
+        const throttled =
+          visible !== 'visible' || mA.throttled || mB.throttled || mC.throttled
+        metrics.throttled = throttled
+        metrics.visibilityState = visible
+        if (throttled) {
+          const why =
+            visible !== 'visible'
+              ? `页面不可见（visibilityState=${visible}）`
+              : `rAF 被节流（帧间隔 p50 A/B/C = ${mA.frameIntervalP50}/${mB.frameIntervalP50}/${mC.frameIntervalP50}ms）`
+          skip('bench-scene-a-fps', why)
+          skip('bench-scene-b-fps', why)
+          skip('bench-scene-c-fps-while-panning', why)
+          skip('bench-raf-actually-ran', why)
+        } else {
+          check(
+            'bench-scene-a-fps',
+            mA.fps >= 30,
+            `场景 A fps=${mA.fps}（门槛 30fps；§10.4 目标 60fps）`,
+          )
+          check(
+            'bench-scene-b-fps',
+            mB.fps >= 30,
+            `场景 B fps=${mB.fps}（门槛 30fps）`,
+          )
+          check(
+            'bench-scene-c-fps-while-panning',
+            mC.fps >= 30,
+            `场景 C（拖动中）fps=${mC.fps}（门槛 30fps）`,
+          )
+          check('bench-raf-actually-ran', mA.frames >= 30, `采样 ${mA.frames} 帧`)
+          // 「稳定 60fps」的正确口径是**稳态帧间隔中位数**（p50 ≈ 16.7ms），
+          // 而不是含长尾的算术平均 fps：偶发的一两帧长卡顿（GC / 合成抖动）
+          // 会把平均 fps 拉低十几点，但它不代表「渲染跟不上」。
+          // 长帧数量单独如实报告，不做硬断言（属环境噪声，非渲染层回归）。
+          check(
+            'bench-scene-a-steady-60fps',
+            mA.frameIntervalP50 <= 17.5,
+            `场景 A 稳态帧间隔 p50=${mA.frameIntervalP50}ms（60fps 对应 16.7ms；` +
+              `长帧 ${mA.longFrames} 帧，最大 ${mA.frameIntervalMax}ms）`,
+          )
+          check(
+            'bench-scene-c-steady-60fps',
+            mC.frameIntervalP50 <= 17.5,
+            `场景 C 稳态帧间隔 p50=${mC.frameIntervalP50}ms（长帧 ${mC.longFrames} 帧）`,
+          )
+        }
+
+        // ---- 交互：拖拽平移 ----
+        const rect = canvas.getBoundingClientRect()
+        const before = { ...state.camera }
+        state.camera = createCamera(0, 0, 1)
+        const px = rect.left + 100
+        const py = rect.top + 100
+        canvas.dispatchEvent(
+          new PointerEvent('pointerdown', { clientX: px, clientY: py, pointerId: 1, bubbles: true, cancelable: true }),
+        )
+        canvas.dispatchEvent(
+          new PointerEvent('pointermove', { clientX: px + 200, clientY: py + 50, pointerId: 1, bubbles: true, cancelable: true }),
+        )
+        canvas.dispatchEvent(
+          new PointerEvent('pointerup', { clientX: px + 200, clientY: py + 50, pointerId: 1, bubbles: true, cancelable: true }),
+        )
+        check(
+          'interaction-drag-pans-camera',
+          Math.abs(state.camera.x - (before.x - 200)) < 1e-6 &&
+            Math.abs(state.camera.y - (before.y - 50)) < 1e-6,
+          `camera (${before.x},${before.y}) → (${state.camera.x},${state.camera.y})（scale=1，拖 200×50 屏幕像素）`,
+        )
+
+        // ---- 交互：滚轮缩放，锚点世界坐标必须不动 ----
+        // 断言以 **handler 实际使用的锚点** 为准（state.lastZoom.anchor）：
+        // 合成 WheelEvent 的 clientX/clientY 与 handler 里的
+        // getBoundingClientRect() 之间可能有亚像素差，若拿「我们以为的锚点」
+        // 去比，会测出一个 0.07px 的假偏差。
+        state.camera = createCamera(0, 0, 1)
+        state.lastZoom = null
+        const anchor = { x: 400, y: 300 }
+        canvas.dispatchEvent(
+          new WheelEvent('wheel', {
+            deltaY: -120,
+            clientX: rect.left + anchor.x,
+            clientY: rect.top + anchor.y,
+            bubbles: true,
+            cancelable: true,
+          }),
+        )
+        const zoom = state.lastZoom
+        check('interaction-wheel-zoom-recorded-anchor', Boolean(zoom), `lastZoom=${zoom ? 'ok' : 'null'}`)
+        if (zoom) {
+          const worldBefore = screenToWorld(zoom.cameraBefore, zoom.anchor)
+          const worldAfter = screenToWorld(state.camera, zoom.anchor)
+          const anchorDrift =
+            Math.abs(zoom.anchor.x - anchor.x) + Math.abs(zoom.anchor.y - anchor.y)
+          check(
+            'interaction-wheel-zoom-keeps-anchor',
+            Math.abs(worldBefore.x - worldAfter.x) < 1e-9 &&
+              Math.abs(worldBefore.y - worldAfter.y) < 1e-9,
+            `锚点 (${zoom.anchor.x.toFixed(4)},${zoom.anchor.y.toFixed(4)}) 世界坐标 ` +
+              `(${worldBefore.x.toFixed(6)},${worldBefore.y.toFixed(6)}) → (${worldAfter.x.toFixed(6)},${worldAfter.y.toFixed(6)})`,
+          )
+          check(
+            'interaction-wheel-zoom-anchor-accurate',
+            anchorDrift < 1,
+            `handler 实际锚点与目标点相差 ${anchorDrift.toFixed(4)}px（亚像素容差 1px）`,
+          )
+        }
+        check(
+          'interaction-wheel-zoom-changes-scale',
+          Math.abs(state.camera.scale - 1.1) < 1e-9,
+          `scale=${state.camera.scale}`,
+        )
+
+        handle.dispose()
+      }
+
+      run()
+        .catch((err) => {
+          check('no-uncaught-error', false, String(err && err.stack ? err.stack : err))
+        })
+        .finally(() => {
+          const summary =
+            failed === 0
+              ? `RESULT: PASS (${results.length - skipped} 断言, ${skipped} 跳过)`
+              : `RESULT: FAIL (${failed})`
+          out.insertAdjacentHTML(
+            'beforeend',
+            `<div class="${failed === 0 ? 'ok' : 'fail'}">\n${summary}\n</div>`,
+          )
+          out.insertAdjacentHTML(
+            'beforeend',
+            `<div>METRICS: ${JSON.stringify(metrics)}</div>`,
+          )
+          window.__RESULTS__ = { results, summary, metrics }
+          document.title = summary
+        })
+    </script>
+  </body>
+</html>

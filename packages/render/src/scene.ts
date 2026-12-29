@@ -53,8 +53,15 @@ export interface SceneElement {
 }
 
 export interface SceneStats {
-  /** doc 里活元素总数 */
-  total: number
+  /**
+   * doc 里活元素总数。
+   *
+   * ⚠️ 这是**惰性**的：按需计算，且有索引时走 `index.size`（O(1)）。
+   * 早期实现每帧无条件 `countLive(doc)` 全表遍历，1 万元素下这一项就占掉
+   * 大半帧时间（实测 11.9ms / 帧，见 tools/smoke/m2-perf-smoke.mjs），
+   * 而渲染逻辑本身根本不需要这个数——它是给调试面板看的统计值。
+   */
+  readonly total: number
   /** 本帧可见（通过视口剔除）的元素数 */
   visible: number
   /** 各 LOD 层级的可见元素数 */
@@ -110,8 +117,6 @@ export function buildScene(
     return style
   }
 
-  const total = countLive(doc)
-
   // 候选元素 id：走索引就只取视口内的；没有索引时全量遍历，**但仍要按包围盒剔除**
   // （退化的是「没有 R-Tree 的加速」，不是「不剔除」——否则可见集合会与索引路径不一致）。
   const cullBox: Box = {
@@ -120,28 +125,29 @@ export function buildScene(
     maxX: cullViewport.x + cullViewport.width,
     maxY: cullViewport.y + cullViewport.height,
   }
-  let candidates: { id: string; element: ReturnType<typeof readElement> }[]
+  let candidates: { id: string; ymap: Y.Map<unknown>; element: ReturnType<typeof readElement> }[]
   if (index) {
     candidates = index
       .search(viewportToRect(cullViewport))
-      .map((item) => ({ id: item.id, element: readElement(elementsMapRef.get(item.id) as Y.Map<unknown>) }))
+      .map((item) => {
+        const ymap = elementsMapRef.get(item.id) as Y.Map<unknown>
+        return { id: item.id, ymap, element: readElement(ymap) }
+      })
   } else {
     candidates = []
     for (const [id, ymap] of elementsMapRef.entries()) {
       const element = readElement(ymap)
       if (!element || element.deleted) continue
       if (!boxesIntersect(elementBounds(element), cullBox)) continue
-      candidates.push({ id, element })
+      candidates.push({ id, ymap, element })
     }
   }
 
   const elements: SceneElement[] = []
   const byLod: Record<LodTier, number> = { full: 0, simple: 0, outline: 0, point: 0 }
 
-  for (const { id, element } of candidates) {
+  for (const { id, ymap, element } of candidates) {
     if (!element) continue
-    const ymap = elementsMapRef.get(id)
-    if (!ymap) continue
     if (element.deleted) continue
 
     const rawText = ymap.get('text')
@@ -170,12 +176,23 @@ export function buildScene(
   // 绘制顺序 = z 升序（先画的在下）；同 z 按 id 保证稳定
   elements.sort((a, b) => (a.z - b.z) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
 
+  // total 惰性求值：有索引时索引里装的**就是**全部活元素（墓碑不进索引），
+  // 直接用 index.size，O(1)；没索引时退化为遍历计数（该路径本来就是 O(n)）。
+  let totalCache = -1
+
   return {
     camera,
     viewport,
     cullViewport,
     elements,
-    stats: { total, visible: elements.length, byLod },
+    stats: {
+      get total(): number {
+        if (totalCache < 0) totalCache = index ? index.size : countLive(doc)
+        return totalCache
+      },
+      visible: elements.length,
+      byLod,
+    },
   }
 }
 

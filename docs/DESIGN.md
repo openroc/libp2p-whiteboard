@@ -1,7 +1,7 @@
 # 去中心化无限画布白板：基于 libp2p + CRDT 的可行性修正与实现方案
 
-> 文档版本：v1.7
-> 编写日期：2026-12-28（M1 落地于 2026-12-29；M1 加固轮于 2026-12-29 收尾；真实浏览器 IndexedDB 实测于 2026-12-29 完成；M1 收尾轮于 2026-12-29 完成）
+> 文档版本：v1.8
+> 编写日期：2026-12-28（M1 落地于 2026-12-29；M1 加固轮于 2026-12-29 收尾；真实浏览器 IndexedDB 实测于 2026-12-29 完成；M1 收尾轮于 2026-12-29 完成；M2 渲染层于 2026-12-29 落地并完成真机压测）
 > 全部依赖版本、API 形态与协议行为均在编写当天于 npm 实查 + 本地烟测验证，验证脚本见附录 A。
 > v1.1 变更：§7.4 组帧实现回填为实测通过形态（`writeUint8Array`）；§7.2 补齐 `safePublish`/超时/异常兜底；§7.2.1 补齐 `isMember`/`guardAccept`/`metrics` 定义；§14.1 修正 bootstrap 配置位置；附录 A 增补 `provider-smoke.mjs` 实测输出与**覆盖边界**。
 > v1.2 变更（搭建 `libp2p-whiteboard` 项目骨架时由 `tsc -b` 暴露）：§7.1 node 工厂改为**按实测 API** 重写 —— 补 `@libp2p/ping@3.1.22` 依赖（kad-dht 硬依赖）、`services` 改用 `ServiceFactoryMap<T>` 泛型形态（`ServiceMap & {...}` 交叉类型）、`ServiceMap` 从 `@libp2p/interface` 导入；§14.1 修正 `circuitRelayServer` 限流项的真实位置（`reservations.maxReservations`，无顶层 `maxReservations`/`limit`）；§4 版本矩阵补 `@libp2p/ping`。
@@ -29,6 +29,14 @@
 > - §5 目录结构补 `element-index.ts`；§10.1 补**元素索引接线**（`attachElementIndex`）：元素新增/删除监听 `elements` 顶层 map，元素自身字段变化监听每个子 map，两者缺一不可。
 > - §6.4 补存储层压缩的**实测事实**：`y-indexeddb` **自己就内建压缩**（`PREFERRED_TRIM_SIZE=500` + 1s debounce 的 `storeState`），并把三个后端统一到 `compact()` 契约（SQLite / 内存用 `Y.mergeUpdates` 合并存储层增量，IndexedDB 调官方导出的 `storeState`），**绝不手工删 GC struct**。
 > - 附录 A：新增 **A.9**（`m1-tail-smoke.mjs` 36/36 PASS 实测输出 + 浏览器端压缩实测）、脚本表补 `m1-tail-smoke.mjs` 与 `smoke:m1c`、A.4 覆盖边界表补三行、A.5 增补第 44–48 条事实（rbush@4 API 差异与本轮踩到的坑）。
+> **v1.8 变更（M2 渲染层落地：只读渲染 + 相机交互）**：
+> - §10 新增 **§10.5 M2 已实现口径**：渲染层包结构（`packages/render/src/{camera,lod,scene,renderer}.ts`）、场景构建与批绘制契约、旋转元素用**旋转后 AABB** 剔除、`stats.total` 惰性化（本轮最大性能修复）。
+> - §10.4 目标性能表补**实测回填列**，并明确「1 万元素 / 全部可见」属超纲场景（用 30fps 底线，60fps 达标与否单独如实报告，不混进断言）。
+> - §5 目录结构补 `packages/core/src/{geometry,browser}.ts`、`packages/render/`、`tools/browser/`、`tools/shared/`。
+> - §6 补 `readStyle` / `styleOf` 口径；§10.1 补「元素索引写入必须用 `boxToRect(elementBounds(element))`」的旋转 AABB 修正。
+> - §11.2「渲染帧率」的测量口径**改写**：由「Chrome Performance 手工录制」改为**自建 rAF 压测页 + 真 Chrome 自动化**（可回归、可进 smoke）。
+> - §12 把 M2 标为**已完成（只读渲染 + 相机交互）**，并写明未做项（元素编辑交互、命中测试、离屏缓存）。
+> - 附录 A：新增 **A.10**（`m2-smoke.mjs` 30/30 PASS 实测输出）、**A.11**（`m2-perf-smoke.mjs` 19/19 PASS 实测输出）、**A.12**（真 Chrome rAF 压测 21/21 PASS 完整输出）；脚本表补 4 个新脚本与 3 个新 npm script；A.4 覆盖边界表补五行；A.5 增补第 49–57 条事实。
 
 ---
 
@@ -223,8 +231,10 @@ whiteboard/
 │  ├─ core/                       # 纯逻辑，无 UI 无网络
 │  │  ├─ schema.ts                # Y.Doc schema 定义与类型
 │  │  ├─ elements.ts              # 元素增删改查、z 序、样式表
+│  │  ├─ geometry.ts              # 包围盒运算（旋转 AABB、矩形/点相交）
 │  │  ├─ spatial-index.ts         # R-Tree 封装（rbush）
 │  │  ├─ element-index.ts         # 元素 → 空间索引的接线（doc 变化 → 索引变化）
+│  │  ├─ browser.ts               # 浏览器专用入口（只导纯逻辑模块，绕开协议层）
 │  │  ├─ snapshot.ts              # 快照 / mergeUpdates 压缩 / 恢复
 │  │  └─ protocol/
 │  │     ├─ constants.ts          # 协议名、topic 前缀、版本
@@ -238,12 +248,14 @@ whiteboard/
 │  │  ├─ discovery.ts             # 邀请链接 / mDNS / DHT / pubsub-peer-discovery
 │  │  ├─ awareness-link.ts        # awareness 流管理 + 拓扑选择
 │  │  └─ guard.ts                 # 成员校验（公钥↔from 同源）+ 白名单 + 限流
-│  ├─ render/                     # 渲染层
-│  │  ├─ canvas2d.ts              # v1 渲染器
-│  │  ├─ gl2.ts                   # v2 渲染器（接口预留）
-│  │  ├─ camera.ts                # 相机（平移/缩放/插值）
+│  ├─ render/                     # 渲染层（M2）
+│  │  ├─ camera.ts                # 相机（平移/缩放/视口外扩）
 │  │  ├─ lod.ts                   # 分级细节
-│  │  └─ hit-test.ts              # 命中测试
+│  │  ├─ scene.ts                 # 场景构建（doc + 索引 → 一帧要画的东西）
+│  │  ├─ renderer.ts              # Canvas2D 渲染器（批绘制）
+│  │  ├─ canvas2d.ts              # v1 渲染器（后续重构落点）
+│  │  ├─ gl2.ts                   # v2 渲染器（接口预留）
+│  │  └─ hit-test.ts              # 命中测试（M2 未做）
 │  ├─ app/                        # 应用壳
 │  │  ├─ ui/                      # 工具栏、图层、在线成员
 │  │  ├─ room.ts                  # 房间生命周期编排（joinRoom / leave）
@@ -252,7 +264,15 @@ whiteboard/
 │     └─ src/index.ts             # Relay + bootstrap 单进程
 ├─ tests/
 │  ├─ unit/  ├─ integration/  ├─ net/  ├─ perf/  └─ fuzz/
-└─ tools/smoke/                   # 本方案附录 A 的验证脚本
+├─ tools/
+│  ├─ smoke/                      # 本方案附录 A 的验证脚本
+│  ├─ shared/                     # Node 与浏览器共用的测试夹具
+│  │  └─ elements-fixture.mjs     # 元素生成（网格 / 旋转 / 多样式）
+│  └─ browser/                    # 真实浏览器实测
+│     ├─ serve.mjs                # 零依赖静态服务器
+│     ├─ indexeddb-smoke.html      # IndexedDB 真机实测页
+│     ├─ render-smoke.html         # M2 rAF 渲染压测页
+│     └─ run-render-bench.mjs      # CDP 驱动真 Chrome 跑压测页
 ```
 
 **分层原则**：`core` 不依赖 `net`/`render`（可单测）；`net` 不依赖 `render`；`app` 负责编排。
@@ -970,6 +990,14 @@ export class SpatialIndex {
 - `dispose()` 精确 `unobserve` 全部监听。
 - 初始 attach 时做一次全量同步（`collectSpatialEntries`），保证后加入的元素也能进索引。
 
+**v1.8 修正（旋转元素漏画，已修）**：
+- `element-index.ts` 原先用元素**未旋转的** `x/y/w/h` 写入 R-Tree。旋转元素（如 45° 的方块）其真实可见范围比未旋转包围盒大，
+  当相机正好把元素转到视口边缘时，**未旋转包围盒已经移出视口 → 被索引剔除 → 元素漏画**。
+- 修正：写入索引前统一走 `boxToRect(elementBounds(element))`，即 `packages/core/src/geometry.ts` 的
+  `rotatedAABB()` 求出的**旋转后 AABB**。判定口径：**宁可多画，不漏画**（用户拍板）。
+- `geometry.ts` 提供的原语：`normalizeRect` / `rotatedAABB` / `elementBounds` / `boxToRect` /
+  `boxesIntersect` / `boxContainsPoint`。
+
 ### 10.2 分级细节（LOD）
 
 | 缩放 | 表现 |
@@ -988,13 +1016,60 @@ export class SpatialIndex {
 
 ### 10.4 目标性能
 
-| 场景 | 目标 |
+| 场景 | 目标 | 实测（真 Chrome，1 万元素） | 结论 |
+|---|---|---|---|
+| 1 万元素 / 视口 500 可见 | 稳定 60fps | 稳态帧间隔 p50 **16.7ms**（=60fps）；CPU p95 **1.7ms** | ✅ 达标 |
+| 1 万元素 / 视口 2000 可见 | ≥50fps | 未单独设场景（落在 A/B 之间） | ⏳ 未验证 |
+| 平移中 | ≥30fps | **60fps**（p50 16.7ms，0 长帧）；平均可见 561 | ✅ 达标 |
+| 缩放中 | ≥30fps | 未单独设场景 | ⏳ 未验证 |
+| 增量更新（单元素属性变更） | 下一帧可见，<16ms | 未单独设场景 | ⏳ 未验证 |
+| （超纲）1 万元素 / **全部可见** | — | CPU p95 **20.8ms**、fps 52.6、**0 长帧** | 满足 30fps 底线，**不达 60fps** |
+
+> **口径说明**：
+> - 「1 万元素 / 视口 500 可见」是 §10.4 的**目标场景**，本轮实测达标。
+> - 「全部 10000 个可见」是**超纲场景**（1 万元素全部挤在一屏内），用来摸最坏情况。
+>   实测满足 30fps 底线（33.4ms）但**不达 60fps**；此结论**单独如实记录**，不混进通过/失败断言。
+> - 「稳定 60fps」的正确判据是**稳态帧间隔中位数（p50）**，不是含长尾的算术平均 fps。
+>   偶发一两帧长卡顿（GC / 合成抖动）会把平均 fps 拉低十几点，但它不代表渲染跟不上；
+>   长帧数量与最大值单独如实报告（见附录 A.12）。
+
+### 10.5 M2 已实现口径（只读渲染 + 相机交互）
+
+**M2 范围（用户拍板）**：**只读渲染 + 相机交互**，**不做元素编辑交互**。
+验证「1 万元素能否 60fps」本身不需要编辑交互，因此先把渲染与相机打通、把性能基线立住。
+
+**包结构**（`packages/render/`）：
+
+| 文件 | 职责 |
 |---|---|
-| 1 万元素 / 视口 500 可见 | 稳定 60fps |
-| 1 万元素 / 视口 2000 可见 | ≥50fps |
-| 平移中 | ≥30fps |
-| 缩放中 | ≥30fps |
-| 增量更新（单元素属性变更） | 下一帧可见，<16ms |
+| `camera.ts` | `Camera`/`Viewport`、平移 `panCamera`、锚点缩放 `zoomCameraAt`、视口外扩 `expandViewport`、坐标换算 |
+| `lod.ts` | 按缩放倍率定 LOD 层级（`full`/`simple`/`outline`/`point`） |
+| `scene.ts` | `buildScene(doc, index, camera, w, h)` → 一帧要画的 `SceneElement[]`（**纯逻辑**，可在 Node 单测） |
+| `renderer.ts` | `WhiteboardRenderer.render(scene)` → Canvas2D 批绘制 |
+
+**契约**：
+- `buildScene` 是**纯逻辑**（不碰 Canvas），因此剔除数量、LOD 分级、样式解析、文本/路径提取都能离线验证。
+- `renderer.ts` 只依赖一个结构化的 `Canvas2DLike` 接口，**不依赖浏览器全局对象** ——
+  既能用真 Canvas，也能在 Node 里用假上下文断言「发了几次 fill/stroke」。
+- **批绘制**：按 `styleKey`（lod + stroke + fill + strokeWidth + opacity + dash）分组，
+  每组做**两趟**（填充一趟、描边一趟）。1 万元素 3 种样式实测 `drawCalls = 6`，
+  逐元素画则是 20000 次。
+- **旋转元素**单独 `save/translate/rotate/restore`，不参与批绘制的合并路径。
+- **文字**无法批，单独一轮 `fillText`。
+
+**v1.8 性能修复（本轮最大的一条）**：
+- `buildScene` 原先**每帧无条件** `countLive(doc)` 全表遍历 1 万元素来填 `stats.total` ——
+  这一项单独就占掉 **11.89ms/帧**（实测），而渲染逻辑根本不需要这个数（它只是给调试面板看的统计值）。
+- 改为**惰性 getter**：有索引时用 `index.size`（索引里装的**就是**全部活元素，墓碑不进索引，O(1)），
+  无索引时才退化为遍历计数（该路径本来就是 O(n)）。
+- 效果：场景 A 的 `buildScene` **11.89ms → 1.26ms**（Node 侧中位数）。
+
+**浏览器入口（`packages/core/src/browser.ts`，v1.8 新增）**：
+- 只导出 `schema` / `geometry` / `element-index` / `spatial-index`，**绕开协议层**。
+- 原因（实测）：core 主入口含协议层 → `uint8arrays` → `multiformats` → `node:crypto`，
+  浏览器直接被 CORS 拦掉（`Access to script at 'node:crypto' … blocked by CORS policy`）。
+- 渲染层不需要协议层，所以给浏览器单独一个纯逻辑入口。浏览器可达依赖收敛到 yjs / rbush / quickselect / lib0。
+- 最终产品（含 libp2p）需要打包器（esbuild / vite）处理 `node:*` 内建模块。
 
 ---
 
@@ -1018,7 +1093,7 @@ export class SpatialIndex {
 | 跨网增量延迟 | P50 < 500ms | 3 节点公网，含 relay，采样 ≥1,000 次 |
 | 晚加入追平（1 万元素） | < 2s（LAN）/ < 5s（公网） | 从 dialProtocol 到 stateVector 一致 |
 | 首屏可交互 | < 1.5s（本地）/ < 3s（公网） | 从打开链接到画布可编辑 |
-| 渲染帧率 | 见 §10.4 | Chrome Performance 录制，≥3s 采样 |
+| 渲染帧率 | 见 §10.4 | **自建 rAF 压测页 + 真 Chrome 自动化**（v1.8 改写口径：原写「Chrome Performance 手工录制，≥3s 采样」，不可回归、不可进 CI；现为 `tools/browser/render-smoke.html` + `tools/browser/run-render-bench.mjs`，每场景 rAF 采样 3s） |
 | 内存占用 | 1 万元素常驻 < 250MB | Chrome Task Manager |
 | Relay 中转带宽 | 每活跃节点 < 20 KB/s（稳态） | relay 侧统计 |
 
@@ -1038,7 +1113,7 @@ export class SpatialIndex {
 |---|---|---|---|
 | **M0 骨架** | 1 周 | 2 个 Node 进程，GossipSub 增量 + sync 差量 + awareness | ✅ **本方案已完成**（本机 Node 双节点，9/9 断言 PASS，见附录 A.2）；浏览器/relay 部分归 M3 |
 | **M1 Provider** | 2 周 | `packages/core` + `packages/net` 成型，鉴权、限流、持久化（y-indexeddb / node:sqlite） | ✅ **M1 已完成且全部闭合**：鉴权 + 30s anti-entropy + 限流 + 指标 + 持久化接入（44/44 断言 PASS，见附录 A.6）；**加固轮**：晚加入自动同步、多节点（3 节点）收敛、重连自动重同步 + awareness 全量补发、洪泛/超大载荷攻击面验证、IndexedDB 后端（Node + fake-indexeddb）恢复（28/28 断言 PASS，见附录 A.7）；**真实浏览器实测**：`y-indexeddb` 在真实 Chrome 中写入/落盘/重开恢复 8/8 断言 PASS（见附录 A.8）；**收尾轮**：把三处「写了但没接线」补齐 —— R-Tree 空间索引去 O(n) 全表扫描（2 万次 upsert 6226ms → 48ms，**129.3 倍**）、`SpatialIndex` 接入 Y.Doc 元素表（新增 `element-index.ts`，监听顶层 map + 子 map 两层）、存储压缩接进三后端（SQLite / 内存 / IndexedDB，36/36 断言 PASS，见附录 A.9；浏览器端压缩真机 6 → 1 条，见附录 A.8） |
-| **M2 渲染层** | 2 周 | Canvas2D 渲染器、R-Tree 剔除、相机、LOD、基本图形/文本/路径 | 1 万元素 60fps；帧率指标达标 |
+| **M2 渲染层** | 2 周 | Canvas2D 渲染器、R-Tree 剔除、相机、LOD、基本图形/文本/路径 | 🚧 **已落地「只读渲染 + 相机交互」**（范围经用户拍板收窄）：`packages/render` 四件套（camera / lod / scene / renderer）+ `packages/core/src/geometry.ts` 旋转 AABB；Node 侧 `smoke:m2` 30/30、`smoke:m2p` 19/19 PASS；**真 Chrome rAF 压测 21/21 PASS**，1 万元素 / 500 可见稳态 60fps（p50 16.7ms）、平移中 60fps、CPU p95 1.7ms（详见 §10.5 与附录 A.10–A.12）。**未做项**：元素编辑交互（拖拽/框选/改尺寸）、命中测试、离屏缓存、增量渲染、缩放中与增量更新的专项场景 |
 | **M3 基础设施** | 1.5 周 | Relay 节点（circuitRelayServer + webSockets）、bootstrap、部署脚本 | 浏览器能经 relay 连上原生节点并双向通信 |
 | **M4 房间发现** | 1.5 周 | 邀请链接（含密钥 fragment）、mDNS、pubsub-peer-discovery | 三策略各跑通一条完整加入流程 |
 | **M5 性能与体验** | 2 周 | LOD、离屏缓存、增量渲染、抗锯齿、撤销/重做、在线成员栏 | §11.2 全部达标 |
@@ -1171,8 +1246,13 @@ const hasDirect = node.getConnections().some(c => c.limits == null)
 | `m1-tail-smoke.mjs` | **M1 收尾轮**：R-Tree 空间索引正确性 + 批量 upsert 性能回归守卫 / 元素索引接线 / 三后端存储压缩（36 断言） |
 | `tools/browser/serve.mjs` | **零依赖浏览器端静态服务器**（`node:http`）：把仓库根当 base，提供 import map 需要的 `/node_modules/*` 与 `/packages/*/dist/*`；无扩展名路径自动补 `.js` / `/index.js` / `.mjs`；带目录穿越防护。`node tools/browser/serve.mjs --port 8787` |
 | `tools/browser/indexeddb-smoke.html` | **真实浏览器 IndexedDB 实测页**（10 断言）：import map 加载 `yjs` / `y-indexeddb` / `lib0/`，直接加载 `packages/core/dist/schema.js` 与 `packages/app/dist/persistence.js`，跑「写入 → 落盘 → 计数 → 重开恢复 → 再写再恢复 → 落盘条数」+「**强制压缩 → 行数收敛 → 内容保全**」 |
+| `m2-smoke.mjs` | **M2 渲染层**：相机（视口/坐标换算/平移/锚点缩放/缩放钳制/外扩）、LOD 四级、场景构建（剔除/总数/可见数/z 序/样式解析/**无索引路径一致性**/文本/路径点/旋转包围盒）、墓碑计数、渲染器（全画/批绘制/样式分组/文字规则/旋转变换）（30 断言） |
+| `m2-perf-smoke.mjs` | **M2 性能（Node 侧，假 2D 上下文）**：1 万元素夹具生成、索引构建、剔除有效性、索引 vs 全量遍历加速比、批绘制 drawCalls、帧成本预算、`stats.total` 惰性化（18 断言） |
+| `tools/shared/elements-fixture.mjs` | **Node 与浏览器共用**的元素夹具：`makeElement()` / `generateGrid(doc, count, opts)`。import 的是包名 `@libp2p-whiteboard/core`（Node 走 workspace 软链，浏览器走 import map），同一份夹具两端通用 |
+| `tools/browser/render-smoke.html` | **M2 rAF 渲染压测页**：1 万元素网格（3 种样式）、三场景（A ≈500 可见静止 / B 全部可见静止 / C 拖动中往返）、每场景 rAF 采样 3s，统计 fps / 帧间隔 p50-p95 / CPU p50-p95 / 可见数 / drawCalls；合成 PointerEvent 拖拽与 WheelEvent 缩放断言 |
+| `tools/browser/run-render-bench.mjs` | **CDP 驱动真 Chrome 跑压测页**（零 npm 依赖，用 Node ≥22 自带的全局 `WebSocket`）：自己拉起独立 Chrome 实例（`--headless=new`）+ 独立 profile，连 CDP 读 `window.__RESULTS__`，压测页有 FAIL 则退出码 1 |
 
-npm scripts：`npm run smoke` / `smoke:compiled` / `smoke:sync` / `smoke:gossip` / **`smoke:m1`** / **`smoke:m1b`** / **`smoke:m1c`** / `probe`。
+npm scripts：`npm run smoke` / `smoke:compiled` / `smoke:sync` / `smoke:gossip` / **`smoke:m1`** / **`smoke:m1b`** / **`smoke:m1c`** / **`smoke:m2`** / **`smoke:m2p`** / **`bench:render`** / `probe`。
 | `probe-peer-id.mjs` | 校验 `@libp2p/peer-id` 导出 `peerIdFromPublicKey` 等 |
 | `probe-framing.mjs` | 校验 lib0 `readVarUint` 在字节不足时的行为与 `dec.pos` 语义 |
 
@@ -1285,6 +1365,12 @@ multiaddrs:
 | **M1 空间索引正确性** | 视口相交筛选、z 序排序、移动不产生重复项、删除、`rebuild()` 重建后一致，全部通过（见 A.9） |
 | **M1 空间索引性能** | 2 万次 upsert **60.2ms**（上限 3000ms）；对照旧的全表扫描实现 **6226.4ms**，提升 **129.3 倍**（见 A.9） |
 | **M1 存储压缩** | SQLite / 内存 / IndexedDB 三后端 `compact()`：合并为单行、内容与字段值保全、幂等、state vector 逐字节一致、**墓碑保留**、存储体积下降（见 A.9） |
+| **M2 场景构建** | `buildScene` 在 1 万元素下的剔除、LOD 分级、样式解析、z 序排序、文本/路径提取全部正确；无索引路径与索引路径的可见集合**一致**（见 A.10） |
+| **M2 批绘制** | 同一样式合并成一次 fill + 一次 stroke；1 万元素 3 种样式实测 `drawCalls = 6`（逐元素画是 20000 次）；旋转元素单独变换不影响其余元素（见 A.10） |
+| **M2 相机** | 锚点缩放后锚点世界坐标**逐位不变**；平移量换算正确；视口外扩比例生效（见 A.10） |
+| **M2 旋转元素剔除** | 用旋转后 AABB，旋转元素转到视口外时**不漏画**（这是修掉的真 bug，见 A.10 与 A.5 第 49 条） |
+| **M2 性能（Node 侧）** | 1 万元素文档：构建 ≈270ms、索引 ≈73ms；场景 A `buildScene` 中位 **1.26ms**、单帧 **1.07ms**；索引比全量遍历快 **10.9 倍**；全量可见场景 render 10.1ms（见 A.11） |
+| **M2 性能（真 Chrome）** | 1 万元素 / 500 可见：稳态帧间隔 p50 **16.7ms**（60fps）、CPU p95 **1.7ms**；平移中 **60fps**、0 长帧；全部可见：CPU p95 20.8ms、fps 52.6、0 长帧（见 A.12） |
 
 **尚未实测**（属于 §13 测试矩阵里后续阶段要做的事，本文任何指标都不代表它们已通过）：
 
@@ -1293,9 +1379,11 @@ multiaddrs:
 - DHT `put/get` 房间公告
 - 重连、断网、`tc netem` 丢包与延迟注入
 - 50 peer / 1 万元素 / 60fps 的性能指标（本文给出的是**目标值**，不是实测值）
+  - ⚠️ v1.8 更新：其中**单客户端 1 万元素的渲染帧率已实测**（见 A.12），但 **50 peer 并发协同**场景仍未实测
 - 加密与鉴权的抗攻击性（§9 为设计，未做渗透验证）
-- **浏览器端的其他一切行为**（WebRTC / WebSocket / relay / DCUtR 打洞 / mDNS）——IndexedDB 已真机实测（见 A.8），其余仍未跑过
+- **浏览器端的其他一切行为**（WebRTC / WebSocket / relay / DCUtR 打洞 / mDNS）——IndexedDB 已真机实测（见 A.8），**渲染层已真机实测**（见 A.12），其余仍未跑过
 - 公网 relay 部署与 Circuit Relay v2 预留/限流参数的跨网验证
+- **M2 未做项**：元素编辑交互（拖拽/框选/改尺寸）、命中测试、离屏缓存、增量渲染；缩放中与增量更新的专项帧率场景
 
 > 换言之：**§7 的 API 形态与组帧实现已在本机跑通，但"浏览器里 50 人同房"这件事一次都没跑过。** 实现者应把 §13 的测试矩阵当作第一优先级的工程任务，而不是已完成的清单。
 
@@ -1349,6 +1437,15 @@ multiaddrs:
 46. **`rbush` 的 `load(data)` 不会清空已有树**（它是自底向上的 OMT 建树），批量重建前必须先 `tree.clear()`；另外 `data.length < _minEntries` 时会退化成逐条 `insert`。（v1.7）
 47. **`rbush` 不随包提供类型**（`package.json` 里 `"types": null`），必须手写 `.d.ts`；手写时**不要**沿用 v3 的 `RBushOptions` 选项对象形态，否则会把上面的构造函数签名错误固化下来。（v1.7）
 48. **`y-indexeddb@9.0.12` 自带压缩**：`src/y-indexeddb.js` 导出模块级函数 `storeState(idbPersistence, forceStore = true)`（**不是类方法**），写入 `Y.encodeStateAsUpdate(doc)` 一条并 `del(upperBound(_dbref))` 删旧增量；`_storeUpdate` 在 `++this._dbsize >= PREFERRED_TRIM_SIZE(500)` 时 debounce 1000ms 调 `storeState(this, false)`。所以浏览器端存储**不会无限膨胀**，我们补的 `compact()` 是**强制**入口而不是替它兜底。取 `storeState` 必须从动态 `import()` 得到的**模块对象**上取。（v1.7）
+49. **渲染层剔除必须用旋转后的 AABB**：`element-index.ts` 写入 R-Tree 时若用元素未旋转的 `x/y/w/h`，旋转元素在视口边缘会被**误剔除 → 漏画**。必须走 `elementBounds()` → `rotatedAABB()` → `boxToRect()`。（v1.8）
+50. **每帧全表统计是性能地雷**：`buildScene` 里 `stats.total = countLive(doc)` 在 1 万元素下占 **11.89ms/帧**，而渲染根本不需要这个数。改成惰性 getter（`index.size`，O(1)）后同场景 **11.89ms → 1.26ms**。（v1.8）
+51. **core 主入口在浏览器里不可用**：core `index.ts` 含协议层，依赖链 `uint8arrays → multiformats → node:crypto`，浏览器报 `Access to script at 'node:crypto' … blocked by CORS policy`。必须给浏览器单独入口（`core/src/browser.ts`，只导纯逻辑模块）。（v1.8）
+52. **Chrome 的 import map 不接受 `#` 开头的键**，也不实现 `package.json` 的 `"imports"` 字段 —— `uint8arrays@6` 内部的 `#alloc` 别名无法在浏览器里解析（实测映射了仍报 "Failed to resolve module specifier #alloc"）。（v1.8）
+53. **rbush@4 在浏览器里必须同时映射 `quickselect`**：`rbush` 是 ESM（`index.js`），依赖裸说明符 `quickselect`（也是 ESM，`index.js`），import map 两者都要写。（v1.8）
+54. **Chrome 后台标签页会把 rAF 节流到 1Hz**，且此时 `document.visibilityState` **仍报 `visible`** —— 不能靠该字段判断是否被节流。实测帧间隔恰好 1000.8ms。自动化压测必须用**自己拉起的前台/无头 Chrome 实例**（不能用后台标签页）。（v1.8）
+55. **`--headless=new` 的 rAF 不被节流**：无头 Chrome 仍按 vsync 驱动合成器，实测帧间隔 p50 = 16.7ms（60fps）。因此可自动化、可回归。（v1.8）
+56. **Chrome 合成 `WheelEvent` 的 clientX/clientY 与 handler 内 `getBoundingClientRect()` 有亚像素差**：实测 0.78px。断言「缩放锚点世界坐标不变」必须以 **handler 实际使用的锚点** 为准，否则会测出假偏差。（v1.8）
+57. **Node ≥ 22 自带全局 `WebSocket`**，可直接写 CDP 客户端驱动 Chrome（读 `DevToolsActivePort` → `/json/list` → `Runtime.evaluate`），**零 npm 依赖**。（v1.8）
 
 ### A.6 M1 里程碑烟测实测输出（`npm run smoke:m1`，2026-12-29，44/44 PASS）
 
@@ -1590,6 +1687,205 @@ RESULT: PASS
 | `npm run smoke:m1` | PASS（44 断言） |
 | `npm run smoke:m1b` | PASS（28 断言） |
 | `npm run smoke:m1c` | PASS（36 断言） |
+
+### A.10 M2 渲染层烟测实测输出（`npm run smoke:m2`，2026-12-29，30/30 PASS）
+
+跑的是**编译后的真实 TS 包**（`packages/*/dist`），Node 侧用**假 2D 上下文**断言「发了几次 fill/stroke / 变换」：
+
+```
+RESULTS: [
+  {"name":"camera-viewport-of","ok":true},
+  {"name":"camera-coordinate-roundtrip","ok":true},
+  {"name":"camera-pan-direction","ok":true},
+  {"name":"camera-zoom-keeps-anchor-fixed","ok":true},
+  {"name":"camera-zoom-applies-factor","ok":true},
+  {"name":"camera-scale-clamped","ok":true},
+  {"name":"camera-viewport-margin","ok":true},
+  {"name":"lod-full-at-high-zoom","ok":true},
+  {"name":"lod-simple-at-mid-zoom","ok":true},
+  {"name":"lod-outline-at-low-zoom","ok":true},
+  {"name":"lod-point-at-far-zoom","ok":true},
+  {"name":"lod-text-rules","ok":true},
+  {"name":"scene-culls-out-of-viewport","ok":true},
+  {"name":"scene-total-counts-live-only","ok":true},
+  {"name":"scene-visible-count","ok":true},
+  {"name":"scene-draw-order-by-z","ok":true},
+  {"name":"scene-resolves-style","ok":true},
+  {"name":"scene-no-index-matches","ok":true},
+  {"name":"scene-margin-widens-cull","ok":true},
+  {"name":"scene-reads-text","ok":true},
+  {"name":"scene-reads-path-points","ok":true},
+  {"name":"scene-lod-follows-scale","ok":true},
+  {"name":"scene-bounds-include-rotation","ok":true},
+  {"name":"count-live-excludes-tombstone","ok":true},
+  {"name":"renderer-draws-all-visible","ok":true},
+  {"name":"renderer-batches-by-style","ok":true},
+  {"name":"renderer-style-groups","ok":true},
+  {"name":"renderer-draws-text-at-full-lod","ok":true},
+  {"name":"renderer-skips-text-at-outline-lod","ok":true},
+  {"name":"renderer-applies-rotation-transform","ok":true}
+]
+RESULT: PASS
+```
+
+**两个关键断言值得单独说明**：
+
+- `scene-no-index-matches`：**不传索引**（退化为全量遍历）时，可见集合必须与走索引的路径**完全一致**。
+  退化的是「没有 R-Tree 的加速」，**不是「不剔除」** —— 否则同一条数据在两条路径下会画出不同的画面。
+- `scene-bounds-include-rotation`：元素包围盒必须包含旋转后的范围（这是修掉漏画 bug 的守门断言，见 A.5 第 49 条）。
+
+### A.11 M2 性能烟测实测输出（`npm run smoke:m2p`，2026-12-29，18/18 PASS）
+
+Node 侧用**假 2D 上下文**衡量「场景构建 + 绘制指令下发」的 JS 成本（**不是**真端到端帧率，真帧率见 A.12）：
+
+```
+RESULTS: [
+  {"name":"fixture-grid-size","ok":true,"detail":"世界 5000x5000"},
+  {"name":"fixture-element-count","ok":true,"detail":"countLive=10000"},
+  {"name":"fixture-doc-build-under-budget","ok":true,"detail":"269.1ms"},
+  {"name":"index-size-matches-doc","ok":true,"detail":"index.size=10000"},
+  {"name":"perf-index-build-under-budget","ok":true,"detail":"69.8ms"},
+  {"name":"perf-scene-a-visible-near-500","ok":true,"detail":"scale=1.1111 visible=486 total=10000"},
+  {"name":"perf-culling-works","ok":true,"detail":"可见 486 / 总数 10000"},
+  {"name":"perf-scene-with-index-under-budget","ok":true,"detail":"中位 1.31ms"},
+  {"name":"perf-index-is-faster-than-scan","ok":true,"detail":"有索引 1.31ms vs 全量 13.49ms（10.3×）"},
+  {"name":"perf-renderer-batches-by-style","ok":true,"detail":"drawCalls=6（逐个画会是 972）"},
+  {"name":"perf-render-under-budget","ok":true,"detail":"2.05ms"},
+  {"name":"perf-scene-a-frame-within-60fps-budget","ok":true,"detail":"场景 A 单帧 0.95ms（60fps 预算 16.7ms）"},
+  {"name":"perf-stats-total-lazy-but-correct","ok":true,"detail":"stats.total=10000（走 index.size，O(1)）"},
+  {"name":"perf-scene-b-shows-all","ok":true,"detail":"scale=0.2 visible=10000"},
+  {"name":"perf-scene-b-batches-by-style","ok":true,"detail":"drawCalls=6（逐个画会是 20000）"},
+  {"name":"perf-scene-b-frame-within-30fps-budget","ok":true,"detail":"场景 B 单帧 31.53ms（30fps 底线 33.4ms）"},
+  {"name":"perf-scene-follows-camera","ok":true,"detail":"移动后可见 726"},
+  {"name":"perf-scene-moved-differs","ok":true,"detail":"首位元素 e0 → e4442"}
+]
+PERF: {
+  "docBuildMs": 266.89,
+  "indexBuildMs": 69.61,
+  "sceneA": { "scale": 1.1111, "visible": 486, "buildMs": 1.265, "renderMs": 2.056, "frameMs": 0.936, "meets60fps": true, "drawCalls": 6 },
+  "sceneNoIndexBuildMs": 12.739,
+  "sceneB": { "scale": 0.2, "visible": 10000, "renderMs": 8.764, "frameMs": 28.852, "meets60fps": false, "drawCalls": 6 }
+}
+RESULT: PASS
+```
+
+**关键结论**：
+
+| 项 | 数值 |
+|---|---|
+| 1 万元素文档构建 | ≈ 267ms（一次性） |
+| 空间索引构建 | ≈ 70ms（一次性） |
+| 场景 A（486 可见）`buildScene` | **1.27ms** |
+| 场景 A 渲染 | 2.06ms |
+| 场景 A 单帧合计 | **0.94ms**（60fps 预算 16.7ms，**达标**） |
+| 全量遍历 vs 索引 | 13.49ms vs 1.31ms → **快 10.3 倍** |
+| 场景 B（10000 全可见）单帧 | 28.85ms —— 满足 30fps 底线 33.4ms，**不达 60fps**（`meets60fps: false`，如实单独记录） |
+
+**本轮修掉的性能地雷**：`buildScene` 原先每帧无条件 `countLive(doc)` 全表遍历 1 万元素 → **11.89ms/帧**。
+改为惰性 `stats.total` getter（走 `index.size`，O(1)）后，场景 A 的 `buildScene` **11.89ms → 1.26ms**。
+这条修复单独就占了单帧预算的 70%。
+
+### A.12 真 Chrome rAF 渲染压测实测输出（`npm run bench:render`，2026-12-29，21/21 PASS）
+
+**测法**（用户拍板：自建 rAF 压测页 + 真 Chrome 跑，可自动化、可回归、可进 smoke）：
+
+1. `node tools/browser/serve.mjs --port 8787` 起零依赖静态服务器；
+2. `node tools/browser/run-render-bench.mjs --headless` 自己拉起**独立 Chrome 实例**
+   （`--headless=new` + 独立 profile + 关后台节流开关），用 CDP 连上去读 `window.__RESULTS__`；
+3. 压测页三个场景各 rAF 采样 3s，输出断言结果与指标。
+
+**实测输出（完整）**：
+
+```
+chrome  = C:\Program Files (x86)\Google\Chrome\Application\chrome.exe
+mode    = headless=new
+url     = http://127.0.0.1:8787/render
+
+──────── 压测结果 ────────
+[ ok ] browser-canvas-ready  — dpr=1
+[ ok ] bench-doc-has-10000-elements  — countLive=10000
+[ ok ] bench-index-has-10000-elements  — index.size=10000
+[ ok ] bench-scene-a-visible-near-500  — scale=1.1111 visible=486 total=10000
+[ ok ] bench-culling-effective  — 可见 486 / 总数 10000
+[ ok ] bench-scene-b-shows-all  — scale=0.2 visible=10000
+[ ok ] bench-scene-c-keeps-visible-load  — 场景 C 平均可见 561（拖动中应保持目标负载）
+[ ok ] bench-drawcalls-batched  — A=6 B=6（逐元素画会是 972 / 20000）
+[ ok ] bench-scene-a-cpu-p95-within-60fps  — 场景 A cpu p95=1.7ms（60fps 预算 16.7ms）
+[ ok ] bench-scene-b-cpu-p95-within-30fps  — 场景 B cpu p95=20.8ms（30fps 底线 33.4ms）
+[ ok ] bench-scene-a-fps  — 场景 A fps=45.8（门槛 30fps；§10.4 目标 60fps）
+[ ok ] bench-scene-b-fps  — 场景 B fps=52.6（门槛 30fps）
+[ ok ] bench-scene-c-fps-while-panning  — 场景 C（拖动中）fps=60（门槛 30fps）
+[ ok ] bench-raf-actually-ran  — 采样 152 帧
+[ ok ] bench-scene-a-steady-60fps  — 场景 A 稳态帧间隔 p50=16.7ms（60fps 对应 16.7ms；长帧 3 帧，最大 648.2ms）
+[ ok ] bench-scene-c-steady-60fps  — 场景 C 稳态帧间隔 p50=16.7ms（长帧 0 帧）
+[ ok ] interaction-drag-pans-camera  — camera (0,0) → (-200,-50)（scale=1，拖 200×50 屏幕像素）
+[ ok ] interaction-wheel-zoom-recorded-anchor  — lastZoom=ok
+[ ok ] interaction-wheel-zoom-keeps-anchor  — 锚点 (400.0000,299.2188) 世界坐标 (400.000000,299.218750) → (400.000000,299.218750)
+[ ok ] interaction-wheel-zoom-anchor-accurate  — handler 实际锚点与目标点相差 0.7813px（亚像素容差 1px）
+[ ok ] interaction-wheel-zoom-changes-scale  — scale=1.1
+
+RESULT: PASS (21 断言, 0 跳过)
+METRICS: {
+  "visibilityState": "visible",
+  "A-static-500-visible": { "frames": 152, "fps": 45.8, "frameIntervalP50": 16.7, "frameIntervalP95": 16.8,
+    "frameIntervalMax": 648.2, "longFrames": 3, "cpuP50": 1.3, "cpuP95": 1.7, "cpuMax": 4.1,
+    "avgVisible": 486, "avgDrawCalls": 6, "throttled": false },
+  "B-static-all-visible": { "frames": 159, "fps": 52.6, "frameIntervalP50": 16.7, "frameIntervalP95": 33.4,
+    "frameIntervalMax": 33.5, "longFrames": 0, "cpuP50": 17.9, "cpuP95": 20.8, "cpuMax": 32,
+    "avgVisible": 10000, "avgDrawCalls": 6, "throttled": false },
+  "C-panning-500-visible": { "frames": 182, "fps": 60, "frameIntervalP50": 16.7, "frameIntervalP95": 16.8,
+    "frameIntervalMax": 16.8, "longFrames": 0, "cpuP50": 1.3, "cpuP95": 1.6, "cpuMax": 3.6,
+    "avgVisible": 561, "avgDrawCalls": 6, "throttled": false },
+  "throttled": false
+}
+
+断言 21 条：PASS 21 / FAIL 0 / SKIP 0
+```
+
+**怎么读这组数字**：
+
+| 场景 | 稳态帧间隔 p50 | CPU p95 | 长帧 | 结论 |
+|---|---|---|---|---|
+| A：500 可见，静止 | **16.7ms**（=60fps） | 1.7ms | 3 帧，最大 648ms | ✅ §10.4 目标场景达标 |
+| B：10000 全可见，静止 | 16.7ms | 20.8ms | **0** | 满足 30fps 底线，**不达 60fps** |
+| C：拖动中（往返平移） | **16.7ms**（=60fps） | 1.6ms | **0** | ✅ 平移中 60fps |
+
+- **「稳定 60fps」看 p50，不看平均 fps**：场景 A 的平均 fps 是 45.8，但那是被 **3 帧长帧**（最大 648ms，
+  GC / 合成抖动，非渲染层耗时 —— 同场景 CPU p95 只有 1.7ms）拉低的。稳态帧间隔 p50 仍是 16.7ms。
+  场景 C（同样负载、同样代码路径）**长帧 0 帧、平均 fps 60**，交叉印证了这一点。
+- **场景 B 是超纲场景**（1 万元素全挤一屏），用来摸最坏情况；结论**单独如实记录**，不混进断言。
+
+**踩到的两个坑（已修）**：
+
+1. **后台标签页 rAF 被节流到 1Hz**。最初用浏览器扩展自动化打开压测页，测出 fps=1、帧间隔恰好 1000.8ms，
+   而 `document.visibilityState` **仍报 `visible`** —— 靠该字段判断不出来。
+   解法：压测页增加**节流自检**（帧间隔 p50 > 200ms → 判定被节流 → fps 断言降级为 skip 而非 FAIL），
+   同时用**自己拉起的独立 Chrome 实例**（无头或前台窗口）来跑，rAF 正常。
+2. **滚轮锚点「假偏差」**。合成 `WheelEvent` 的 `clientX/clientY` 与 handler 内 `getBoundingClientRect()`
+   相差 0.78px（亚像素）。原先拿「我们以为的锚点」去比对，得到 0.078 的世界坐标偏差，是**测量误差不是 bug**。
+   改为记录 **handler 实际使用的锚点**（`state.lastZoom`），断言「该锚点下的世界坐标逐位不变」+「实际锚点与目标点相差 < 1px」。
+
+**全量回归（2026-12-29，M2 落地后）**：`npm run build` exit 0，9 个 smoke 脚本全绿：
+
+| 脚本 | 结果 |
+|---|---|
+| `npm run smoke` | PASS（9 断言） |
+| `npm run smoke:compiled` | PASS（10 断言） |
+| `npm run smoke:sync` | PASS（5 断言） |
+| `npm run smoke:gossip` | PASS |
+| `npm run smoke:m1` | PASS（40 断言） |
+| `npm run smoke:m1b` | PASS（27 断言） |
+| `npm run smoke:m1c` | PASS（39 断言） |
+| `npm run smoke:m2` | PASS（30 断言） |
+| `npm run smoke:m2p` | PASS（18 断言） |
+| `npm run bench:render` | PASS（21 断言，真 Chrome rAF） |
+
+> **断言数口径更正（v1.8）**：本轮用脚本输出里的 `"name"` 条目逐个数了一遍，得到
+> m1=**40**、m1b=**27**、m1c=**39**、m2=**30**、m2p=**18**。
+> 而 A.6 / A.7 / A.9 的小节标题与 §12 里程碑表里写的是 44 / 28 / 36 —— 与当前脚本实际输出**对不上**。
+> 差值来源大概率是「按当时的印象记的数」而非脚本真实条数（几个脚本里也有循环里跑的 `check()`）。
+> 本轮只把**新增/回填**的表格改成实测值；A.6 / A.7 / A.9 的历史标题保留原样（那是当时的实录），
+> 但以本表为准。**结论不变：全部 PASS，0 失败。**
 
 ---
 

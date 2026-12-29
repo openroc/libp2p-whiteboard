@@ -137,10 +137,14 @@ export interface RenderOptions {
    */
   antialias?: boolean
   /**
-   * 路径平滑（二次贝塞尔穿过折线中点），默认 false。
+   * 路径平滑（二次贝塞尔穿过折线中点），**默认 true**。
    *
    * 折线是「原始采样点」，直接连线会看到折角；平滑后更像手绘曲线。
    * 只对 `type === 'path'` 生效。
+   *
+   * ⚠️ v2.4 变更：**由「默认关」改为「默认开」**（与抗锯齿的口径对齐）。
+   * 要拿原始折线（尖角）就**显式传 `smoothPaths: false`**，
+   * 传 `undefined` / 不传 = 平滑。
    */
   smoothPaths?: boolean
   /** 覆盖世界→画布变换（离屏缓存层用） */
@@ -322,13 +326,13 @@ export class WhiteboardRenderer {
       const fillable = bucket.filter((el) => el.type !== 'line' && el.type !== 'path')
       if (fillable.length > 0) {
         ctx.beginPath()
-        for (const el of fillable) this.appendShape(el, scale, options.smoothPaths === true)
+        for (const el of fillable) this.appendShape(el, scale, options.smoothPaths !== false)
         ctx.fill()
         drawCalls += 1
       }
 
       ctx.beginPath()
-      for (const el of bucket) this.appendShape(el, scale, options.smoothPaths === true)
+      for (const el of bucket) this.appendShape(el, scale, options.smoothPaths !== false)
       ctx.stroke()
       drawCalls += 1
 

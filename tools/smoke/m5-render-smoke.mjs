@@ -501,6 +501,7 @@ function antialias() {
     `lineJoin=${ctxNo.lineJoin}`,
   )
 
+  // v2.4：路径平滑**默认开**（与抗锯齿口径对齐）——不传 = 平滑。
   const ctxSmooth = makeMockCtx()
   new WhiteboardRenderer(ctxSmooth).render(scene, {
     canvasWidth: 800,
@@ -508,15 +509,28 @@ function antialias() {
     smoothPaths: true,
   })
   check(
-    'smooth-paths-uses-quadratic-curve',
+    'smooth-paths-explicit-true-uses-quadratic-curve',
     ctxSmooth.calls.quadraticCurveTo > 0,
     `quadraticCurveTo=${ctxSmooth.calls.quadraticCurveTo}`,
   )
 
-  const ctxPlain = makeMockCtx()
-  new WhiteboardRenderer(ctxPlain).render(scene, { canvasWidth: 800, canvasHeight: 600 })
+  const ctxDefault = makeMockCtx()
+  new WhiteboardRenderer(ctxDefault).render(scene, { canvasWidth: 800, canvasHeight: 600 })
   check(
-    'smooth-paths-off-uses-straight-lines',
+    'smooth-paths-default-uses-quadratic-curve',
+    ctxDefault.calls.quadraticCurveTo > 0,
+    `quadraticCurveTo=${ctxDefault.calls.quadraticCurveTo}（默认应走平滑）`,
+  )
+
+  // 要原始折线（尖角）必须**显式**关掉
+  const ctxPlain = makeMockCtx()
+  new WhiteboardRenderer(ctxPlain).render(scene, {
+    canvasWidth: 800,
+    canvasHeight: 600,
+    smoothPaths: false,
+  })
+  check(
+    'smooth-paths-explicit-false-uses-straight-lines',
     ctxPlain.calls.quadraticCurveTo === 0 && ctxPlain.calls.lineTo > 0,
     `quadraticCurveTo=${ctxPlain.calls.quadraticCurveTo} lineTo=${ctxPlain.calls.lineTo}`,
   )

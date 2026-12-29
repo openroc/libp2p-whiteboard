@@ -59,6 +59,7 @@ const state = {
   undo: null,
   material: null,
   roomPeer: null,
+  memberName: 'browser-side',
 }
 
 const log = (name, ok, detail) => {
@@ -91,6 +92,7 @@ function snapshot() {
   return {
     phase: state.phase,
     error: state.error,
+    memberName: state.memberName,
     peerId: state.node ? state.node.peerId.toString() : null,
     localClientId: awareness ? awareness.clientID : null,
     undoDepth: undo ? undo.undoDepth() : -1,
@@ -166,6 +168,12 @@ async function main() {
   const keyB64 = params.get('k')
   const relayAddr = params.get('relay')
   const peerId = params.get('peer')
+  // v2.4：同一房间跑**多个浏览器实例**时靠 name 区分（browser-a / browser-b）。
+  // 不传则沿用旧的 'browser-side'，保证 M5 第三轮的脚本不受影响。
+  const memberName = params.get('name') || 'browser-side'
+  const cursorX = Number(params.get('cx') ?? 12)
+  const cursorY = Number(params.get('cy') ?? 24)
+  state.memberName = memberName
   if (!keyB64 || !relayAddr || !peerId) {
     state.phase = 'failed'
     state.error = `fragment 参数不全：${location.hash}`
@@ -225,7 +233,7 @@ async function main() {
   state.doc = doc
   const awareness = new Awareness(doc)
   state.awareness = awareness
-  setLocalMember(awareness, { name: 'browser-side', cursor: { x: 12, y: 24 } })
+  setLocalMember(awareness, { name: memberName, cursor: { x: cursorX, y: cursorY } })
   const provider = new Libp2pYjsProvider(node, doc, awareness, { topic: state.material.topic })
   state.provider = provider
   await provider.start()

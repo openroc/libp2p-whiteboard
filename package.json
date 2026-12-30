@@ -42,6 +42,7 @@
     "smoke:m5g-reconnect": "node tools/smoke/m5g-reconnect-smoke.mjs",
     "smoke:m5g-catchup": "node tools/smoke/m5g-catchup-smoke.mjs",
     "smoke:m5g-malicious": "node tools/smoke/m5g-malicious-smoke.mjs",
+    "smoke:m6-fuzz": "node tools/smoke/m6-fuzz-smoke.mjs",
     "probe": "node tools/smoke/probe-exports.mjs",
     "relay": "node packages/relay/dist/index.js"
   },

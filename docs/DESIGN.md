@@ -1,6 +1,6 @@
 # 去中心化无限画布白板：基于 libp2p + CRDT 的可行性修正与实现方案
 
-> 文档版本：v2.6
+> 文档版本：v2.7
 > 编写日期：2026-12-28（M1 落地于 2026-12-29；M1 加固轮于 2026-12-29 收尾；真实浏览器 IndexedDB 实测于 2026-12-29 完成；M1 收尾轮于 2026-12-29 完成；M2 渲染层于 2026-12-29 落地并完成真机压测；M3 基础设施于 2026-12-30 落地并完成真 Chrome 经 relay 双向同步实测；M4 房间发现于 2026-12-30 落地，S1/S2/S4 三策略各跑通一条完整加入流程；M5 第一轮于 2026-12-30 落地，离屏缓存 / 增量渲染 / 抗锯齿 / 命中测试四项落地并完成真 Chrome 压测；M5 第二轮于 2026-12-30 落地，撤销/重做 / 在线成员栏 / 元素编辑交互三项落地并完成真 Chrome 端到端实测；M5 第三轮于 2026-12-30 落地，撤销/重做与成员栏完成**真多节点**联调：Node 侧双节点烟测 + 真 Chrome（浏览器节点 ↔ 原生节点）端到端；M5 第四轮于 2026-12-30 落地，**多浏览器并发同房**（relay + 原生节点 + 两个独立真 Chrome，三方互见与并发写收敛实测）+ **路径平滑默认开**；M5 第五轮于 2026-12-30 落地，**§11 的三项本机可测硬指标**全部压出实测值：收敛性（5 节点 / 10,000 次随机并发编辑 / 5 轮全收敛）、晚加入一致性（100/100 次 stateVector 与房内逐字相等）、增量同步延迟（10,000 次采样 × 4 对端 = 40,000 个样本）；**M5 第六轮于 2026-12-30 落地**，**§11 的另外三项本机可测硬指标**全部压出实测值：**断线重连**（离线 60s 编辑后重连，两个场景 stateVector 逐字相等、逐元素几何一致、零丢失）、**1 万元素晚加入追平**（759–911ms，门槛 2s）、**恶意输入**（超大 update / 非法坐标 / NaN 坐标 → 不崩溃、不进索引、不被渲染））
 > 全部依赖版本、API 形态与协议行为均在编写当天于 npm 实查 + 本地烟测验证，验证脚本见附录 A。
 > v1.1 变更：§7.4 组帧实现回填为实测通过形态（`writeUint8Array`）；§7.2 补齐 `safePublish`/超时/异常兜底；§7.2.1 补齐 `isMember`/`guardAccept`/`metrics` 定义；§14.1 修正 bootstrap 配置位置；附录 A 增补 `provider-smoke.mjs` 实测输出与**覆盖边界**。
@@ -96,6 +96,23 @@
 > - 本轮**修掉 3 个真缺陷**（与上一轮的「压测构造坑」性质完全不同——这次是**产品代码本身有洞**）：① **NaN 坐标毒化空间索引** → 一个恶意元素能让全房间白板**整片变空白**（裸 rbush 的 `search()` 因 NaN 比较恒 false 而**跳过整棵树**）；② **超过 1 MiB 的文档根本同步不过去**（1 万元素 = 2.44 MiB → 整帧被守卫拒收，§11.2 的实际表现是「**永不收敛**」而不是「慢」）；③ **`provider.stop()` 不摘监听器**（doc/pubsub/awareness 监听残留 + `syncedPeers` 不清理 → 重启后状态错乱）。
 > - 本轮**如实标注一个未修的已知缺口**：`MAX_ELEMENT_COUNT`（20 万）**只定义、未在任何地方强制** → 元素级 DoS 面仍在（详见 §10.11.4 与 A.20.4）。
 > - 本轮**踩到并写进文档的关键坑**：⚠️ **光 `conn.close()` 造不出离线窗口** —— kad-dht 给路由表里的 peer 打 `keep-alive-kad-dht` 标签，而 libp2p 的 `ReconnectQueue` 监听 `peer:disconnect`、只要对方带 keep-alive 标签就**立刻重拨**（retries = 5）。必须**先摘标签再关连接**（实测：不摘标签时连接 1s 内就被接回，离线窗口压根不存在）。
+
+> **v2.7 变更（M6 第一轮：元素数限额 / 错误上报 / 监控 / fuzz 烟测 + 快照恢复实测）**：
+> - §9.4 改写为**已实现口径**：补「元素数限额」的**双口径**（本地写入硬拒绝 / 远端只告警不丢弃）与「错误上报通道」的分类表。
+> - §10 新增 **§10.12 M6 第一轮已实现口径**：① **元素数限额**（`packages/core/src/limits.ts` + `schema.ts` 的 `writeElementDetailed`，把 `MAX_ELEMENT_COUNT` 从「只定义未强制」变成**真强制**）；② **错误上报通道**（`packages/net/src/errors.ts`：8 类 `ProviderErrorCategory` + 窄接口 `ErrorReporter`，provider 里 11 处原本静默的 catch 全部接上出口）；③ **监控**（`provider.health()` / `provider.metricsSnapshot()`）；④ **fuzz 烟测**（`tools/smoke/m6-fuzz-smoke.mjs`，定种 PRNG，33 断言）。
+> - §11.1 回填**快照恢复**（Node 侧 `node:sqlite` 后端：50 元素写入 → 销毁 → 重新 restore → 元素数与逐元素几何一致、`stateVector` 逐字节相等）与**fuzz 无崩溃**两行。
+> - §12 把 M6 标为 **🚧 进行中（第一轮：限额 / 错误上报 / 监控 / fuzz 已交付）**，并如实列出未做项。
+> - §13 测试矩阵补四行（**元素数限额** / **错误上报** / **fuzz** / **快照恢复**）。
+> - 附录 A：新增 **A.21**（M6 第一轮实测输出：fuzz 33/33 + 限额 + 错误上报 + 快照恢复 + 全量回归表）；脚本表补 1 个新脚本与 1 个新 npm script（`smoke:m6-fuzz`）；A.4 覆盖边界表补五行并把「元素级 DoS（元素数限额）」「快照恢复」移出「尚未实测」清单；A.5 增补第 113–123 条事实；全量回归表补 v2.7 一轮。
+> - **v2.7 补充（本轮内的第二个 bug）**：限额实现初版在**每次写入**里读 `Y.Map.size`，
+>   而 yjs 的 `size` 是 `[...createMapIterator(this)].length`（**O(n) 全量物化**）→ 写入口变成 **O(n²)**：
+>   1 万元素文档构建从 **316ms 变成 7.2 秒**（23 倍），直接打爆 `smoke:m2p`（门槛 < 5000ms）
+>   与 `smoke:m5b`（真 Chrome 场景 D fps 19.8 < 30fps 门槛）。
+>   定稿改为 **observer 维护的 O(1) 计数**（`schema.ts` 的 `elementCountState`），
+>   构建回到 **329ms**；同时补记 **yjs `YMapEvent.keysChanged` 是 `Set<string>`**（动作在 `event.changes.keys`）这个坑。
+>   §10.12.1 / §11.1 / A.4 / A.21.2 同步更新，fuzz 断言数 **27 → 33**（新增 A2 组 6 条计数一致性断言）。
+> - 本轮**闭合了 M5 第六轮如实标注的未修缺口**：`MAX_ELEMENT_COUNT` 从「只定义、未在任何地方强制」变成**真正生效**（但口径是**本地硬拒绝 + 远端只告警**，跨节点硬限额需换模型，属 v2）。
+> - 本轮**如实标注仍未做的**：`MAX_PATH_POINTS`（2 万）**仍只定义未强制**；跨网压测、发布打包、浏览器端内测包不在本轮。
 
 ---
 
@@ -293,12 +310,15 @@ whiteboard/
 │  │  ├─ geometry.ts              # 包围盒运算（旋转 AABB、矩形/点相交）
 │  │  ├─ spatial-index.ts         # R-Tree 封装（rbush）
 │  │  ├─ element-index.ts         # 元素 → 空间索引的接线（doc 变化 → 索引变化）
+│  │  ├─ limits.ts                # 元素数限额（预算判定，M6）
+│  │  ├─ validation.ts            # 三层输入校验（M5 第六轮）
 │  │  ├─ browser.ts               # 浏览器专用入口（只导纯逻辑模块，绕开协议层）
 │  │  ├─ snapshot.ts              # 快照 / mergeUpdates 压缩 / 恢复
 │  │  └─ protocol/
 │  │     ├─ constants.ts          # 协议名、topic 前缀、版本
 │  │     ├─ framing.ts            # 长度前缀组帧（跨 chunk 安全）
 │  │     ├─ sync.ts               # sync 流协议编解码
+│  │     ├─ bulk.ts               # 大差量分片通道（M5 第六轮）
 │  │     ├─ auth.ts               # 房间密钥派生、base32/sha256、payload 校验
 │  │     ├─ invite.ts             # 邀请链接构造/解析 + base64url（M4，浏览器安全）
 │  │     └─ rate-limit.ts         # 令牌桶限流（纯逻辑，可脱离网络单测）
@@ -309,6 +329,7 @@ whiteboard/
 │  │  ├─ provider.ts              # YjsProvider（对外唯一入口）+ 30s anti-entropy
 │  │  ├─ discovery.ts             # 邀请链接 / mDNS / DHT / pubsub-peer-discovery（M4 落地）
 │  │  ├─ awareness-link.ts        # awareness 流管理 + 拓扑选择
+│  │  ├─ errors.ts                # 错误上报通道（8 类分类 + ErrorReporter，M6）
 │  │  └─ guard.ts                 # 成员校验（公钥↔from 同源）+ 白名单 + 限流
 │  ├─ render/                     # 渲染层（M2）
 │  │  ├─ camera.ts                # 相机（平移/缩放/视口外扩）
@@ -328,7 +349,8 @@ whiteboard/
 │  ├─ unit/  ├─ integration/  ├─ net/  ├─ perf/  └─ fuzz/
 ├─ tools/
 │  ├─ smoke/                      # 本方案附录 A 的验证脚本
-│  │  └─ m4-discovery-smoke.mjs   # M4 原生端三策略（S2 mDNS + S4 pubsub-peer-discovery）
+│  │  ├─ m4-discovery-smoke.mjs   # M4 原生端三策略（S2 mDNS + S4 pubsub-peer-discovery）
+│  │  └─ m6-fuzz-smoke.mjs        # M6 fuzz + 限额 + 错误上报 + 快照恢复
 │  ├─ shared/                     # Node 与浏览器共用的测试夹具
 │  │  └─ elements-fixture.mjs     # 元素生成（网格 / 旋转 / 多样式）
 │  └─ browser/                    # 真实浏览器实测
@@ -1050,6 +1072,57 @@ const RATE = { capacity: 50, refillPerSec: 25 }   // 注意：字段名是 capac
 - 实现要点：**惰性补充**（不跑定时器，取用时按经过时间补足），因此没有后台句柄泄漏；**时间锚点取首次使用的 `now`**，而不是构造时的 `Date.now()`——否则调用方传入自定义时间轴（测试常用虚拟时间）会让 elapsed 为负，令牌永远不补充。
 - GossipSub 侧配置 `scoreParams` 惩罚乱序、高频发布者。
 
+#### 9.4.1 元素数限额的双口径（v2.7 已实现）
+
+`MAX_ELEMENT_COUNT`（20 万）在 M5 第六轮之前**只定义、未在任何地方强制**（见 A.5 第 111 条），
+v2.7 起**真正生效**，但口径必须写清楚，否则就是假安全：
+
+| 路径 | 行为 | 理由 |
+|---|---|---|
+| **本地写入**（`writeElement` / `writeElementDetailed`） | **硬拒绝**：新增元素时若已达上限 → 不写入、返回失败（`ElementWriteRejection = 'limit-exceeded'`） | 本地写入是本节点自己的决定，可以直接拒绝 |
+| **本地改已有元素** | **不受限** | 否则房间一满，所有人都改不动任何元素 |
+| **远端 update** | **只告警、不丢弃**：`metrics.elementLimitExceeded++` + 通过错误上报通道报 `limit / element-count-exceeded` | CRDT 语义下**无法单方面丢弃远端写入**（丢弃会与对端产生分歧，且分歧不可修复） |
+
+一句话：**本地不越界，远端看得见**。
+
+> 真要在**跨节点**层面硬性限制元素数，得换模型（例如按元素分区 + 房间级配额协商），
+> 那是 v2 的事，不在 v1 的能力范围内。本文档**不**宣称「跨节点元素数被限制住了」。
+
+实现见 §10.12.1；实测见附录 A.21。
+
+> ⚠️ **`MAX_PATH_POINTS`（2 万）仍只定义、未强制**（v2.7 如实标注）：路径点数的上限
+> 目前只体现在 `validation.ts` 的元素合法性校验里（路径点数过多 → 元素判非法），
+> 但**没有**一个独立的「路径点数配额」计数器与告警通道。与元素数限额口径不同，暂不并入本轮。
+
+#### 9.4.2 错误上报通道（v2.7 已实现）
+
+M1 引入 `ProviderMetrics` 之后，「有多少条消息被守卫拒了」是**可数的**，但「**具体发生了什么错误**」是**看不见的**：
+provider 里大量 `catch { /* 忽略 */ }` —— 发布失败、流被对端重置、awareness 交换失败、
+anti-entropy 出错，全部**静默吞掉**。唯一会自己跳出来的只有 `publishErrors` 这种计数，
+而计数**说不出原因**，更说不出**是谁**干的。结果就是「**同步静默失效**」这个最难排查的故障模式依然没有出口。
+
+v2.7 加了一条**窄接口**：`ProviderOptions.onError?: ErrorReporter`。
+
+| 分类（`ProviderErrorCategory`） | 触发点 | 错误码示例 |
+|---|---|---|
+| `publish` | GossipSub 发布失败 | `publish-failed` / `awareness-publish-failed` |
+| `stream` | sync / awareness 流被对端重置 | `sync-stream-error` / `awareness-stream-error` |
+| `sync` | 主动同步 / anti-entropy 失败 | `peer-sync-failed` / `peer-connect-sync-failed` / `anti-entropy-error` |
+| `awareness` | awareness 全量交换失败 | `exchange-failed` |
+| `bulk` | bulk 分片帧畸形 | `malformed-chunk` |
+| `guard` | 守卫拒绝（鉴权 / 限流 / 体积） | `missing-key` / `rate-limited` / `payload-too-large` |
+| `limit` | 元素数配额超限 | `element-count-exceeded` |
+| `internal` | 其它内部错误 | — |
+
+设计要点：
+
+- **默认什么都不做**（`onError` 不传 → 不回调），**向后兼容、行为不变**；
+- 生产环境注入 `createConsoleReporter()`（走 `console.error` → stderr，容器里 `2>` 重定向即可收集）；
+- 测试环境注入 `createCollectingReporter()`，断言「确实报了、报的是哪一类」；
+- **reporter 自己抛异常会被吞掉** —— 上报通道不该反过来把业务打挂。
+
+实现见 §10.12.2；实测见附录 A.21。
+
 ### 9.5 元素级防护
 
 - 应用层校验 `version` 单调递增，丢弃陈旧更新。
@@ -1640,7 +1713,7 @@ doc / pubsub / awareness 的回调还挂在上面，`syncedPeers` 还留着旧 p
 | 1 | **NaN 坐标毒化空间索引** | 裸 rbush 的 `extend()` 用 `Math.min/Math.max` 聚合 → NaN 上溯；`intersects()` 用 `<=`/`>=` → NaN 恒 false → **整棵树被跳过** → `search()` 返回 **0 条** → **一个恶意元素能让全房间白板整片变空白** | **已修**：三层校验（§10.11.2） |
 | 2 | **超过 1 MiB 的文档无法通过 sync 协议同步** | 1 万元素 = 2.44 MiB → 整帧被守卫拒收 → 晚加入**永不收敛** | **已修**：bulk 分片通道（§10.11.1） |
 | 3 | **`provider.stop()` 不摘监听器 + `syncedPeers` 不清理** | 重启后旧回调仍在跑、对着已断开的 peer 反复重试 | **已修**：§10.11.3 |
-| 4 | **`MAX_ELEMENT_COUNT`（20 万）只定义、未在任何地方强制** | 元素级 DoS 面：恶意 peer 可以无限塞元素，靠 CRDT 语义挡不住 | ⚠️ **未修，如实标注为已知缺口**（本轮不在代码里改） |
+| 4 | **`MAX_ELEMENT_COUNT`（20 万）只定义、未在任何地方强制** | 元素级 DoS 面：恶意 peer 可以无限塞元素，靠 CRDT 语义挡不住 | ✅ **v2.7 已闭合**（口径：**本地新增硬拒绝 / 改已有元素不受限 / 远端只告警不丢弃**，见 §9.4.1 与 §10.12.1）。⚠️ 跨节点硬限额仍需换模型，属 v2 |
 
 > 缺陷 1 与缺陷 2 与上一轮不同 —— 上一轮的坑是**压测脚手架**的构造问题，
 > 这两个是**产品代码本身有洞**：一个让白板整片空白，一个让文档根本同步不过去。
@@ -1658,19 +1731,168 @@ doc / pubsub / awareness 的回调还挂在上面，`syncedPeers` 还留着旧 p
   实测：不摘标签时连接 1s 内被接回；摘掉后 12s 内连接数**稳定为 0**。
 - **口径**：场景 B 的「上线」是**显式重新拨号**触发 `peer:connect`，不是等自动重连。
 
+#### 10.12 M6 第一轮已实现口径（元素数限额 / 错误上报 / 监控 / fuzz）
+
+M6 的交付定义是「fuzz、限额、监控、错误上报、文档」，验收「fuzz 无崩溃；可发内测」。
+**本轮做的是四项本机可测的**（限额 / 错误上报 / 监控 / fuzz + 快照恢复），
+**跨网压测、发布打包、浏览器端内测包不在本轮**（见 §12 的 M6 行）。
+
+###### 10.12.1 元素数限额（`packages/core/src/limits.ts` + `schema.ts`）
+
+新增模块 `packages/core/src/limits.ts`：
+
+```ts
+export const DEFAULT_MAX_ELEMENT_COUNT = MAX_ELEMENT_COUNT   // 20 万
+export interface ElementBudget { count: number; limit: number; ok: boolean; exceeded: boolean }
+export function evaluateBudget(count: number, limit?: number): ElementBudget
+```
+
+`evaluateBudget` 是**纯函数**（不碰 `Y.Doc`）：`limit ≤ 0` 表示**不限制**；
+`ok = count < limit`（还能再加一个）；`exceeded = count > limit`（已经超了）。
+
+`schema.ts` 侧新增：
+
+| API | 作用 |
+|---|---|
+| `countElements(doc): number` | 当前文档的元素条目数（**O(1)** —— observer 维护的存活条目数；含**应用层墓碑**，即 `deleted: true` 的元素仍占条目也仍占内存） |
+| `elementBudget(doc, limit?): ElementBudget` | 便捷包装 |
+| `writeElementDetailed(doc, element, origin?, options?): ElementWriteResult` | 区分「**非法**」与「**超限**」两种拒绝 |
+| `writeElement(doc, element, origin?): boolean` | 改为 `writeElementDetailed(...).ok`（默认上限 20 万，**行为向后兼容**） |
+
+> ⚠️ **计数为什么不能直接用 `Y.Map.size`** —— 这是本轮踩到并修掉的一个**真实性能回退**：
+>
+> yjs 的 `YMap.size` **不是 O(1)**，实现是 `[...createMapIterator(this)].length`
+> （**把整个 map 物化成数组再取长度**，见 `node_modules/yjs/dist/yjs.cjs`）。
+> 于是「每次写入前读一次 size」= **O(n) 每次**，铺 1 万个元素就是 **O(n²)**。
+>
+> **实测（A/B 对照，同一台机器、同一份 1 万元素文档）**：
+>
+> | 写法 | 1 万元素文档构建耗时 |
+> |---|---|
+> | v2.6 基线（写入前只校验合法性） | **316ms** |
+> | v2.7 初版（每次写入读 `map.size`） | **7.2 秒**（**23 倍**，`smoke:m2p` 的 `fixture-doc-build-under-budget` 门槛 < 5000ms 被打爆） |
+> | v2.7 定稿（observer 维护的 O(1) 计数） | **329ms** |
+>
+> 同一份实测里 **10000 次 `map.size` + `map.has` 共耗时 6.4 秒**
+> （即 `map.size` 单独 ~0.64ms/次），而 **`map.has` 是 O(1)**
+> （`typeMapHas` → `this._map.has(key)`）—— 所以**只有 `size` 有毒**。
+>
+> 定稿做法：`schema.ts` 里用 **observer 维护一个 O(1) 的存活条目计数**：
+>
+> - `observed`：由 `map.observe` 维护（新增 +1 / 删除 -1 / 改值不变）；
+>   **远端 update 应用到本地 doc 时同样触发 observer，所以远端带来的元素也计入**。
+> - `pending`：本事务内**同步**写入的新增条目数（observer 要到事务结束才结算）。
+>   写入路径在 `map.set` 之后立刻 +1 并把 key 记进 `pendingKeys`，
+>   observer 结算同一个 key 时把它从 `pending` 挪回 `observed` ——
+>   这样「一个事务里批量写 N 个元素」也能被限额正确拦下（否则限额就是个摆设）。
+> - 计数只可能**偏大**（如同一事务里「加完又删」的 key 不会被单独结算），
+>   偏大意味着**更早拒绝**，是安全方向。
+>
+> ⚠️ **另一个坑**：本版 yjs 的 `YMapEvent.keysChanged` 是 **`Set<string>`**（只有变化的 key），
+> **拿不到每个 key 的动作**；动作在 **`event.changes.keys`**
+> （`Map<string, {action: 'add'|'update'|'delete', oldValue}>`）里。
+> 写错成「遍历 `keysChanged` 取 `[key, change]`」会静默什么都不做（`change` 是字符串，`change.action` 是 `undefined`）——
+> 症状是**远端元素到达后计数不涨**（当时 `smoke:m6-fuzz` 的三条远端断言直接红）。
+
+
+`ElementWriteRejection = 'invalid' | 'limit-exceeded'` —— 这两个原因的处置完全不同：
+`invalid` 是**数据脏**（要记日志、要排查），`limit-exceeded` 是**容量满**（要提示用户、可以删点东西）。
+把它们混成一个 `false` 就没法做监控。
+
+`WriteElementOptions.maxElementCount` 可覆盖上限（测试用小上限；`0` = 不限制）。
+
+> **配额只对「新增」生效**：已有元素的**修改不受限**（见 §9.4.1 的理由）。
+
+provider 侧（`packages/net/src/provider.ts`）：
+
+- `ProviderOptions.maxElementCount?: number`（默认 `MAX_ELEMENT_COUNT`）；
+- `ProviderMetrics.elementLimitExceeded: number`；
+- 应用远端 update 之后调 `checkRemoteElementBudget()` → 超限则 `elementLimitExceeded++`
+  并通过错误上报通道报 `limit / element-count-exceeded`，**不丢弃远端写入**。
+
+###### 10.12.2 错误上报通道（`packages/net/src/errors.ts`）
+
+见 §9.4.2 的分类表。provider 里接上出口的**全部 11 处**：
+
+| # | 位置 | 分类 / 码 |
+|---|---|---|
+| 1 | GossipSub 发布失败 | `publish` / `publish-failed` |
+| 2 | awareness topic 发布失败 | `publish` / `awareness-publish-failed` |
+| 3 | sync 流中断 | `stream` / `sync-stream-error` |
+| 4 | awareness 流中断 | `stream` / `awareness-stream-error` |
+| 5 | 与房间内 peer 的主动同步失败 | `sync` / `peer-sync-failed` |
+| 6 | 重连后的主动同步失败 | `sync` / `peer-connect-sync-failed` |
+| 7 | anti-entropy 与某 peer 交互失败 | `sync` / `anti-entropy-error` |
+| 8 | awareness 全量交换失败 | `awareness` / `exchange-failed` |
+| 9 | 守卫拒绝消息 | `guard` / 守卫原因（`missing-key` / `rate-limited` / …） |
+| 10 | 流级准入被拒 | `guard` / 守卫原因 |
+| 11 | 帧体积超限 | `guard` / `payload-too-large` |
+| + | 畸形 bulk 分片帧 | `bulk` / `malformed-chunk` |
+| + | 远端元素数超配额 | `limit` / `element-count-exceeded` |
+
+**畸形 bulk 帧的识别方式**（有个坑）：`BulkAssembler.accept()` 对「**畸形**」与「**还没收齐**」都返回 `null`，
+不能靠返回值判断。provider 里先调 `decodeBulkFrame(frame)` —— 它能解出结构才返回对象，
+解不出就是**真畸形** → `bulkRejected++` + 上报 + `continue`（跳过该片，不掐流）。
+两处收帧点（sync handler 与 `syncWith`）都做了这个判定。
+
+###### 10.12.3 监控（健康快照 / 指标快照）
+
+provider 新增两个只读出口：
+
+- **`provider.health(): ProviderHealth`** —— 一眼能看出「这个节点现在健不健康」：
+  `running` / `peers` / `elements` / `maxElementCount` / `elementLimitExceeded` /
+  `errors`（按分类的计数表）/ `rejected` / `bulk`。
+- **`provider.metricsSnapshot(): ProviderMetrics`** —— **深拷贝**的完整指标快照
+  （直接返回内部对象会被调用方改坏，所以必须拷贝）。
+
+`ProviderMetrics` 本轮新增两个字段：`errorsReported: Record<ProviderErrorCategory, number>`
+与 `elementLimitExceeded: number`。
+
+###### 10.12.4 fuzz 烟测（`tools/smoke/m6-fuzz-smoke.mjs`）
+
+**定种 PRNG**（mulberry32），种子默认 `20261230`，可用环境变量 `M6_FUZZ_SEED` 覆盖 —— 保证**可复现**。
+
+七组用例：
+
+| 组 | 测什么 | 断言 |
+|---|---|---|
+| A | 元素数配额 | 7 |
+| A2 | 元素计数一致性（O(1) 计数缓存：本地写 / 远端 update / 单事务批量写 / 混合写 / 删除 / 读计数是常数时间） | 6 |
+| B | 随机畸形 CRDT update（400 条随机字节 + 40 次截断真实 update + 50 条打到有好数据的 doc） | 3 |
+| C | 随机畸形 bulk 帧（300 条 decode + 200 次喂重组器 + 乱序分片重组 + 重复片） | 4 |
+| D | 随机畸形元素 payload（300 个） | 2 |
+| E/F | 端到端错误上报 + 远端配额告警 | 7 |
+| G | 快照恢复（SQLite 后端 50 元素） | 3 |
+
+> A2 组是 v2.7 **修掉计数回退之后补的**（见 §10.12.1）：
+> 计数逻辑有「远端更新 / 单事务批量写 / 删除」这些容易写错的分支，
+> 所以**每一种都断言「O(1) 计数 == 真实存活条目数」**，
+> 外加一条**读计数是常数时间**的门槛断言（同一文档读 2000 次计数 < 150ms；
+> 若是 O(n) 扫描，稳定会超过 400ms）。
+
+**fuzz 断言只写「不能发生的事」**（既有元素几何不变、索引不污染、进程不崩），
+**不断言「随机输入必须被拒绝」** —— 合法随机字节有极小概率恰为合法 update，
+断言写错会变成**随机红灯**（本轮第一版就踩了这个：把 `count === accepted + rejected`
+写成了断言，实际被拒元素**根本不写进文档**，正确关系是 `count === accepted`）。
+
+本轮三个种子各跑一遍，全部 **33/33 PASS**（默认 `20261230`、`1`、`987654321`）。
+
 ---
 
 ## 11. 验收指标（可度量）
 
 ### 11.1 正确性
 
-| 指标 | 门槛 | v2.6 实测 |
+| 指标 | 门槛 | v2.7 实测 |
 |---|---|---|
 | 收敛性 | N=5 节点随机并发编辑 10,000 次，最终 `Y.encodeStateVector` 全等，100% 通过 | ✅ **实测通过**：5 节点 / 10,000 次随机并发编辑（create 4506 / move 2771 / resize 1348 / style 936 / delete 439）/ 5 轮**全部收敛**（stateVector 全等且连续 3 轮稳定），逐元素几何快照 5 节点**完全一致**（4,508 元素），耗时 84.7s。见附录 A.19.1 |
 | 晚加入一致性 | 新节点加入后 `stateVector` 与房间内节点一致（100 次重复） | ✅ **实测通过**：**100/100** 次新节点加入后 stateVector 与房内**逐字相等**（分 10 批 × 每批 10 个）。见附录 A.19.2 |
 | 断线重连 | 离线 60s 编辑后重连，diff 收敛 100%，无数据丢失 | ✅ **实测通过**：3 节点，**离线 60s**（期间 C 编辑 **12 批**），两个场景各自重连后**收敛**：场景 A（应用层 `provider.stop()`→`provider.start()`）**545ms**（回归轮 646ms）、场景 B（网络层断连→重拨）**757ms**（回归轮 759ms）；三节点 stateVector **逐字相等**、逐元素几何 **140/140 与 260/260 完全一致**、**零丢失**（expected 135→got 140 / expected 255→got 260，missing = 0）；**走的是主动重同步路径**（`peerSyncs` 分别 +2 / +1）。见附录 A.20.1 |
-| 快照恢复 | 关闭页面重开，元素数与内容 100% 一致 | ⏳ 未实测（浏览器端 IndexedDB 单点已实测，见 A.8） |
+| 快照恢复 | 关闭页面重开，元素数与内容 100% 一致 | ✅ **实测通过（Node 侧 SQLite 后端）**：50 元素写入 → 销毁 doc → 新 doc `restore()` → **元素数 50 一致**、**逐元素几何完全一致**、**`stateVector` 逐字节相等**（见附录 A.21.4）。浏览器端 IndexedDB 单点已实测（见 A.8），**跨浏览器 + 跨后端的组合场景仍未实测** |
 | 恶意输入 | 超大 update / 非法坐标 / NaN 坐标，节点不崩溃、不污染索引 | ✅ **实测通过**：24/24 断言（见附录 A.20.3）。口径：**不崩溃 + 不进索引 + 不被渲染**（远端恶意元素仍会进 Y.Doc，CRDT 语义下无法单方丢弃）。含**裸 rbush 控制组**（证明缺陷 1 真实存在：裸 rbush 插 NaN 后 `search()` 由 1 条变 **0 条**）；端到端恶意 peer 直接 `doc.transact` 写 5 个恶意元素 → 受害者 index **size 不变（30）**、白板**不空白**（visible 30→30）、渲染无恶意元素、进程不崩；超大 update 经 sync 流被守卫拒收（`payload-too-large` 0→1）；畸形 bulk 帧不崩 |
+| **fuzz 无崩溃**（v2.7 新增） | 随机畸形输入不得崩溃、不得污染既有状态 | ✅ **实测通过**：**33/33 断言**，三个种子各跑一遍全绿（默认 `20261230` / `1` / `987654321`）。400 条随机字节 update、40 次截断 update、300 条畸形 bulk 帧、200 次喂重组器、300 个畸形元素 payload **全部不崩**；**既有 20 元素几何完全不变**（条目 20 → 20）；**索引不被污染**（包围盒全有限）。见附录 A.21.1 |
+| **元素数限额**（v2.7 新增） | 本地新增元素超限 → 硬拒绝；远端超限 → 告警不丢弃 | ✅ **实测通过**：本地写满配额后**新增被拒**（`limit-exceeded`）、**改已有元素仍允许**、`limit=0` 表示不限制、`evaluateBudget` 的 `exceeded` 标志正确；端到端远端 10 元素 vs 配额 5 → **远端元素未被丢弃**且 `elementLimitExceeded=5`。见附录 A.21.2 / A.21.3 |
+| **元素计数 O(1)**（v2.7 新增） | 限额判定与监控读的元素数，必须**等于真实存活条目数**，且**不能把写入口变成 O(n²)** | ✅ **实测通过**：本地写 / 远端 update / 单事务批量写 / 混合写 / 删除 五种情形下，计数 **== `elementsMap(doc).size`**；读 2000 次计数 **0.5ms**（门槛 150ms）。**并修掉了本轮初版引入的真实回退**：`YMap.size` 是 O(n) 全量物化，初版「每次写入读 size」让 1 万元素文档构建从 **316ms 变成 7.2 秒**（23 倍），定稿用 observer 维护计数后回到 **329ms**。见 §10.12.1 与附录 A.21.2 |
 
 ### 11.2 性能
 
@@ -1721,7 +1943,7 @@ doc / pubsub / awareness 的回调还挂在上面，`syncedPeers` 还留着旧 p
 | **M3 基础设施** | 1.5 周 | Relay 节点（circuitRelayServer + webSockets）、bootstrap、部署脚本 | ✅ **最小闭环已完成**（本地可复现口径）：**真 Chrome 页面经 relay 连上原生节点并双向同步 Yjs 成功**，19/19 断言 PASS（见附录 A.13）。落地内容：`packages/net/src/browser-node.ts`（浏览器节点工厂）+ `packages/net/src/browser.ts`（`@libp2p-whiteboard/net/browser` 子路径）、`tools/browser/build-browser-bundle.mjs`（esbuild 打包浏览器 libp2p，产物 ~5.4MB、零 `node:` 内置模块残留）、`tools/browser/relay-e2e.html` + `run-relay-e2e.mjs`（`npm run smoke:m3`）。修掉三个真 bug：浏览器默认 gater 拒绝明文 ws/私有地址、libp2p 3.x `getPeers()` 返回 `PeerId[]`、**relay 预留带默认限额导致 GossipSub 全哑**。**未做项**：公网 relay 部署脚本与跨网转发/限流验证、浏览器 WebRTC 路径（DCUtR 打洞）、多浏览器并发房间 |
 | **M4 房间发现** | 1.5 周 | 邀请链接（含密钥 fragment）、mDNS、pubsub-peer-discovery | ✅ **三策略各跑通一条完整加入流程**（本地可复现口径）：S1 邀请链接（真 Chrome，22/22 断言 PASS）、S2 mDNS + S4 pubsub-peer-discovery（原生双节点，31/31 断言 PASS，见附录 A.14）。落地内容：`packages/core/src/protocol/invite.ts`（浏览器安全的 base64url + 邀请链接构造/解析）、`packages/net/src/discovery.ts`（三策略统一发现层：`startDiscovery` / `dialViaInvite`）、`packages/net/src/node.ts` + `browser-node.ts` 的 `discovery` 开关、`packages/app/src/room.ts` 改用 core 的邀请链接（去掉 Node `Buffer` 依赖）、`tools/smoke/m4-discovery-smoke.mjs`（`npm run smoke:m4`）、`tools/browser/invite-e2e.html` + `run-m4-invite-e2e.mjs`（`npm run smoke:m4b`）。**未做项**：S3 DHT 公网引导（浏览器不可用，需公网原生节点）、跨网（不同子网）发现与验证、枢纽节点的生产化部署与鉴权、浏览器 WebRTC 打洞路径 |
 | **M5 性能与体验** | 2 周 | LOD、离屏缓存、增量渲染、抗锯齿、撤销/重做、在线成员栏 | 🚧 **进行中（第六轮：§11 六项本机可测硬指标已实测）**。**第一轮已交付四项**：① **离屏缓存**（`packages/render/src/offscreen.ts`：外扩 25%、可见区域 ⊆ 缓存区域即纯 blit、缩放变化才重建、脏区更新不重建、放大倍数含 DPR）；② **增量渲染 / 脏区重绘**（`renderer.ts` 新增 `dirty` 选项：只清脏区、只画相交元素、clip 裁剪、`RenderStats.skipped`）；③ **抗锯齿**（`lineJoin/lineCap=round` + `imageSmoothing*`；实测斜线边缘 164 个中间灰度像素）；④ **命中测试**（`packages/render/src/hit-test.ts`：按形状判定、包围盒粗筛、z 最大优先、容差按屏幕像素定义随缩放换算、旋转走逆变换、框选相交即选中）。**第二轮已交付三项**：⑤ **撤销/重做**（`packages/core/src/undo.ts`：本地专用 origin `local-edit`、scope 限定 elements 表、`captureTimeout` 400ms 合并、**一次交互 = 一步撤销**）；⑥ **在线成员栏**（`packages/app/src/members.ts`：awareness 状态是普通对象、clientId 黄金角散列定色、颜色稳定互异）；⑦ **元素编辑交互**（`packages/render/src/interaction.ts`：`idle/drag/resize/marquee` 四态、8 个改尺寸手柄、拖拽期间只改本地预览、改尺寸在元素局部坐标系做→对面边/角世界坐标不动；写回走 `packages/app/src/editor.ts` 的 `applyElementPatches`）。**第三轮已交付**：⑧ **真多节点联调**（§10.8：跨节点 origin 隔离 + 跨节点 awareness 互见；Node 侧 `smoke:m5d` **38/38**、真 Chrome 浏览器节点 ↔ 原生节点端到端 `smoke:m5d-e2e` **36/36**；为此新增 `packages/app/src/browser.ts` 浏览器入口 + `tools/browser/build-app-bundle.mjs` **单 yjs 副本自检**）。**第四轮已交付**：⑨ **多浏览器并发同房**（§10.9：两个**独立 Chrome 进程**（各自独立 profile + 独立 yjs 实例）+ 原生节点同房；并发写收敛、同元素并发写两端一致、跨浏览器 origin 隔离、撤销互不越界、三方成员互见；`smoke:m5e-e2e` **36/36**）；⑩ **路径平滑默认开**（`renderer.ts` 的 `smoothPaths` 由「默认关」改为「默认开」，与抗锯齿口径对齐；`smoke:m5` **48/48**）。**第五轮已交付**：⑪ **§11 的三项本机可测硬指标**（§10.10）：**收敛性**（`smoke:m5f`：5 节点 / 10,000 次随机并发编辑 / 5 轮全部收敛 + 逐元素几何快照一致，84.7s）、**晚加入一致性**（同脚本第二段，**100/100** 次新节点 stateVector 与房内逐字相等）、**增量同步延迟**（`smoke:m5f-latency`：10,000 次采样 × 4 对端 = **40,000 个样本**，**P50 4.16ms**（门槛 100ms）/ **P95 6.47ms**（门槛 300ms）/ **消息体 max 187B**（门槛 1KB）/ 超时 0）；本轮还把两个压测构造坑写进了文档（libp2p 入站限流按 host IP 5 次/秒 → 拨号错峰 300ms；守卫令牌桶按发布者 25/s → 发布速率压到 20/s），**产品默认一个字没改**。**第六轮已交付**：⑫ **§11 的另外三项本机可测硬指标 + 3 个真缺陷修复**（§10.11）：**断线重连**（`smoke:m5g-reconnect`：3 节点、离线 60s、编辑 12 批；场景 A 应用层 `stop()`→`start()` **545ms**（回归轮 646ms）、场景 B 网络层断连→重拨 **757ms**（回归轮 759ms）；三节点 stateVector 逐字相等、几何 140/140 与 260/260 一致、零丢失、`peerSyncs` +2/+1 证明走的是主动重同步）、**1 万元素晚加入追平**（`smoke:m5g-catchup`：全量差量 **2.44 MiB** 走 bulk 分片（56 片 / 4 次传输），3 轮全新节点 **759–911ms**（两轮采样），门槛 2s，anti-entropy 关闭）、**恶意输入**（`smoke:m5g-malicious` **24/24**：含**裸 rbush 控制组**证明「NaN 毒化 → `search()` 返回 0 条」，端到端恶意 peer 不崩溃、不进索引（size 不变 30）、不渲染）；**本轮修掉 3 个真缺陷**：① **NaN 坐标毒化空间索引**（一个恶意元素能让全房间白板整片空白）→ 三层校验；② **>1 MiB 的文档根本同步不过去**（1 万元素整帧被守卫拒收 → 永不收敛）→ bulk 分片通道；③ **`provider.stop()` 不摘监听器 / 不清 `syncedPeers`** → provider 生命周期修复。验证：Node 侧 `smoke:m5` **48/48**、真 Chrome 侧 `smoke:m5b` **28/28**、`smoke:m5c` **47/47**、真 Chrome 端到端 `smoke:m5c-e2e` **19/19**、`smoke:m5d` **38/38**、`smoke:m5d-e2e` **36/36**、`smoke:m5e-e2e` **36/36**、**`smoke:m5f` 19/19**、**`smoke:m5f-latency` 10/10**、**`smoke:m5g-reconnect` 14/14**、**`smoke:m5g-catchup` 15/15**、**`smoke:m5g-malicious` 24/24**；性能回填：缩放中 fps 40.9（CPU p95 3.4ms）、视口 2000 可见 fps 59.9（CPU p95 7.3ms）、增量更新 fps 59.6（脏区 p50 0.1ms vs 全量 0.4ms）、离屏 40 次平移 blit 39 / 重建 1、常驻堆 56.1MB。**未做项**：DHT 公网引导等 S3 项（见 §8.3，需公网原生节点）、跨网（不同子网）协作、浏览器 WebRTC 打洞、**§11 的其余未实测项**（快照恢复 / 跨网增量延迟 / relay 带宽）、⚠ **已知缺口：`MAX_ELEMENT_COUNT`（20 万）只定义、未在任何地方强制**（元素级 DoS 面，见 §10.11.4） |
-| **M6 加固与发布** | 1.5 周 | fuzz、限额、监控、错误上报、文档 | fuzz 无崩溃；可发内测 |
+| **M6 加固与发布** | 1.5 周 | fuzz、限额、监控、错误上报、文档 | 🚧 **进行中（第一轮：四项本机可测能力已交付）**。**第一轮已交付**：① **元素数限额**（`packages/core/src/limits.ts` + `schema.ts` 的 `writeElementDetailed` / `countElements` / `elementBudget` + `packages/net` 的 `maxElementCount` 与 `elementLimitExceeded`）——`MAX_ELEMENT_COUNT` 从「**只定义未强制**」变成**真强制**（口径：**本地新增硬拒绝 / 改已有元素不受限 / 远端只告警不丢弃**，见 §9.4.1）；② **错误上报通道**（`packages/net/src/errors.ts`：8 类 `ProviderErrorCategory` + 窄接口 `ErrorReporter`，provider 里 **11 处**原本静默的 catch 全部接上出口，`createConsoleReporter` / `createCollectingReporter` 两个现成实现，见 §9.4.2）；③ **监控**（`provider.health()` 健康快照 + `provider.metricsSnapshot()` 深拷贝指标快照，`ProviderMetrics` 增 `errorsReported` / `elementLimitExceeded`）；④ **fuzz 烟测**（`tools/smoke/m6-fuzz-smoke.mjs`，`npm run smoke:m6-fuzz`，定种 PRNG + 三个种子各跑一遍全绿，**33/33 断言**）；⑤ 附带补上 §11.1 一直标「未实测」的**快照恢复**（Node 侧 `node:sqlite` 后端，50 元素 → 销毁 → restore → 元素数 / 逐元素几何 / `stateVector` 全部一致）。**未做项**：**跨网压测**（公网 relay / 不同子网协作）、**发布打包与内测包**（含浏览器端产物）、**跨节点元素数硬限额**（需换模型，属 v2）、**`MAX_PATH_POINTS`（2 万）仍只定义未强制**。**本轮内自查出并修掉的 1 个性能回退**：限额初版在每次写入里读 `Y.Map.size`（yjs 的 `size` 是 O(n) 全量物化）→ 写入口变 O(n²)，1 万元素文档构建 316ms → **7.2 秒**，打爆 `smoke:m2p` 与 `smoke:m5b`；改为 observer 维护的 O(1) 计数后回到 **329ms**（见 §10.12.1） |
 | **合计** | **~11.5 周** | | |
 
 **并行建议**：M0/M1 由一人，M2 由一人（渲染与网络解耦），M3 由一人（偏运维）。双人团队约 8 周。
@@ -1765,6 +1987,11 @@ doc / pubsub / awareness 的回调还挂在上面，`syncedPeers` 还留着旧 p
 | **路径平滑默认开** | 不传 `smoothPaths` → 走 `quadraticCurveTo`；**显式 `false`** → 走 `lineTo`（尖角） | Node 单测（`m5-render-smoke.mjs`，**48/48 PASS**） |
 | 安全 | 超大 update / 洪泛 / 非法坐标 / 伪造 publisher | `tests/security` |
 | 持久化 | 刷新 / 杀进程 / 磁盘满 | 手工 + 自动化 |
+| **元素数限额**（v2.7 新增） | 本地新增元素达上限 → **硬拒绝**（`limit-exceeded`）；**改已有元素仍允许**；`limit=0` = 不限制；`evaluateBudget` 的 `ok`/`exceeded` 标志正确；**远端超限只告警不丢弃**（端到端：远端 10 元素 vs 配额 5 → 远端元素仍在、`elementLimitExceeded=5`） | ✅ `npm run smoke:m6-fuzz`（`m6-fuzz-smoke.mjs`，A 组 7 条 + E/F 组配额断言，见 A.21.2 / A.21.3） |
+| **错误上报**（v2.7 新增） | 畸形 bulk 帧 → 报 `bulk/malformed-chunk`；守卫拒收 → 报 `guard/<reason>`；帧体积超限 → 报 `guard/payload-too-large`；远端配额超限 → 报 `limit/element-count-exceeded`；**reporter 自己抛异常被吞掉**（上报通道不得反过来打挂业务） | ✅ `npm run smoke:m6-fuzz`（E/F 组 7 条，见 A.21.3） |
+| **fuzz 无崩溃**（v2.7 新增） | 随机畸形 input（CRDT update / bulk 帧 / 元素 payload）→ **不崩**、**既有元素几何不变**、**索引不被污染** | ✅ `npm run smoke:m6-fuzz`（B/C/D 组 9 条，见 A.21.1）；三个种子各跑一遍全绿 |
+| **元素计数 O(1)**（v2.7 新增） | 本地写 / 远端 update / 单事务批量写 / 混合写 / 删除 → **计数 == 真实存活条目数**；读计数是**常数时间** | ✅ `npm run smoke:m6-fuzz`（A2 组 6 条，见 A.21.2）；同一 3000 元素文档读 2000 次计数 **0.5ms**（门槛 150ms） |
+| **快照恢复**（v2.7 新增） | 写 N 元素 → 销毁 doc → 新 doc `restore()` → **元素数一致** + **逐元素几何一致** + **`stateVector` 逐字节相等** | ✅ `npm run smoke:m6-fuzz`（G 组 3 条，SQLite 后端 50 元素，见 A.21.4）；浏览器端 IndexedDB 单点见 A.8 |
 
 ---
 
@@ -1899,8 +2126,9 @@ const hasDirect = node.getConnections().some(c => c.limits == null)
 | `tools/smoke/m5g-reconnect-smoke.mjs` | **M5 第六轮 断线重连**（`npm run smoke:m5g-reconnect`）：3 个真实 libp2p 节点同房 → 场景 A **应用层重连**（`provider.stop()` → 离线 60s → `provider.start()`）+ 场景 B **网络层重连**（**先摘 keep-alive 标签再关连接** → 离线 60s → 显式重拨触发 `peer:connect`）；离线期间 C 持续编辑 12 批；断言：离线期间对端 stateVector **确实不变**、离线期间房内收敛、重连后三节点 SV **逐字相等** + 逐元素几何一致 + **零丢失** + `peerSyncs` 增量 > 0（证明走主动重同步而非 anti-entropy 兜底）（**14 断言**）。⚠️ **anti-entropy 必须关掉**，否则兜底会把「重连后靠兜底补齐」伪装成「重连成功」 |
 | `tools/smoke/m5g-catchup-smoke.mjs` | **M5 第六轮 1 万元素晚加入追平**（`npm run smoke:m5g-catchup`）：造 1 万元素文档（**全量差量 2,558,189 B = 2.44 MiB**，> 单帧 1 MiB 上限 **2.44 倍**）→ 房内节点先收敛 → **3 轮**全新节点晚加入；计时从 **`node.dial()` 之前**起算到 stateVector **逐字相等**（比 §11.2 原文的「从 dialProtocol」更保守）；断言追平 < **2000ms**、逐元素几何一致、无数据丢失、**bulk 通道确实用上**（实测 56 片 / 4 次传输）；**anti-entropy 关掉**（**15 断言**） |
 | `tools/smoke/m5g-malicious-smoke.mjs` | **M5 第六轮 恶意输入**（`npm run smoke:m5g-malicious`）：① **裸 rbush 控制组**（先证明缺陷真实存在：插一个 NaN → `search()` 由 1 条变 **0 条**）；② SpatialIndex 硬边界（`upsert` 拒绝 NaN/±Infinity/1e12、非法更新移除同 id 旧条目、`rebuild` 过滤）；③ `writeElement` 拒绝 6 类非法元素且文档保持干净；④ `readElement` 对 NaN / 超长 id / 非字符串 type 返回 null；⑤ **端到端恶意 peer**：直接 `doc.transact` 写 Y.Doc 塞 5 个恶意元素 → 受害者 index **size 不变**、白板**不空白**、渲染无恶意元素、进程不崩、受害者新写的正常元素仍能同步回攻击者；⑥ 超大 update 经 sync 流被守卫拒收（`payload-too-large` 0→1）；⑦ 畸形 bulk 帧不崩（**24 断言**） |
+| `tools/smoke/m6-fuzz-smoke.mjs` | **M6 第一轮 fuzz + 限额 + 错误上报 + 快照恢复**（`npm run smoke:m6-fuzz`）：**定种 PRNG**（mulberry32，种子默认 `20261230`，可用 `M6_FUZZ_SEED` 覆盖）；A 元素数配额（7 断言）+ **A2 元素计数一致性（6 断言：本地写 / 远端 update / 单事务批量写 / 混合写 / 删除 / 读计数常数时间）**+ B 随机畸形 CRDT update（400 条随机字节 + 40 次截断真实 update + 50 条打到有好数据的 doc）+ C 随机畸形 bulk 帧（300 条 decode + 200 次喂重组器 + 乱序分片重组 + 重复片）+ D 随机畸形元素 payload（300 个）+ E/F 端到端错误上报与远端配额告警 + G 快照恢复（`node:sqlite` 后端 50 元素）（**33 断言**，三个种子各跑一遍全绿）。⚠️ fuzz 断言**只写「不能发生的事」**（既有元素几何不变、索引不污染、进程不崩），**不断言「随机输入必须被拒绝」**——合法随机字节有极小概率恰为合法 update，断言写错会变成随机红灯 |
 
-npm scripts：`npm run smoke` / `smoke:compiled` / `smoke:sync` / `smoke:gossip` / **`smoke:m1`** / **`smoke:m1b`** / **`smoke:m1c`** / **`smoke:m2`** / **`smoke:m2p`** / **`bench:render`** / **`build:browser`** / **`smoke:m3`** / **`smoke:m4`** / **`smoke:m4b`** / **`smoke:m5`** / **`smoke:m5b`** / **`smoke:m5c`** / **`smoke:m5c-e2e`** / **`smoke:m5d`** / **`build:app`** / **`smoke:m5d-e2e`** / **`smoke:m5e-e2e`** / **`smoke:m5f`** / **`smoke:m5f-latency`** / **`smoke:m5g-reconnect`** / **`smoke:m5g-catchup`** / **`smoke:m5g-malicious`** / `probe`。
+npm scripts：`npm run smoke` / `smoke:compiled` / `smoke:sync` / `smoke:gossip` / **`smoke:m1`** / **`smoke:m1b`** / **`smoke:m1c`** / **`smoke:m2`** / **`smoke:m2p`** / **`bench:render`** / **`build:browser`** / **`smoke:m3`** / **`smoke:m4`** / **`smoke:m4b`** / **`smoke:m5`** / **`smoke:m5b`** / **`smoke:m5c`** / **`smoke:m5c-e2e`** / **`smoke:m5d`** / **`build:app`** / **`smoke:m5d-e2e`** / **`smoke:m5e-e2e`** / **`smoke:m5f`** / **`smoke:m5f-latency`** / **`smoke:m5g-reconnect`** / **`smoke:m5g-catchup`** / **`smoke:m5g-malicious`** / **`smoke:m6-fuzz`** / `probe`。
 | `probe-peer-id.mjs` | 校验 `@libp2p/peer-id` 导出 `peerIdFromPublicKey` 等 |
 | `probe-framing.mjs` | 校验 lib0 `readVarUint` 在字节不足时的行为与 `dec.pos` 语义 |
 
@@ -2049,6 +2277,12 @@ multiaddrs:
 | **M5 断线重连** | 3 节点、**离线 60s**（编辑 12 批）、**两个场景**：A 应用层 `provider.stop()`→`provider.start()`（**545ms** 收敛）、B 网络层断连→重拨（**757ms** 收敛）；重连后三节点 stateVector **逐字相等**、逐元素几何 **140/140 与 260/260 一致**、**零丢失**、`peerSyncs` +2/+1（证明走主动重同步）；**anti-entropy 关闭**（见 A.20.1） |
 | **M5 1 万元素晚加入追平** | 1 万元素、全量差量 **2.44 MiB**（> 单帧上限 2.44 倍）走 **bulk 分片通道**（56 片 / 4 次传输）；3 轮全新节点追平 **759–911ms**（两轮采样，门槛 2000ms）；计时从 `dial()` 前起算；**anti-entropy 关闭**（见 A.20.2） |
 | **M5 恶意输入** | **裸 rbush 控制组**（NaN → `search()` 1 条变 0 条）+ SpatialIndex 硬边界 + `writeElement` 拒绝 6 类非法元素 + `readElement` 非法返回 null + **端到端恶意 peer**（index size 不变 / 白板不空白 / 渲染无恶意元素 / 进程不崩 / 正常元素仍能同步）+ 超大 update 被守卫拒收 + 畸形 bulk 帧不崩，**24/24 PASS**（见 A.20.3） |
+| **M6 元素数限额** | `MAX_ELEMENT_COUNT` 从「只定义未强制」变成**真强制**：本地新增元素达上限 → **硬拒绝**（`limit-exceeded`）、**改已有元素仍允许**、`limit=0` = 不限制、`evaluateBudget` 的 `ok`/`exceeded` 标志正确；**远端超限只告警不丢弃**（端到端：远端 10 元素 vs 配额 5 → 远端元素仍在、`elementLimitExceeded=5`、报出 `limit/element-count-exceeded`）（见 A.21.2 / A.21.3） |
+| **M6 元素计数 O(1)** | 限额判定与监控读的元素数用 **observer 维护的 O(1) 计数**（不是 `Y.Map.size`——那是 O(n) 全量物化）；本地写 / 远端 update / 单事务批量写 / 混合写 / 删除五种情形下计数 **== 真实存活条目数**；读 2000 次计数 **0.5ms**（门槛 150ms）；**A/B 实测**：同一 1 万元素文档构建 **316ms（v2.6 基线）→ 7.2 秒（O(n²) 初版）→ 329ms（定稿）**（见 §10.12.1 / A.21.2） |
+| **M6 错误上报** | 8 类 `ProviderErrorCategory` 齐全；畸形 bulk 帧 → `bulk/malformed-chunk`；守卫拒收 → `guard/<reason>`；帧体积超限 → `guard/payload-too-large`；远端配额超限 → `limit/element-count-exceeded`；**reporter 抛异常被吞**（见 A.21.3） |
+| **M6 监控** | `provider.health()` 返回 running / peers / elements / maxElementCount / elementLimitExceeded / errors / rejected / bulk；`provider.metricsSnapshot()` 是**深拷贝**（改返回值不影响内部状态）（见 A.21.3） |
+| **M6 fuzz 无崩溃** | **定种 PRNG**，三个种子各跑一遍全绿（`20261230` / `1` / `987654321`，**33/33 断言**）：400 条随机字节 update、40 次截断 update、300 条畸形 bulk 帧、200 次喂重组器、300 个畸形元素 payload **全部不崩**；**既有 20 元素几何完全不变**（条目 20 → 20）；**索引不被污染**（包围盒全有限）（见 A.21.1） |
+| **M6 快照恢复** | Node 侧 `node:sqlite` 后端：50 元素写入 → 销毁 doc → 新 doc `restore()` → **元素数 50 一致**、**逐元素几何完全一致**、**`stateVector` 逐字节相等**（见 A.21.4） |
 
 **尚未实测**（属于 §13 测试矩阵里后续阶段要做的事，本文任何指标都不代表它们已通过）：
 
@@ -2069,6 +2303,14 @@ multiaddrs:
     超大 update / 非法坐标 / NaN 坐标 → 不崩溃、不进索引、不被渲染。
     **仍未实测**：加密与鉴权的抗攻击性（§9 为设计，未做渗透验证）、
     ⚠ **元素级 DoS 面**（`MAX_ELEMENT_COUNT` 只定义未强制，见 §10.11.4）。
+  - ⚠️ **v2.7 更新**：**元素级 DoS 面已部分闭合**（见 A.21.2 / A.21.3）——
+    `MAX_ELEMENT_COUNT` 现已**真正生效**（本地新增硬拒绝 / 远端只告警不丢弃）。
+    **仍未实测**：**跨节点元素数硬限额**（需换模型，属 v2）、**`MAX_PATH_POINTS` 仍只定义未强制**、
+    **加密与鉴权的抗攻击性**（§9 为设计，未做渗透验证）。
+- **快照恢复**（§11.1）
+  - ⚠️ **v2.7 更新**：**Node 侧已实测**（见 A.21.4，`smoke:m6-fuzz` G 组，SQLite 后端 50 元素，
+    元素数 / 逐元素几何 / `stateVector` 全部一致）；浏览器端 IndexedDB 单点早已实测（见 A.8）。
+    **仍未实测**：**跨浏览器 + 跨后端**的组合恢复场景、**崩溃中途**的持久化恢复（只测了正常销毁）。
 - 50 peer / 1 万元素 / 60fps 的性能指标（本文给出的是**目标值**，不是实测值）
   - ⚠️ v1.8 更新：其中**单客户端 1 万元素的渲染帧率已实测**（见 A.12），但 **50 peer 并发协同**场景仍未实测
 - 加密与鉴权的抗攻击性（§9 为设计，未做渗透验证）
@@ -2212,6 +2454,17 @@ multiaddrs:
 110. ⚠️ **追平 / 重连类测试必须关掉 anti-entropy**（`antiEntropyIntervalMs: 0`）：否则 30s 的兜底会把「靠兜底补齐」伪装成「主动追平 / 重连成功」。判定办法是断言 `metrics.peerSyncs` 增量 > 0 —— **兜底路径不会走主动同步**。（v2.6）
 111. ⚠️ **`MAX_ELEMENT_COUNT`（20 万）只定义、未在任何地方强制**：`packages/core/src/protocol/constants.ts` 里定义了它，但**没有任何代码路径检查它** → 元素级 DoS 面仍在。本轮**如实标注为已知缺口、未修**（见 §10.11.4）。对比例：单帧 1 MiB 与单流 8 MiB 两道上限**是真的在代码里生效**（本轮实测过）。 （v2.6）
 112. **`Y.Doc.off()` 与 `awareness.off()` 均存在**；libp2p 3.x 的 `peer:disconnect` 在 `connection-manager/index.js:277` 发射、`detail` 是 **PeerId 对象**；`unhandle(protocols, options?)` 与 `Connection.close(options?)` 都存在（`stop()` 里的 `unhandle` 要 `await`）。（v2.6）
+113. ⚠️ **`BulkAssembler.accept()` 对「畸形」与「还没收齐」都返回 `null`**：不能靠返回值判断帧是否畸形。判定畸形必须**先独立解码**（`decodeBulkFrame(frame)` 解不出结构 → 才是真畸形 → 计数 + 丢弃该片 + `continue`，**不掐流**）。provider 里有两处收帧点（sync handler 与 `syncWith`），两处都要判。（v2.7）
+114. ⚠️ **CRDT 语义下远端写入无法单方丢弃**：元素数配额若对远端做硬丢弃，会与对端产生**不可修复的分歧**（一边有、一边没有，且没有「谁对」）。因此元素数限额的口径只能是「**本地硬拒绝 + 远端只告警**」；跨节点硬限额必须换模型（元素分区 + 房间级配额协商）。（v2.7）
+115. **`SpatialIndex` 的条目字段是 `id / z / minX / minY / maxX / maxY`**，**没有 `x/y/w/h`**：断言「索引项几何」必须用 `minX/minY/maxX/maxY`，用 `x/y/w/h` 会静默拿到 `undefined` 并让断言变成假通过。（v2.7）
+116. ⚠️ **fuzz 断言不能写「随机输入必须被拒绝」**：合法随机字节有极小概率恰为合法 update，写死「必须拒绝」会变成**随机红灯**。正确口径是断言「**不能发生的事**」：进程不崩、既有元素几何不变、索引不被污染。本轮第一版就踩了这个（把 `count === accepted + rejected` 写成断言，实际被拒元素**根本不写进文档**，正确关系是 `count === accepted`）。（v2.7）
+117. **fuzz 必须用定种 PRNG**（本项目用 mulberry32，种子可用 `M6_FUZZ_SEED` 覆盖）：随机数不固定 → 失败无法复现 → fuzz 脚本会变成「玄学测试」。本轮三个种子各跑一遍全绿。（v2.7）
+118. ⚠️ **workspace 包的主入口不导出新模块 = 脚本直接报错**：`packages/net/src/index.ts` 若不 `export * from './errors.js'`，`import { createCollectingReporter } from '@libp2p-whiteboard/net'` 会抛 `does not provide an export named 'createCollectingReporter'`。浏览器入口 `browser.ts` 也要同步导出。（v2.7）
+119. ⚠️⚠️ **yjs 的 `Y.Map.size` 不是 O(1)**，实现是 `[...createMapIterator(this)].length`（**把整个 map 物化成数组再取长度**，`node_modules/yjs/dist/yjs.cjs`）。所以「每次写入前读一次 `map.size`」= **O(n) 每次**，铺 1 万个元素就是 **O(n²)**。**实测**：同一份 1 万元素文档，v2.6 基线 **316ms** → 加了 size 读之后 **7.2 秒**（23 倍）→ 改用 observer 维护的 O(1) 计数后 **329ms**。而 `map.has` 是 **O(1)**（`typeMapHas` → `this._map.has(key)`）—— **只有 `size` 有毒**。（v2.7）
+120. **O(1) 元素计数的实现口径**：用 `map.observe` 维护存活条目数（新增 +1 / 删除 -1 / 改值不变；**远端 update 应用到本地 doc 时同样触发 observer，所以远端元素也计入**），再叠加一个 `pending` 计数（本事务内同步写入的新增条目数，observer 到事务结束才结算）—— 这样「一个事务里批量写 N 个元素」也能被限额正确拦下。计数只可能**偏大**（如同一事务里「加完又删」的 key 不会被单独结算），偏大 = 更早拒绝 = 安全方向。（v2.7）
+121. ⚠️ **本版 yjs 的 `YMapEvent.keysChanged` 是 `Set<string>`**（只有变化的 key），**拿不到每个 key 的动作**；动作在 **`event.changes.keys`**（`Map<string, {action: 'add'|'update'|'delete', oldValue}>`）里。写错成「遍历 `keysChanged` 取 `[key, change]`」会**静默什么都不做**（`change` 是字符串，`change.action` 是 `undefined`）—— 症状是**远端元素到达后计数不涨**，当时 `smoke:m6-fuzz` 的三条远端断言直接红。（v2.7）
+122. **限额判定与 `provider.health()` 的元素数都走这个 O(1) 计数**，所以它的一致性要单独测：本地写 / 远端 update / 单事务批量写 / 混合写 / 删除**五种情形**下断言「计数 == `elementsMap(doc).size`」，外加一条**读计数是常数时间**的门槛断言。（v2.7）
+123. **性能回退要靠 A/B 对照定性，不能靠猜**：本轮两条回归（`smoke:m2p` doc build 超时、`smoke:m5b` 场景 D fps 19.8）看起来像 flaky，实际 `git stash` 回退到 v2.6 重建后同一条 `smoke:m2p` 只要 **316ms** —— 立刻定位到是**本轮改动引入的**而不是环境抖动。（v2.7）
 
 ### A.6 M1 里程碑烟测实测输出（`npm run smoke:m1`，2026-12-29，44/44 PASS）
 
@@ -3919,6 +4172,10 @@ M5 第六轮 ③  恶意输入（超大 update / 非法坐标 / NaN 坐标 → �
 
 ⚠️ **未修的已知缺口**：`MAX_ELEMENT_COUNT`（20 万）**只定义、未在任何地方强制** → 元素级 DoS 面仍在。
 
+> ⚠️ **v2.7 更新**：这个缺口**已闭合** —— `MAX_ELEMENT_COUNT` 现已真正生效，
+> 口径为「**本地新增硬拒绝 / 改已有元素不受限 / 远端只告警不丢弃**」（见 §9.4.1、§10.12.1、附录 A.21.2 / A.21.3）。
+> **跨节点元素数硬限额**仍需换模型，属 v2。
+
 #### A.20.5 全量回归（v2.6，M5 第六轮落地后，2026-12-30）：**25 条命令，25 条 exit=0**
 
 | 命令 | 结果 |
@@ -3954,6 +4211,185 @@ M5 第六轮 ③  恶意输入（超大 update / 非法坐标 / NaN 坐标 → �
 > 本轮全量回归**串行单跑**（两个同机 libp2p 脚本同时跑会互相拖慢到秒级，见 A.5 第 103 条）。
 > 三个新脚本的耗时之所以比专项跑短，是因为**专项跑是第一次冷启动**（含节点建链、模块加载）；
 > 全量回归时前面的脚本已经把进程与端口预热了。
+
+---
+
+### A.21 M6 第一轮实测输出（元素数限额 / 错误上报 / 监控 / fuzz + 快照恢复）
+
+本轮把 §12 里 M6 的四项**本机可测**能力落地并实测：元素数限额、错误上报通道、监控（健康 / 指标快照）、
+fuzz 烟测；顺带补上了 §11.1 一直标「未实测」的**快照恢复**（Node 侧 `node:sqlite` 后端）。
+
+**跨网压测、发布打包、浏览器端内测包不在本轮**（见 §12 的 M6 行「未做项」）。
+
+#### A.21.1 fuzz 烟测（`npm run smoke:m6-fuzz`，**33/33 PASS**）
+
+`tools/smoke/m6-fuzz-smoke.mjs`，**定种 PRNG**（mulberry32，种子默认 `20261230`，可用 `M6_FUZZ_SEED` 覆盖）。
+
+| 组 | 测什么 | 断言 |
+|---|---|---|
+| A | 元素数配额（本地） | 7 |
+| A2 | 元素计数一致性（O(1) 计数缓存） | 6 |
+| B | 随机畸形 CRDT update | 3 |
+| C | 随机畸形 bulk 帧 | 4 |
+| D | 随机畸形元素 payload | 2 |
+| E/F | 端到端错误上报 + 远端配额告警 | 7 |
+| G | 快照恢复（SQLite 后端 50 元素） | 3 |
+
+三个种子各跑一遍，**全部 33/33 PASS**：
+
+| 种子 | 结果 |
+|---|---|
+| `20261230`（默认） | **33/33 PASS** |
+| `1` | **33/33 PASS** |
+| `987654321` | **33/33 PASS** |
+
+**怎么读这组数字**：
+
+- **B 组断言只写「不能发生的事」**：随机 400 条字节 update 全部**抛错且不崩**、截断 40 次不崩、
+  **既有 20 元素几何完全不变**（条目 20 → 20）。**没有**断言「随机输入必须被拒绝」——
+  合法随机字节有极小概率恰为合法 update，断言写死会变成**随机红灯**（本轮第一版就踩了这个坑，见 A.5 第 116 条）。
+- **C 组**：300 条畸形 bulk 帧 decode **0 抛错**（其中 182 条安全返回 `null`）、200 次喂重组器 **0 抛错**；
+  **7 片乱序重组出 102400 B 完全一致**（乱序不是问题）、**重复片不影响重组**。
+- **D 组**：300 个畸形元素 payload → **接受 4 / 拒绝 296**；**索引里只有那 4 个且包围盒全有限**
+  （= 畸形元素**没污染索引**）。
+- **E/F 组**：error-reporter 确实收到 `bulk/malformed-chunk` 与 `guard/payload-too-large`；
+  **远端 10 元素 vs 配额 5 → 远端元素未被丢弃**且 `elementLimitExceeded=5`（按应用 update 次数计）。
+- **G 组**：50 元素写入 → 销毁 → 新 doc `restore()` → **元素数 50 一致**、**逐元素几何完全一致**、
+  **`stateVector` 逐字节相等**。
+- **A2 组**：见 A.21.2 —— 计数与真实存活条目数在五种情形下逐项相等，且读计数是常数时间。
+
+#### A.21.2 元素数限额（本地硬拒绝）
+
+```
+A. 元素数配额
+  PASS  limit-default-is-max-element-count  (默认上限=200000)
+  PASS  limit-allows-up-to-cap  (写入 5/5)
+  PASS  limit-blocks-new-element  (超限后新增被拒)
+  PASS  element-budget-matches-limit  (预算与上限一致)
+  PASS  limit-allows-update-existing  (改已有元素 ok=true)
+  PASS  limit-zero-means-unlimited  (写入 50/50)
+  PASS  budget-exceeded-flag  (exceeded=true)
+```
+
+口径（与 §9.4.1 一致）：
+
+| 路径 | 行为 |
+|---|---|
+| 本地**新增**元素且已达上限 | **硬拒绝**（`ElementWriteRejection = 'limit-exceeded'`） |
+| 本地**改已有**元素 | **仍允许**（房间满了也不至于谁都改不动） |
+| `limit = 0`（或负数） | **不限制** |
+| **远端** update 超配额 | **只告警、不丢弃**（`elementLimitExceeded++` + 报 `limit/element-count-exceeded`） |
+
+`writeElement()` 现在是 `writeElementDetailed(...).ok` 的薄封装 —— **默认上限 20 万，行为向后兼容**。
+
+#### A.21.2b 元素计数一致性（O(1) 计数缓存）
+
+```
+A2. 元素计数一致性
+  PASS  count-matches-live-entries-after-local-writes  (count=100 size=100)
+  PASS  count-matches-live-entries-after-remote-update  (count=30 size=30)
+  PASS  count-matches-live-entries-after-single-transaction-batch  (count=20 size=20)
+  PASS  count-matches-live-entries-after-mixed-writes  (count=31 size=31)
+  PASS  count-matches-live-entries-after-delete  (before=3 after=2 size=2)
+  PASS  count-read-is-constant-time  (读 2000 次计数 0.5ms（门槛 150ms）sink=6000000)
+```
+
+**为什么要有这 6 条**：限额判定与 `provider.health()` 读的元素数都来自这个 O(1) 计数，
+而它有「远端 update / 单事务批量写 / 删除」这些**容易写错的分支**，
+所以每一种都断言「计数 == `elementsMap(doc).size`」（真实存活条目数）。
+
+**本轮在这里踩的两个坑**（都已修，并写进 §10.12.1 与 A.5）：
+
+1. **yjs 的 `Y.Map.size` 是 O(n)**（实现是 `[...createMapIterator(this)].length`，
+   整个 map 物化成数组）—— 初版每次写入读一次 size → 写入口 O(n²)。
+   **A/B 实测（同一台机器、同一份 1 万元素文档）**：
+
+   | 写法 | 构建耗时 |
+   |---|---|
+   | v2.6 基线（只校验合法性） | **316ms** |
+   | v2.7 初版（每次写入读 `map.size`） | **7.2 秒**（23 倍）→ `smoke:m2p` FAIL（门槛 5000ms）、`smoke:m5b` FAIL（场景 D fps 19.8 < 30） |
+   | v2.7 定稿（observer 维护 O(1) 计数） | **329ms** → 两条回归全部恢复 PASS |
+
+2. **本版 yjs 的 `YMapEvent.keysChanged` 是 `Set<string>`**，
+   **拿不到每个 key 的动作**；动作在 `event.changes.keys`
+   （`Map<string, {action, oldValue}>`）。写错成「遍历 `keysChanged` 取 `[key, change]`」
+   会**静默什么都不做** —— 症状是**远端元素到达后计数不涨**
+   （当时 `smoke:m6-fuzz` 的三条远端断言直接红：远端收到 0 个元素）。
+
+#### A.21.3 错误上报 + 监控（端到端）
+
+```
+E/F. 错误上报与远端配额告警
+  PASS  error-reporter-received-malformed-bulk  (bulk/malformed-chunk)
+  PASS  error-reporter-received-guard-rejection  (guard/payload-too-large)
+  PASS  remote-over-limit-is-not-dropped  (远端元素仍在)
+  PASS  remote-over-limit-reported  (elementLimitExceeded=5)
+  PASS  health-snapshot-complete  (running/peers/elements/maxElementCount/…)
+  PASS  metrics-snapshot-is-deep-copy  (改副本不影响内部状态)
+```
+
+- **畸形 bulk 帧**的识别方式有坑：`BulkAssembler.accept()` 对「畸形」与「还没收齐」都返回 `null`，
+  所以 provider 先调 `decodeBulkFrame(frame)` —— 解不出结构才是**真畸形**（见 A.5 第 113 条）。
+- **reporter 自己抛异常会被吞掉**：上报通道不该反过来把业务打挂。
+
+#### A.21.4 快照恢复（Node 侧 `node:sqlite` 后端）
+
+```
+G. 快照恢复（SQLite 后端）
+  PASS  snapshot-restore-element-count  (50 → 50)
+  PASS  snapshot-restore-geometry-identical  (逐元素几何完全一致)
+  PASS  snapshot-restore-state-vector-equal  (stateVector 逐字节相等)
+```
+
+口径：写 50 元素 → `persistence.flush()` → 销毁 doc → **新 doc `restore()`** →
+元素数、逐元素几何、`Y.encodeStateVector` 三者全部一致。
+
+**仍未实测**：跨浏览器 + 跨后端的组合恢复场景、**崩溃中途**的持久化恢复（本轮只测了正常销毁）。
+
+#### A.21.5 全量回归（v2.7，M6 第一轮落地后，2026-12-30）：**26 条命令，26 条 exit=0**
+
+> **本轮跑了两遍全量回归**。第一遍（限额初版，元素计数还读 `Y.Map.size`）**2 条失败**：
+> `smoke:m2p`（doc build 7274ms，门槛 5000ms）与 `smoke:m5b`（场景 D fps 19.8，门槛 30fps）。
+> 独立串行复跑**仍然失败**（7194ms / fps 19.7）→ 判定为**本轮引入的真实性能回退**，不是 flaky；
+> 用 `git stash` 回退到 v2.6 重建做 **A/B 对照**（同一条 m2p = 316ms PASS）→ 定位到根因并修掉（见 §10.12.1 / A.21.2b）。
+> 下表是**修复后**的回归结果。**阈值全程未做任何放宽。**
+
+| 命令 | 结果 | 耗时 |
+|---|---|---|
+| `npm run build` | PASS（`tsc -b`，零类型错误） | 1.1s |
+| `npm run smoke` | PASS | 8.3s |
+| `npm run smoke:compiled` | PASS（10 断言） | 4s |
+| `npm run smoke:sync` | PASS（5 断言） | 12.5s |
+| `npm run smoke:gossip` | PASS | 5.1s |
+| `npm run smoke:m1` | PASS | 9.3s |
+| `npm run smoke:m1b` | PASS | 23.9s |
+| `npm run smoke:m1c` | PASS | 4s |
+| `npm run smoke:m2` | PASS（30 断言） | 1s |
+| **`npm run smoke:m2p`** | **PASS（18 断言）** —— **本轮修复前 FAIL（7274ms > 5000ms 门槛），修复后 2.5s** | 2.5s |
+| `npm run smoke:m3` | PASS（19 断言，真 Chrome 经 relay 双向同步） | 12.4s |
+| `npm run smoke:m4` | PASS（31 断言） | 6.1s |
+| `npm run smoke:m4b` | PASS（22 断言） | 8.9s |
+| `npm run smoke:m5` | PASS（48 断言） | 1.1s |
+| **`npm run smoke:m5b`** | **PASS（28 断言，真 Chrome rAF 三场景 + 像素级探针）** —— **本轮修复前 FAIL（场景 D fps 19.8 < 30），修复后 fps 42.2** | 71.4s |
+| `npm run smoke:m5c` | PASS（47 断言） | 1.1s |
+| `npm run smoke:m5c-e2e` | PASS（19 断言，真 Chrome + CDP 真鼠标事件） | 4.9s |
+| `npm run smoke:m5d` | PASS（38 断言，Node 侧多节点） | 6.4s |
+| `npm run smoke:m5d-e2e` | PASS（36 断言，真 Chrome ↔ 原生多节点） | 12.5s |
+| `npm run smoke:m5e-e2e` | PASS（36 断言，relay + 原生 + 两个真 Chrome 同房） | 25.5s |
+| `npm run smoke:m5f` | PASS（19 断言）—— 收敛性 + 晚加入一致性，见 A.19.1 / A.19.2 | 199.5s |
+| `npm run smoke:m5f-latency` | PASS（10 断言）—— 增量同步延迟，见 A.19.3 | 612s |
+| `npm run smoke:m5g-reconnect` | PASS（14 断言）—— 断线重连，见 A.20.1 | 133s |
+| `npm run smoke:m5g-catchup` | PASS（15 断言）—— 1 万元素晚加入追平，见 A.20.2 | 7s |
+| `npm run smoke:m5g-malicious` | PASS（24 断言）—— 恶意输入，见 A.20.3 | 10.2s |
+| **`npm run smoke:m6-fuzz`** | **PASS（33 断言）** —— 本轮新增：元素数限额 / O(1) 计数一致性 / 错误上报 / 监控 / 快照恢复，见 A.21.1–A.21.4 | 9.6s |
+
+> **本轮 26 条命令全部 exit=0，0 条 flaky。**
+> 与 v2.6 那轮（25 条）相比**多了 `smoke:m6-fuzz`**；其余 25 条全部保持 PASS。
+> **阈值未做任何放宽**：m2p 仍按 5000ms、m5b 场景 D 仍按 30fps 断言——两条恰恰是被本轮改动打爆、
+> 靠修产品代码（不是调阈值）才恢复成 PASS 的。
+>
+> `smoke:m5f` / `smoke:m5f-latency` 的耗时与 v2.6 那轮同量级（199.5s vs 210.5s、612s vs 612.5s），
+> **限额与计数改动没有给重载路径带来可见负担**。
 
 ---
 

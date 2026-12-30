@@ -17,6 +17,7 @@ export * from './browser-node.js'
 export * from './discovery.js'
 export * from './guard.js'
 export * from './provider.js'
+export * from './errors.js'
 
 // 浏览器端要用 Awareness（provider 的构造参数之一），直接从 y-protocols 转出，
 // 免得页面再去解析裸模块说明符（浏览器没有 import map 之外的解析能力）。
@@ -98,6 +99,12 @@ export {
   validateGeometry,
   validateElement,
   isValidRect,
+  // limits（元素数配额）
+  DEFAULT_MAX_ELEMENT_COUNT,
+  evaluateBudget,
+  countElements,
+  elementBudget,
+  writeElementDetailed,
 } from '@libp2p-whiteboard/core'
 export type {
   Origin,
@@ -117,4 +124,8 @@ export type {
   BulkHeader,
   ElementInvalidReason,
   ElementValidation,
+  ElementBudget,
+  ElementWriteRejection,
+  ElementWriteResult,
+  WriteElementOptions,
 } from '@libp2p-whiteboard/core'

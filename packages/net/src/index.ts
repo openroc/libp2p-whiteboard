@@ -6,4 +6,5 @@
 export * from './discovery.js'
 export * from './guard.js'
 export * from './provider.js'
+export * from './errors.js'
 export * from './node.js'

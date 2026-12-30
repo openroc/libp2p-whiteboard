@@ -34,10 +34,19 @@ import {
   BULK_THRESHOLD_BYTES,
   encodeBulkChunk,
   isBulkFrame,
+  decodeBulkFrame,
   splitIntoChunks,
+  countElements,
+  MAX_ELEMENT_COUNT,
   type Origin,
 } from '@libp2p-whiteboard/core'
 import { RoomGuard, type GuardOptions, type GuardRejectReason } from './guard.js'
+import {
+  emptyErrorCounts,
+  type ErrorReporter,
+  type ProviderErrorCategory,
+  type ProviderErrorEvent,
+} from './errors.js'
 
 export const SYNC_PROTOCOL = '/whiteboard/sync/1.0.0'
 export const AWARE_PROTOCOL = '/whiteboard/awareness/1.0.0'
@@ -75,6 +84,10 @@ export interface ProviderMetrics {
   bulkTransfersReceived: number
   /** 因超出字节上限被丢弃的 bulk 传输次数 */
   bulkRejected: number
+  /** 按分类计数的错误条数（错误上报通道，详见 errors.ts） */
+  errorsReported: Record<ProviderErrorCategory, number>
+  /** 远端写入导致元素数超出配额的事件次数（只告警、不丢弃，详见 limits.ts） */
+  elementLimitExceeded: number
 }
 
 export interface ProviderOptions extends GuardOptions {
@@ -94,6 +107,10 @@ export interface ProviderOptions extends GuardOptions {
   initialSyncBackoffMs?: number
   /** 是否在同步差量的同时交换全量 awareness（默认开） */
   awarenessExchange?: boolean
+  /** 错误上报回调：Provider 每次出错都会调一次（默认不回调 = 保持静默） */
+  onError?: ErrorReporter
+  /** 元素数配额（默认 `MAX_ELEMENT_COUNT` = 20 万）；传 0 或负数 = 不限制 */
+  maxElementCount?: number
 }
 
 /** 一次主动同步（入房 / 重连）的结果 */
@@ -118,6 +135,32 @@ export interface AntiEntropyReport {
   pushed: number
   /** 出错的 peer 数 */
   errors: number
+}
+
+/** 健康快照（监控 / 状态栏用） */
+export interface ProviderHealth {
+  /** Provider 是否在运行 */
+  running: boolean
+  /** 本 topic 上的订阅 peer 数（含自己） */
+  peers: number
+  /** 文档里的元素条目数 */
+  elements: number
+  /** 生效的元素数配额 */
+  maxElementCount: number
+  /** 远端写入导致超配额的事件次数 */
+  elementLimitExceeded: number
+  /** 按分类计数的错误条数 */
+  errors: Record<ProviderErrorCategory, number>
+  /** 按原因分类的守卫拒绝条数 */
+  rejected: Record<GuardRejectReason, number>
+  /** bulk 分片通道的计数 */
+  bulk: {
+    transfersSent: number
+    chunksSent: number
+    chunksReceived: number
+    transfersReceived: number
+    rejected: number
+  }
 }
 
 type AnyStream = any
@@ -176,6 +219,8 @@ export class Libp2pYjsProvider {
     bulkChunksReceived: 0,
     bulkTransfersReceived: 0,
     bulkRejected: 0,
+    errorsReported: emptyErrorCounts(),
+    elementLimitExceeded: 0,
   }
 
   /** 房间守卫：鉴权 + 限流 + 体积上限 */
@@ -188,6 +233,10 @@ export class Libp2pYjsProvider {
   private readonly initialSyncAttempts: number
   private readonly initialSyncBackoffMs: number
   private readonly awarenessExchange: boolean
+  /** 错误上报回调（可选） */
+  private readonly onError?: ErrorReporter
+  /** 元素数配额（<= 0 表示不限制） */
+  private readonly maxElementCount: number
   private antiEntropyTimer: ReturnType<typeof setInterval> | null = null
   private initialSyncTimer: ReturnType<typeof setTimeout> | null = null
   /** 已完成过一次主动同步的 peer，避免重复拨号 */
@@ -232,6 +281,8 @@ export class Libp2pYjsProvider {
     this.initialSyncAttempts = options.initialSyncAttempts ?? 6
     this.initialSyncBackoffMs = options.initialSyncBackoffMs ?? 400
     this.awarenessExchange = options.awarenessExchange ?? true
+    this.onError = options.onError
+    this.maxElementCount = options.maxElementCount ?? MAX_ELEMENT_COUNT
   }
 
   async start(): Promise<void> {
@@ -243,8 +294,9 @@ export class Libp2pYjsProvider {
     // 增量广播：本地变更 → topic
     this.docUpdateHandler = (update: Uint8Array, origin: unknown) => {
       if (origin === ORIGIN.GOSSIPSUB || origin === ORIGIN.SYNC || origin === ORIGIN.SNAPSHOT) return
-      safePublish(pubsub, this.topic, update, () => {
+      safePublish(pubsub, this.topic, update, (err) => {
         this.metrics.publishErrors++
+        this.report('publish', 'publish-failed', '向主 topic 广播失败', { detail: err })
       })
     }
     this.doc.on('update', this.docUpdateHandler)
@@ -256,6 +308,7 @@ export class Libp2pYjsProvider {
         const data = toBytes(detail.data)
         Y.applyUpdate(this.doc, data, ORIGIN.GOSSIPSUB as unknown as Origin)
         this.metrics.appliedUpdates++
+        this.checkRemoteElementBudget()
       } else if (detail.topic === this.awareTopic) {
         if (!this.acceptMessage(detail, 'awareness')) return
         awarenessProtocol.applyAwarenessUpdate(
@@ -274,8 +327,9 @@ export class Libp2pYjsProvider {
       const changed = added.concat(updated).concat(removed)
       if (changed.length === 0) return
       const payload = awarenessProtocol.encodeAwarenessUpdate(this.awareness, changed)
-      safePublish(pubsub, this.awareTopic, payload, () => {
+      safePublish(pubsub, this.awareTopic, payload, (err) => {
         this.metrics.publishErrors++
+        this.report('publish', 'awareness-publish-failed', '向 awareness topic 广播失败', { detail: err })
       })
     }
     this.awareness.on('update', this.awarenessUpdateHandler)
@@ -306,6 +360,13 @@ export class Libp2pYjsProvider {
             let frame = rawFrame
             if (isBulkFrame(frame)) {
               this.metrics.bulkChunksReceived++
+              if (decodeBulkFrame(frame) === null) {
+                // 头部自洽性检查没过（片数为 0 / 序号越界 / 总量超协议上限）
+                // → 这是**畸形帧**，必须计数并上报，不能悄悄当成分片攒着
+                this.metrics.bulkRejected++
+                this.report('bulk', 'malformed-chunk', '收到畸形的 bulk 分片帧（已丢弃）', { peer })
+                continue
+              }
               const complete = assembler.accept(frame)
               if (complete === null) continue // 等后续分片
               this.metrics.bulkTransfersReceived++
@@ -314,6 +375,7 @@ export class Libp2pYjsProvider {
 
             const { type, reply } = readSyncFrame(frame, this.doc)
             if (reply) this.sendSyncPayload(stream, reply)
+            this.checkRemoteElementBudget()
             if (type === SYNC_MESSAGE.STEP1) {
               // 对端给了我们的 state vector：再发一次自己的 step1，
               // 让对端也能把差量发给我们（双向同步的另一半）
@@ -321,8 +383,9 @@ export class Libp2pYjsProvider {
             }
           }
         }
-      } catch {
+      } catch (err) {
         this.metrics.streamErrors++ // 对端重置/关闭，属正常
+        this.report('stream', 'sync-stream-error', 'sync 流中断', { peer, detail: err })
       }
     })
 
@@ -349,8 +412,9 @@ export class Libp2pYjsProvider {
             awarenessProtocol.applyAwarenessUpdate(this.awareness, frame, ORIGIN.STREAM)
           }
         }
-      } catch {
+      } catch (err) {
         this.metrics.streamErrors++
+        this.report('stream', 'awareness-stream-error', 'awareness 流中断', { peer, detail: err })
       }
     })
 
@@ -501,6 +565,95 @@ export class Libp2pYjsProvider {
   }
 
   // ------------------------------------------------------------------
+  // 错误上报与健康快照（M6 加固轮）
+  // ------------------------------------------------------------------
+
+  /**
+   * 报一条错误：先计数，再交给调用方的 reporter。
+   *
+   * ⚠️ 计数**一定**会发生，reporter 挂了也不能影响计数
+   * （reporter 是用户的代码，它自己抛异常的话不能把 Provider 带崩）。
+   */
+  private report(
+    category: ProviderErrorCategory,
+    code: string,
+    message: string,
+    extra?: { peer?: string; detail?: unknown },
+  ): void {
+    this.metrics.errorsReported[category]++
+    if (!this.onError) return
+    const event: ProviderErrorEvent = {
+      category,
+      code,
+      message,
+      at: Date.now(),
+      ...(extra?.peer !== undefined ? { peer: extra.peer } : {}),
+      ...(extra?.detail !== undefined ? { detail: extra.detail } : {}),
+    }
+    try {
+      this.onError(event)
+    } catch {
+      // reporter 自身出错：吞掉（不能让它影响 Provider 的主流程）
+    }
+  }
+
+  /**
+   * 远端写入后检查元素数配额。
+   *
+   * ⚠️ **只告警、不丢弃**（limits.ts 顶部的口径说明）：
+   * CRDT 语义下丢弃远端写入会与对端产生分歧，且分歧不可修复。
+   */
+  private checkRemoteElementBudget(): void {
+    if (this.maxElementCount <= 0) return
+    const count = countElements(this.doc)
+    if (count <= this.maxElementCount) return
+    this.metrics.elementLimitExceeded++
+    this.report(
+      'limit',
+      'element-count-exceeded',
+      `远端写入使元素数达到 ${count}，超过配额 ${this.maxElementCount}（只告警，不丢弃远端写入）`,
+    )
+  }
+
+  /** 指标快照（深拷贝）：外部拿到后随便改都不会污染内部状态 */
+  metricsSnapshot(): ProviderMetrics {
+    return {
+      ...this.metrics,
+      rejected: { ...this.metrics.rejected },
+      errorsReported: { ...this.metrics.errorsReported },
+    }
+  }
+
+  /**
+   * 健康快照：给监控面板 / 状态栏用的一次性视图。
+   */
+  health(): ProviderHealth {
+    let peers = 0
+    try {
+      peers = this.node.services.pubsub.getSubscribers(this.topic)?.length ?? 0
+    } catch {
+      // pubsub 未就绪
+    }
+    const elements = countElements(this.doc)
+    return {
+      running: this.running,
+      peers,
+      elements,
+      maxElementCount: this.maxElementCount,
+      elementLimitExceeded: this.metrics.elementLimitExceeded,
+      errors: { ...this.metrics.errorsReported },
+      rejected: { ...this.metrics.rejected },
+      bulk: {
+        transfersSent: this.metrics.bulkTransfersSent,
+        chunksSent: this.metrics.bulkChunksSent,
+        chunksReceived: this.metrics.bulkChunksReceived,
+        transfersReceived: this.metrics.bulkTransfersReceived,
+        rejected: this.metrics.bulkRejected,
+      },
+    }
+  }
+
+  // ------------------------------------------------------------------
   // 入房 / 重连：主动双向同步（DESIGN.md §3 同步模型第 1 条）
   // ------------------------------------------------------------------
 
@@ -578,9 +731,13 @@ export class Libp2pYjsProvider {
           summary.synced++
           this.metrics.peerSyncs++
         }
-      } catch {
+      } catch (err) {
         summary.errors++
         this.metrics.peerSyncErrors++
+        this.report('sync', 'peer-sync-failed', '与房间内 peer 的主动同步失败', {
+          peer: id,
+          detail: err,
+        })
         continue
       }
       if (this.awarenessExchange) {
@@ -588,8 +745,12 @@ export class Libp2pYjsProvider {
           if (await this.exchangeAwarenessWith(peer, this.syncTimeoutMs)) {
             this.metrics.awarenessExchanges++
           }
-        } catch {
+        } catch (err) {
           // awareness 是 best-effort，失败不影响同步结果
+          this.report('awareness', 'exchange-failed', 'awareness 全量交换失败', {
+            peer: id,
+            detail: err,
+          })
         }
       }
     }
@@ -618,8 +779,12 @@ export class Libp2pYjsProvider {
         this.syncedPeers.add(id)
         this.metrics.peerSyncs++
       }
-    } catch {
+    } catch (err) {
       this.metrics.peerSyncErrors++
+      this.report('sync', 'peer-connect-sync-failed', '重连后的主动同步失败', {
+        peer: id,
+        detail: err,
+      })
       return
     }
     if (this.awarenessExchange) {
@@ -627,8 +792,12 @@ export class Libp2pYjsProvider {
         if (await this.exchangeAwarenessWith(roomPeer, this.syncTimeoutMs)) {
           this.metrics.awarenessExchanges++
         }
-      } catch {
+      } catch (err) {
         // best-effort
+        this.report('awareness', 'exchange-failed', '重连后的 awareness 交换失败', {
+          peer: id,
+          detail: err,
+        })
       }
     }
   }
@@ -708,6 +877,9 @@ export class Libp2pYjsProvider {
     )
     if (verdict.ok) return true
     this.metrics.rejected[verdict.reason]++
+    this.report('guard', verdict.reason, `消息被守卫拒绝（${channel}）`, {
+      peer: verdict.peerId,
+    })
     return false
   }
 
@@ -718,6 +890,7 @@ export class Libp2pYjsProvider {
     const verdict = this.guard.checkStreamPeer(peer)
     if (verdict.ok) return true
     this.metrics.rejected[verdict.reason]++
+    this.report('guard', verdict.reason, '流级准入被拒', { peer })
     return false
   }
 
@@ -726,6 +899,7 @@ export class Libp2pYjsProvider {
     const verdict = this.guard.checkStreamPayload(sizeBytes, peer)
     if (verdict.ok) return true
     this.metrics.rejected[verdict.reason]++
+    this.report('guard', verdict.reason, `帧体积超限（${sizeBytes} B）`, { peer })
     return false
   }
 
@@ -790,9 +964,13 @@ export class Libp2pYjsProvider {
           report.pushed++
           this.metrics.antiEntropyPushes++
         }
-      } catch {
+      } catch (err) {
         report.errors++
         this.metrics.antiEntropyErrors++
+        this.report('sync', 'anti-entropy-error', 'anti-entropy 与某个 peer 交互失败', {
+          peer: peerId,
+          detail: err,
+        })
       }
     }
     return report
@@ -845,6 +1023,11 @@ export class Libp2pYjsProvider {
         let frame = rawFrame
         if (isBulkFrame(frame)) {
           this.metrics.bulkChunksReceived++
+          if (decodeBulkFrame(frame) === null) {
+            this.metrics.bulkRejected++
+            this.report('bulk', 'malformed-chunk', '收到畸形的 bulk 分片帧（已丢弃）', { peer: String(peerId) })
+            continue
+          }
           const complete = assembler.accept(frame)
           if (complete === null) continue // 等后续分片
           this.metrics.bulkTransfersReceived++
@@ -854,6 +1037,7 @@ export class Libp2pYjsProvider {
         const theirSv = readSyncStep1StateVector(frame)
         if (theirSv !== null) theirStateVector = theirSv
         const { type, reply } = readSyncFrame(frame, this.doc)
+        this.checkRemoteElementBudget()
         if (reply) {
           // 自己的差量也可能很大（对端落后很多时）→ 同样要能走分片
           this.sendSyncPayload(stream, reply)

@@ -1,7 +1,7 @@
 # 去中心化无限画布白板：基于 libp2p + CRDT 的可行性修正与实现方案
 
-> 文档版本：v2.5
-> 编写日期：2026-12-28（M1 落地于 2026-12-29；M1 加固轮于 2026-12-29 收尾；真实浏览器 IndexedDB 实测于 2026-12-29 完成；M1 收尾轮于 2026-12-29 完成；M2 渲染层于 2026-12-29 落地并完成真机压测；M3 基础设施于 2026-12-30 落地并完成真 Chrome 经 relay 双向同步实测；M4 房间发现于 2026-12-30 落地，S1/S2/S4 三策略各跑通一条完整加入流程；M5 第一轮于 2026-12-30 落地，离屏缓存 / 增量渲染 / 抗锯齿 / 命中测试四项落地并完成真 Chrome 压测；M5 第二轮于 2026-12-30 落地，撤销/重做 / 在线成员栏 / 元素编辑交互三项落地并完成真 Chrome 端到端实测；M5 第三轮于 2026-12-30 落地，撤销/重做与成员栏完成**真多节点**联调：Node 侧双节点烟测 + 真 Chrome（浏览器节点 ↔ 原生节点）端到端；M5 第四轮于 2026-12-30 落地，**多浏览器并发同房**（relay + 原生节点 + 两个独立真 Chrome，三方互见与并发写收敛实测）+ **路径平滑默认开**；M5 第五轮于 2026-12-30 落地，**§11 的三项本机可测硬指标**全部压出实测值：收敛性（5 节点 / 10,000 次随机并发编辑 / 5 轮全收敛）、晚加入一致性（100/100 次 stateVector 与房内逐字相等）、增量同步延迟（10,000 次采样 × 4 对端 = 40,000 个样本））
+> 文档版本：v2.6
+> 编写日期：2026-12-28（M1 落地于 2026-12-29；M1 加固轮于 2026-12-29 收尾；真实浏览器 IndexedDB 实测于 2026-12-29 完成；M1 收尾轮于 2026-12-29 完成；M2 渲染层于 2026-12-29 落地并完成真机压测；M3 基础设施于 2026-12-30 落地并完成真 Chrome 经 relay 双向同步实测；M4 房间发现于 2026-12-30 落地，S1/S2/S4 三策略各跑通一条完整加入流程；M5 第一轮于 2026-12-30 落地，离屏缓存 / 增量渲染 / 抗锯齿 / 命中测试四项落地并完成真 Chrome 压测；M5 第二轮于 2026-12-30 落地，撤销/重做 / 在线成员栏 / 元素编辑交互三项落地并完成真 Chrome 端到端实测；M5 第三轮于 2026-12-30 落地，撤销/重做与成员栏完成**真多节点**联调：Node 侧双节点烟测 + 真 Chrome（浏览器节点 ↔ 原生节点）端到端；M5 第四轮于 2026-12-30 落地，**多浏览器并发同房**（relay + 原生节点 + 两个独立真 Chrome，三方互见与并发写收敛实测）+ **路径平滑默认开**；M5 第五轮于 2026-12-30 落地，**§11 的三项本机可测硬指标**全部压出实测值：收敛性（5 节点 / 10,000 次随机并发编辑 / 5 轮全收敛）、晚加入一致性（100/100 次 stateVector 与房内逐字相等）、增量同步延迟（10,000 次采样 × 4 对端 = 40,000 个样本）；**M5 第六轮于 2026-12-30 落地**，**§11 的另外三项本机可测硬指标**全部压出实测值：**断线重连**（离线 60s 编辑后重连，两个场景 stateVector 逐字相等、逐元素几何一致、零丢失）、**1 万元素晚加入追平**（759–911ms，门槛 2s）、**恶意输入**（超大 update / 非法坐标 / NaN 坐标 → 不崩溃、不进索引、不被渲染））
 > 全部依赖版本、API 形态与协议行为均在编写当天于 npm 实查 + 本地烟测验证，验证脚本见附录 A。
 > v1.1 变更：§7.4 组帧实现回填为实测通过形态（`writeUint8Array`）；§7.2 补齐 `safePublish`/超时/异常兜底；§7.2.1 补齐 `isMember`/`guardAccept`/`metrics` 定义；§14.1 修正 bootstrap 配置位置；附录 A 增补 `provider-smoke.mjs` 实测输出与**覆盖边界**。
 > v1.2 变更（搭建 `libp2p-whiteboard` 项目骨架时由 `tsc -b` 暴露）：§7.1 node 工厂改为**按实测 API** 重写 —— 补 `@libp2p/ping@3.1.22` 依赖（kad-dht 硬依赖）、`services` 改用 `ServiceFactoryMap<T>` 泛型形态（`ServiceMap & {...}` 交叉类型）、`ServiceMap` 从 `@libp2p/interface` 导入；§14.1 修正 `circuitRelayServer` 限流项的真实位置（`reservations.maxReservations`，无顶层 `maxReservations`/`limit`）；§4 版本矩阵补 `@libp2p/ping`。
@@ -86,6 +86,16 @@
 > - §13 测试矩阵补三行（**收敛性** / **晚加入一致性** / **增量同步延迟**）。
 > - 附录 A：新增 **A.19**（M5 第五轮实测输出：收敛性 + 晚加入一致性 + 延迟采样 + 本轮踩到的坑 + 全量回归表）；脚本表补 2 个新脚本与 2 个新 npm script（`smoke:m5f` / `smoke:m5f-latency`）；A.4 覆盖边界表补行并把「N=5 节点长跑」移出「尚未实测」清单；A.5 增补第 98–103 条事实；全量回归表补 v2.5 一轮。
 > - 本轮**关键结论**：两条坑都是**压测构造问题**，**不是产品缺陷** —— libp2p 的入站限流按远端 host IP 计（同机多节点共用一个桶），产品的守卫令牌桶按发布者计（25/s 匀速补充）。两者都**一个字没改**，压测侧分别用「拨号错峰 300ms」与「发布速率 20/s」规避。
+> **v2.6 变更（M5 第六轮：断线重连 / 1 万元素晚加入追平 / 恶意输入三项压出实测值）**：
+> - §10 新增 **§10.11 M5 第六轮已实现口径**：① **大差量分片通道**（`packages/core/src/protocol/bulk.ts`：sync 帧首 varUint 标签 `3`、阈值 64 KiB、单片 192 KiB、协议层硬顶 64 MiB；**体积判定作用在线上帧而非重组后载荷**）；② **三层输入校验**（`packages/core/src/validation.ts`：`readElement()` 判非法即不存在 / `SpatialIndex.upsert()`·`rebuild()` 作数据结构硬边界 / `writeElement()` 本地早失败）；③ **provider 生命周期修复**（`stop()` 解绑 doc/pubsub/awareness 监听 + 清 `syncedPeers`；新增 `peer:disconnect` 监听）。
+> - §11.1 回填**断线重连**（两个场景：应用层 `stop()`→`start()`、网络层断连→重拨）与**恶意输入**两行的实测值。
+> - §11.2 回填**晚加入追平（1 万元素）**：**759–911ms**（两轮采样，门槛 2s）。
+> - §12 把 M5 标为 **🚧 进行中（第六轮：§11 六项本机可测硬指标已实测）**。
+> - §13 测试矩阵补三行（**断线重连** / **1 万元素晚加入追平** / **恶意输入**）。
+> - 附录 A：新增 **A.20**（M5 第六轮实测输出 + 本轮定位并修掉的 **3 个真实产品缺陷** + **1 个如实标注的未修缺口** + 全量回归表）；脚本表补 3 个新脚本与 3 个新 npm script（`smoke:m5g-reconnect` / `smoke:m5g-catchup` / `smoke:m5g-malicious`）；A.4 覆盖边界表补三行并把「断线重连」「恶意输入」移出「尚未实测」清单；A.5 增补第 104–112 条事实；全量回归表补 v2.6 一轮。
+> - 本轮**修掉 3 个真缺陷**（与上一轮的「压测构造坑」性质完全不同——这次是**产品代码本身有洞**）：① **NaN 坐标毒化空间索引** → 一个恶意元素能让全房间白板**整片变空白**（裸 rbush 的 `search()` 因 NaN 比较恒 false 而**跳过整棵树**）；② **超过 1 MiB 的文档根本同步不过去**（1 万元素 = 2.44 MiB → 整帧被守卫拒收，§11.2 的实际表现是「**永不收敛**」而不是「慢」）；③ **`provider.stop()` 不摘监听器**（doc/pubsub/awareness 监听残留 + `syncedPeers` 不清理 → 重启后状态错乱）。
+> - 本轮**如实标注一个未修的已知缺口**：`MAX_ELEMENT_COUNT`（20 万）**只定义、未在任何地方强制** → 元素级 DoS 面仍在（详见 §10.11.4 与 A.20.4）。
+> - 本轮**踩到并写进文档的关键坑**：⚠️ **光 `conn.close()` 造不出离线窗口** —— kad-dht 给路由表里的 peer 打 `keep-alive-kad-dht` 标签，而 libp2p 的 `ReconnectQueue` 监听 `peer:disconnect`、只要对方带 keep-alive 标签就**立刻重拨**（retries = 5）。必须**先摘标签再关连接**（实测：不摘标签时连接 1s 内就被接回，离线窗口压根不存在）。
 
 ---
 
@@ -908,6 +918,10 @@ export class FrameReader {
 > 已验证的边界：
 > - `toBytes` 对 `Uint8ArrayList` 的处理依赖 `Uint8ArrayList` 暴露 `.subarray()`（libp2p 3.x 的 `MessageStream` 消息即为此类型）；正式代码建议直接 `import { Uint8ArrayList } from 'uint8arrays'` 并用 `uint8arrays.toUint8Array(data)`。
 > - 200KB 的帧在本机 TCP/Yamux 上是**整块**到达的，跨 chunk 组帧由 `provider-smoke.mjs` 里的两条强制切分单元断言覆盖（把一帧切成两半再喂入、一次喂入两帧），并非由网络路径实测得到。
+>
+> **v2.6 补充**：帧 payload 的**第一个 varUint** 除了 y-protocols 的 `0 / 1 / 2`，现在还可能是 **`3`（bulk 分片帧）** ——
+> 判别用 `isBulkFrame(frame)`（`packages/core/src/protocol/bulk.ts`），细节见 **§10.11.1**。
+> 老节点收到 bulk 帧只会当成「未知消息类型」而忽略 → **优雅降级**（不会追平，但不会崩）。
 
 ---
 
@@ -1540,19 +1554,123 @@ M5 第三轮验的是「浏览器 ↔ 原生」**两个**节点；本轮把节�
    **规避**：把发布速率压到 **20 次/秒**（< 25/s 的匀速补充速率），
    并显式断言 `rate-limited` 拒收数为 0。
 
+#### 10.11 M5 第六轮已实现口径（大差量分片通道 / 三层输入校验 / provider 生命周期修复）
+
+前四轮验**功能对不对**，第五轮验**指标达不达标**。本轮验的是**最危险的三类场景**：
+
+| §11 指标 | 脚本 | 规模 |
+|---|---|---|
+| §11.1 断线重连 | `tools/smoke/m5g-reconnect-smoke.mjs` | 3 节点，离线 60s 内编辑 12 批，两个场景（应用层 `stop()`→`start()` / 网络层断连→重拨） |
+| §11.2 晚加入追平（1 万元素） | `tools/smoke/m5g-catchup-smoke.mjs` | 1 万元素，全量差量 **2.44 MiB**，3 轮全新节点晚加入 |
+| §11.1 恶意输入 | `tools/smoke/m5g-malicious-smoke.mjs` | 超大 update / 非法坐标 / NaN 坐标 + **裸 rbush 控制组** |
+
+##### 10.11.1 大差量分片通道（bulk）
+
+**问题（实测，不是推演）**：y-protocols 的 sync 协议把「一步差量」编成**一帧**，
+而我们的守卫有一个**单帧 1 MiB 上限**（`MAX_UPDATE_BYTES`，§9.4）：
+
+- 1 万元素文档的**全量差量实测 2,558,189 字节（2.44 MiB）**，平均约 255.8 字节/元素；
+- 2.44 MiB > 1 MiB → **整帧被 `RoomGuard.checkStreamPayload()` 拒收** →
+  晚加入的节点**永远追不平**。
+
+也就是说：不是「慢」，而是**根本同步不过去**。§11.2 的门槛是 2s，
+而改这一层之前的实际表现是「**永不收敛**」。
+
+**方案**（`packages/core/src/protocol/bulk.ts`）：在 sync 帧的**第一个 varUint** 上加一个新标签。
+
+```
+varUint(BULK_TAG)      // 3
+varUint(transferId)    // 本次传输的编号（同一流内唯一）
+varUint(chunkIndex)    // 本片序号，从 0 开始
+varUint(chunkCount)    // 总片数
+varUint(totalBytes)    // 重组后的总字节数
+<本片原始字节>          // 帧的剩余部分
+```
+
+- `0 / 1 / 2` → y-protocols 原样的 step1 / step2 / update，**一个字都不改**；
+- `3` → bulk 分片帧；重组后的整体载荷**仍是一条完整的 sync 消息**，
+  接收端重组完毕后再交给 `readSyncFrame()` —— **解析路径与旧格式完全一致**；
+- 小差量（**≤ 64 KiB**）继续走旧格式 → 既有的 smoke、浏览器端、已部署节点**全都不受影响**；
+- 老节点收到 bulk 帧只会当成「未知消息类型」而忽略 → **优雅降级**（不会追平，但不会崩）。
+
+**关键决策：体积判定作用在「线上帧」，不是「重组后载荷」。**
+若按重组后的 2.44 MiB 去判断，接收端重组完的载荷会被**自己的 1 MiB 单帧守卫**拒收 —— bulk 白做。
+所以「要不要走 bulk」在**发送端按单片大小**决定，接收端按**线上帧**逐片过守卫。
+
+**边界（v1 容量上限，如实写明）**：
+
+| 常量 | 值 | 作用 |
+|---|---|---|
+| `BULK_THRESHOLD_BYTES` | 64 KiB | 超过它才走分片 |
+| `BULK_CHUNK_BYTES` | 192 KiB | 单片大小，**远低于** 1 MiB 单帧上限（安全余量 5.3 倍） |
+| `MAX_BULK_BYTES` | 64 MiB | 协议层绝对硬顶，防恶意 peer 声明天文数字诱导预分配 |
+| 单流累计 | `maxStreamBytes` = 1 MiB × 8 = **8 MiB** | **v1 的真实容量边界**：1 万元素（2.44 MiB）可过，再大就过不去 |
+
+##### 10.11.2 三层输入校验（纵深防御）
+
+恶意 peer 塞进来的元素，**要挡住三次**才够：
+
+| 层 | 位置 | 口径 |
+|---|---|---|
+| 1. 读取层 | `readElement()` | **非法元素当作不存在**（返回 `null`）→ 渲染层与索引层自然挡住 |
+| 2. 数据结构层 | `SpatialIndex.upsert()` / `rebuild()` | **硬边界**：非法矩形直接拒绝（计数 `rejectedInvalid`），且**移除同 id 的旧条目**；`rebuild()` 过滤非法条目 |
+| 3. 本地写入层 | `writeElement()` | **早失败**：非法元素**不写入**并返回 `false` |
+
+校验规则（`packages/core/src/validation.ts`）：
+`id` 非空字符串且 ≤ `MAX_ELEMENT_ID_LENGTH`(128)；坐标必须**有限**（NaN / ±Infinity 一律拒）；
+`|坐标| ≤ MAX_ABS_COORDINATE`(1e7)；`type` 必须是已知类型。
+
+> **口径要说清楚**：远端的恶意元素**仍然会进 Y.Doc** —— CRDT 语义下无法单方丢弃
+> （否则与「所有副本最终一致」冲突）。所以 §11.1 的保证口径是
+> **「不崩溃、不进索引、不被渲染」**，而不是「文档里不存在该元素」。
+
+##### 10.11.3 provider 生命周期修复
+
+`provider.stop()` 原来只做了「关流、停定时器」，**没摘监听器、没清状态**：
+doc / pubsub / awareness 的回调还挂在上面，`syncedPeers` 还留着旧 peer。修复后：
+
+- `stop()` 解绑 doc / pubsub / awareness 的**全部监听器**；
+- `stop()` 清空 `syncedPeers`；
+- **新增 `peer:disconnect` 监听** → 对端断开即从 `syncedPeers` 移除（否则会一直对一个已断开的 peer 反复重试同步）。
+
+##### 10.11.4 本轮定位并修掉的 3 个真缺陷 + 1 个未修缺口
+
+| # | 缺陷 | 危害 | 本轮处置 |
+|---|---|---|---|
+| 1 | **NaN 坐标毒化空间索引** | 裸 rbush 的 `extend()` 用 `Math.min/Math.max` 聚合 → NaN 上溯；`intersects()` 用 `<=`/`>=` → NaN 恒 false → **整棵树被跳过** → `search()` 返回 **0 条** → **一个恶意元素能让全房间白板整片变空白** | **已修**：三层校验（§10.11.2） |
+| 2 | **超过 1 MiB 的文档无法通过 sync 协议同步** | 1 万元素 = 2.44 MiB → 整帧被守卫拒收 → 晚加入**永不收敛** | **已修**：bulk 分片通道（§10.11.1） |
+| 3 | **`provider.stop()` 不摘监听器 + `syncedPeers` 不清理** | 重启后旧回调仍在跑、对着已断开的 peer 反复重试 | **已修**：§10.11.3 |
+| 4 | **`MAX_ELEMENT_COUNT`（20 万）只定义、未在任何地方强制** | 元素级 DoS 面：恶意 peer 可以无限塞元素，靠 CRDT 语义挡不住 | ⚠️ **未修，如实标注为已知缺口**（本轮不在代码里改） |
+
+> 缺陷 1 与缺陷 2 与上一轮不同 —— 上一轮的坑是**压测脚手架**的构造问题，
+> 这两个是**产品代码本身有洞**：一个让白板整片空白，一个让文档根本同步不过去。
+
+##### 10.11.5 本轮踩到的关键坑：光 `conn.close()` 造不出离线窗口
+
+- **现象**：场景 B（网络层重连）第一次跑，`stayed-offline` 直接 FAIL —— 连接**1s 内就被接回**了。
+- **根因（源码实查）**：`@libp2p/kad-dht` 给**路由表里的 peer** 打 `keep-alive-kad-dht` 标签
+  （`@libp2p/kad-dht/dist/src/constants.js`：`KEEP_ALIVE_TAG = ${KEEP_ALIVE}-kad-dht`）；
+  而 libp2p 3.x 的 `ReconnectQueue`
+  （`libp2p/dist/src/connection-manager/reconnect-queue.js`）监听 `peer:disconnect`，
+  **只要对方带 keep-alive 标签就立刻重拨**（`retries = 5`）。
+- **修法**：**先摘标签、再关连接** ——
+  `node.peerStore.merge(peerId, { tags: { 'keep-alive-kad-dht': undefined } })` 然后再 `conn.close()`。
+  实测：不摘标签时连接 1s 内被接回；摘掉后 12s 内连接数**稳定为 0**。
+- **口径**：场景 B 的「上线」是**显式重新拨号**触发 `peer:connect`，不是等自动重连。
+
 ---
 
 ## 11. 验收指标（可度量）
 
 ### 11.1 正确性
 
-| 指标 | 门槛 | v2.5 实测 |
+| 指标 | 门槛 | v2.6 实测 |
 |---|---|---|
 | 收敛性 | N=5 节点随机并发编辑 10,000 次，最终 `Y.encodeStateVector` 全等，100% 通过 | ✅ **实测通过**：5 节点 / 10,000 次随机并发编辑（create 4506 / move 2771 / resize 1348 / style 936 / delete 439）/ 5 轮**全部收敛**（stateVector 全等且连续 3 轮稳定），逐元素几何快照 5 节点**完全一致**（4,508 元素），耗时 84.7s。见附录 A.19.1 |
 | 晚加入一致性 | 新节点加入后 `stateVector` 与房间内节点一致（100 次重复） | ✅ **实测通过**：**100/100** 次新节点加入后 stateVector 与房内**逐字相等**（分 10 批 × 每批 10 个）。见附录 A.19.2 |
-| 断线重连 | 离线 60s 编辑后重连，diff 收敛 100%，无数据丢失 | ⏳ 未实测 |
+| 断线重连 | 离线 60s 编辑后重连，diff 收敛 100%，无数据丢失 | ✅ **实测通过**：3 节点，**离线 60s**（期间 C 编辑 **12 批**），两个场景各自重连后**收敛**：场景 A（应用层 `provider.stop()`→`provider.start()`）**545ms**（回归轮 646ms）、场景 B（网络层断连→重拨）**757ms**（回归轮 759ms）；三节点 stateVector **逐字相等**、逐元素几何 **140/140 与 260/260 完全一致**、**零丢失**（expected 135→got 140 / expected 255→got 260，missing = 0）；**走的是主动重同步路径**（`peerSyncs` 分别 +2 / +1）。见附录 A.20.1 |
 | 快照恢复 | 关闭页面重开，元素数与内容 100% 一致 | ⏳ 未实测（浏览器端 IndexedDB 单点已实测，见 A.8） |
-| 恶意输入 | 超大 update / 非法坐标 / NaN 坐标，节点不崩溃、不污染索引 | ⏳ 部分实测（M1 攻击面，见 A.7） |
+| 恶意输入 | 超大 update / 非法坐标 / NaN 坐标，节点不崩溃、不污染索引 | ✅ **实测通过**：24/24 断言（见附录 A.20.3）。口径：**不崩溃 + 不进索引 + 不被渲染**（远端恶意元素仍会进 Y.Doc，CRDT 语义下无法单方丢弃）。含**裸 rbush 控制组**（证明缺陷 1 真实存在：裸 rbush 插 NaN 后 `search()` 由 1 条变 **0 条**）；端到端恶意 peer 直接 `doc.transact` 写 5 个恶意元素 → 受害者 index **size 不变（30）**、白板**不空白**（visible 30→30）、渲染无恶意元素、进程不崩；超大 update 经 sync 流被守卫拒收（`payload-too-large` 0→1）；畸形 bulk 帧不崩 |
 
 ### 11.2 性能
 
@@ -1560,7 +1678,7 @@ M5 第三轮验的是「浏览器 ↔ 原生」**两个**节点；本轮把节�
 |---|---|---|
 | 增量同步延迟（同 mesh） | P50 < 100ms，P95 < 300ms | ✅ **v2.5 实测**：5 节点同 mesh、10,000 次采样 × 4 对端 = **40,000 个样本**，**P50 = 4.16ms**（门槛 100ms，余量 24 倍）/ **P95 = 6.47ms**（门槛 300ms，余量 46 倍）/ P99 8.21ms / min 1.19ms / max 31.68ms / mean 4.22ms；**消息体 avg 183.4B / max 187B**（门槛 < 1KB）；**超时 0**；`rate-limited` 拒收 0。见附录 A.19.3 |
 | 跨网增量延迟 | P50 < 500ms | 3 节点公网，含 relay，采样 ≥1,000 次 |
-| 晚加入追平（1 万元素） | < 2s（LAN）/ < 5s（公网） | 从 dialProtocol 到 stateVector 一致 |
+| 晚加入追平（1 万元素） | < 2s（LAN）/ < 5s（公网） | ✅ **v2.6 实测**（LAN，**门槛 2s，未放宽**）：1 万元素文档全量差量 **2,558,189 B（2.44 MiB）**（> 单帧 1 MiB 上限 **2.44 倍** → 必须走 bulk 分片通道，实测 **56 片 / 4 次传输**）；**3 轮全新节点**晚加入追平：专项跑 **759 / 799 / 877ms**（min/avg/max），全量回归跑 **911 / 873 / 853ms**（min 853 / avg 879 / max 911）—— 两轮合计范围 **759–911ms**（门槛 2000ms，余量 **2.2 倍**）；逐元素几何一致（10000/10000）、无数据丢失。计时从 **`node.dial()` 之前**起算（比 §11.2 原文的「从 dialProtocol」**更保守**）到 stateVector **逐字相等**；**anti-entropy 关掉**（否则兜底会把「靠兜底补齐」伪装成「主动追平成功」）。见附录 A.20.2 |
 | 首屏可交互 | < 1.5s（本地）/ < 3s（公网） | 从打开链接到画布可编辑 |
 | 渲染帧率 | 见 §10.4 | **自建 rAF 压测页 + 真 Chrome 自动化**（v1.8 改写口径：原写「Chrome Performance 手工录制，≥3s 采样」，不可回归、不可进 CI；现为 `tools/browser/render-smoke.html` + `tools/browser/run-render-bench.mjs`，每场景 rAF 采样 3s） |
 | 渲染帧率（M5 新增场景） | 见 §10.4 | v2.1 实测：**缩放中 fps 40.9 / p50 16.7ms / CPU p95 3.4ms**；**视口 2000 可见 fps 59.9 / CPU p95 7.3ms**；**增量更新 fps 59.6 / 脏区重绘 p50 0.1ms vs 全量 0.4ms**（见附录 A.15） |
@@ -1578,6 +1696,12 @@ M5 第三轮验的是「浏览器 ↔ 原生」**两个**节点；本轮把节�
 > P50 **4.16ms** / P95 **6.47ms**，消息体 max **187B**，40,000 个样本、超时 0。
 > 仍未实测的各行：**跨网增量延迟**（公网 3 节点含 relay）、**晚加入追平耗时（1 万元素）**、
 > **首屏可交互**、**内存占用**（1 万元素渲染侧已测，协同侧未测）、**Relay 中转带宽**。
+>
+> **v2.6 回填**：表中「**晚加入追平（1 万元素）**」一行**已实测**（见上表与附录 A.20.2）：
+> **759–911ms**（两轮采样合计，门槛 2s），全量差量 2.44 MiB 走 bulk 分片通道（56 片 / 4 次传输），
+> 3 轮全新节点逐元素几何一致、零丢失，**anti-entropy 已关闭**（确保测的是主动追平）。
+> 仍未实测的各行：**跨网增量延迟**（公网 3 节点含 relay）、**首屏可交互**、
+> **内存占用**（1 万元素渲染侧已测，协同侧未测）、**Relay 中转带宽**。
 
 ### 11.3 规模与拓扑
 
@@ -1596,7 +1720,7 @@ M5 第三轮验的是「浏览器 ↔ 原生」**两个**节点；本轮把节�
 | **M2 渲染层** | 2 周 | Canvas2D 渲染器、R-Tree 剔除、相机、LOD、基本图形/文本/路径 | 🚧 **已落地「只读渲染 + 相机交互」**（范围经用户拍板收窄）：`packages/render` 四件套（camera / lod / scene / renderer）+ `packages/core/src/geometry.ts` 旋转 AABB；Node 侧 `smoke:m2` 30/30、`smoke:m2p` 18/18 PASS；**真 Chrome rAF 压测 21/21 PASS**，1 万元素 / 500 可见稳态 ≈57fps（p50 17.5ms）、平移中 0 长帧、CPU p95 1.6ms（详见 §10.5 与附录 A.10–A.12）。**未做项**：元素编辑交互（拖拽/框选/改尺寸）、命中测试、离屏缓存、增量渲染、缩放中与增量更新的专项场景 |
 | **M3 基础设施** | 1.5 周 | Relay 节点（circuitRelayServer + webSockets）、bootstrap、部署脚本 | ✅ **最小闭环已完成**（本地可复现口径）：**真 Chrome 页面经 relay 连上原生节点并双向同步 Yjs 成功**，19/19 断言 PASS（见附录 A.13）。落地内容：`packages/net/src/browser-node.ts`（浏览器节点工厂）+ `packages/net/src/browser.ts`（`@libp2p-whiteboard/net/browser` 子路径）、`tools/browser/build-browser-bundle.mjs`（esbuild 打包浏览器 libp2p，产物 ~5.4MB、零 `node:` 内置模块残留）、`tools/browser/relay-e2e.html` + `run-relay-e2e.mjs`（`npm run smoke:m3`）。修掉三个真 bug：浏览器默认 gater 拒绝明文 ws/私有地址、libp2p 3.x `getPeers()` 返回 `PeerId[]`、**relay 预留带默认限额导致 GossipSub 全哑**。**未做项**：公网 relay 部署脚本与跨网转发/限流验证、浏览器 WebRTC 路径（DCUtR 打洞）、多浏览器并发房间 |
 | **M4 房间发现** | 1.5 周 | 邀请链接（含密钥 fragment）、mDNS、pubsub-peer-discovery | ✅ **三策略各跑通一条完整加入流程**（本地可复现口径）：S1 邀请链接（真 Chrome，22/22 断言 PASS）、S2 mDNS + S4 pubsub-peer-discovery（原生双节点，31/31 断言 PASS，见附录 A.14）。落地内容：`packages/core/src/protocol/invite.ts`（浏览器安全的 base64url + 邀请链接构造/解析）、`packages/net/src/discovery.ts`（三策略统一发现层：`startDiscovery` / `dialViaInvite`）、`packages/net/src/node.ts` + `browser-node.ts` 的 `discovery` 开关、`packages/app/src/room.ts` 改用 core 的邀请链接（去掉 Node `Buffer` 依赖）、`tools/smoke/m4-discovery-smoke.mjs`（`npm run smoke:m4`）、`tools/browser/invite-e2e.html` + `run-m4-invite-e2e.mjs`（`npm run smoke:m4b`）。**未做项**：S3 DHT 公网引导（浏览器不可用，需公网原生节点）、跨网（不同子网）发现与验证、枢纽节点的生产化部署与鉴权、浏览器 WebRTC 打洞路径 |
-| **M5 性能与体验** | 2 周 | LOD、离屏缓存、增量渲染、抗锯齿、撤销/重做、在线成员栏 | 🚧 **进行中（第五轮：§11 三项硬指标已实测）**。**第一轮已交付四项**：① **离屏缓存**（`packages/render/src/offscreen.ts`：外扩 25%、可见区域 ⊆ 缓存区域即纯 blit、缩放变化才重建、脏区更新不重建、放大倍数含 DPR）；② **增量渲染 / 脏区重绘**（`renderer.ts` 新增 `dirty` 选项：只清脏区、只画相交元素、clip 裁剪、`RenderStats.skipped`）；③ **抗锯齿**（`lineJoin/lineCap=round` + `imageSmoothing*`；实测斜线边缘 164 个中间灰度像素）；④ **命中测试**（`packages/render/src/hit-test.ts`：按形状判定、包围盒粗筛、z 最大优先、容差按屏幕像素定义随缩放换算、旋转走逆变换、框选相交即选中）。**第二轮已交付三项**：⑤ **撤销/重做**（`packages/core/src/undo.ts`：本地专用 origin `local-edit`、scope 限定 elements 表、`captureTimeout` 400ms 合并、**一次交互 = 一步撤销**）；⑥ **在线成员栏**（`packages/app/src/members.ts`：awareness 状态是普通对象、clientId 黄金角散列定色、颜色稳定互异）；⑦ **元素编辑交互**（`packages/render/src/interaction.ts`：`idle/drag/resize/marquee` 四态、8 个改尺寸手柄、拖拽期间只改本地预览、改尺寸在元素局部坐标系做→对面边/角世界坐标不动；写回走 `packages/app/src/editor.ts` 的 `applyElementPatches`）。**第三轮已交付**：⑧ **真多节点联调**（§10.8：跨节点 origin 隔离 + 跨节点 awareness 互见；Node 侧 `smoke:m5d` **38/38**、真 Chrome 浏览器节点 ↔ 原生节点端到端 `smoke:m5d-e2e` **36/36**；为此新增 `packages/app/src/browser.ts` 浏览器入口 + `tools/browser/build-app-bundle.mjs` **单 yjs 副本自检**）。**第四轮已交付**：⑨ **多浏览器并发同房**（§10.9：两个**独立 Chrome 进程**（各自独立 profile + 独立 yjs 实例）+ 原生节点同房；并发写收敛、同元素并发写两端一致、跨浏览器 origin 隔离、撤销互不越界、三方成员互见；`smoke:m5e-e2e` **36/36**）；⑩ **路径平滑默认开**（`renderer.ts` 的 `smoothPaths` 由「默认关」改为「默认开」，与抗锯齿口径对齐；`smoke:m5` **48/48**）。**第五轮已交付**：⑪ **§11 的三项本机可测硬指标**（§10.10）：**收敛性**（`smoke:m5f`：5 节点 / 10,000 次随机并发编辑 / 5 轮全部收敛 + 逐元素几何快照一致，84.7s）、**晚加入一致性**（同脚本第二段，**100/100** 次新节点 stateVector 与房内逐字相等）、**增量同步延迟**（`smoke:m5f-latency`：10,000 次采样 × 4 对端 = **40,000 个样本**，**P50 4.16ms**（门槛 100ms）/ **P95 6.47ms**（门槛 300ms）/ **消息体 max 187B**（门槛 1KB）/ 超时 0）；本轮还把两个压测构造坑写进了文档（libp2p 入站限流按 host IP 5 次/秒 → 拨号错峰 300ms；守卫令牌桶按发布者 25/s → 发布速率压到 20/s），**产品默认一个字没改**。验证：Node 侧 `smoke:m5` **48/48**、真 Chrome 侧 `smoke:m5b` **28/28**、`smoke:m5c` **47/47**、真 Chrome 端到端 `smoke:m5c-e2e` **19/19**、`smoke:m5d` **38/38**、`smoke:m5d-e2e` **36/36**、`smoke:m5e-e2e` **36/36**、**`smoke:m5f` 19/19**、**`smoke:m5f-latency` 10/10**；性能回填：缩放中 fps 40.9（CPU p95 3.4ms）、视口 2000 可见 fps 59.9（CPU p95 7.3ms）、增量更新 fps 59.6（脏区 p50 0.1ms vs 全量 0.4ms）、离屏 40 次平移 blit 39 / 重建 1、常驻堆 56.1MB。**未做项**：DHT 公网引导等 S3 项（见 §8.3，需公网原生节点）、跨网（不同子网）协作、浏览器 WebRTC 打洞、**§11 的其余未实测项**（断线重连 60s / 快照恢复 / 跨网增量延迟 / 晚加入追平耗时 / relay 带宽） |
+| **M5 性能与体验** | 2 周 | LOD、离屏缓存、增量渲染、抗锯齿、撤销/重做、在线成员栏 | 🚧 **进行中（第六轮：§11 六项本机可测硬指标已实测）**。**第一轮已交付四项**：① **离屏缓存**（`packages/render/src/offscreen.ts`：外扩 25%、可见区域 ⊆ 缓存区域即纯 blit、缩放变化才重建、脏区更新不重建、放大倍数含 DPR）；② **增量渲染 / 脏区重绘**（`renderer.ts` 新增 `dirty` 选项：只清脏区、只画相交元素、clip 裁剪、`RenderStats.skipped`）；③ **抗锯齿**（`lineJoin/lineCap=round` + `imageSmoothing*`；实测斜线边缘 164 个中间灰度像素）；④ **命中测试**（`packages/render/src/hit-test.ts`：按形状判定、包围盒粗筛、z 最大优先、容差按屏幕像素定义随缩放换算、旋转走逆变换、框选相交即选中）。**第二轮已交付三项**：⑤ **撤销/重做**（`packages/core/src/undo.ts`：本地专用 origin `local-edit`、scope 限定 elements 表、`captureTimeout` 400ms 合并、**一次交互 = 一步撤销**）；⑥ **在线成员栏**（`packages/app/src/members.ts`：awareness 状态是普通对象、clientId 黄金角散列定色、颜色稳定互异）；⑦ **元素编辑交互**（`packages/render/src/interaction.ts`：`idle/drag/resize/marquee` 四态、8 个改尺寸手柄、拖拽期间只改本地预览、改尺寸在元素局部坐标系做→对面边/角世界坐标不动；写回走 `packages/app/src/editor.ts` 的 `applyElementPatches`）。**第三轮已交付**：⑧ **真多节点联调**（§10.8：跨节点 origin 隔离 + 跨节点 awareness 互见；Node 侧 `smoke:m5d` **38/38**、真 Chrome 浏览器节点 ↔ 原生节点端到端 `smoke:m5d-e2e` **36/36**；为此新增 `packages/app/src/browser.ts` 浏览器入口 + `tools/browser/build-app-bundle.mjs` **单 yjs 副本自检**）。**第四轮已交付**：⑨ **多浏览器并发同房**（§10.9：两个**独立 Chrome 进程**（各自独立 profile + 独立 yjs 实例）+ 原生节点同房；并发写收敛、同元素并发写两端一致、跨浏览器 origin 隔离、撤销互不越界、三方成员互见；`smoke:m5e-e2e` **36/36**）；⑩ **路径平滑默认开**（`renderer.ts` 的 `smoothPaths` 由「默认关」改为「默认开」，与抗锯齿口径对齐；`smoke:m5` **48/48**）。**第五轮已交付**：⑪ **§11 的三项本机可测硬指标**（§10.10）：**收敛性**（`smoke:m5f`：5 节点 / 10,000 次随机并发编辑 / 5 轮全部收敛 + 逐元素几何快照一致，84.7s）、**晚加入一致性**（同脚本第二段，**100/100** 次新节点 stateVector 与房内逐字相等）、**增量同步延迟**（`smoke:m5f-latency`：10,000 次采样 × 4 对端 = **40,000 个样本**，**P50 4.16ms**（门槛 100ms）/ **P95 6.47ms**（门槛 300ms）/ **消息体 max 187B**（门槛 1KB）/ 超时 0）；本轮还把两个压测构造坑写进了文档（libp2p 入站限流按 host IP 5 次/秒 → 拨号错峰 300ms；守卫令牌桶按发布者 25/s → 发布速率压到 20/s），**产品默认一个字没改**。**第六轮已交付**：⑫ **§11 的另外三项本机可测硬指标 + 3 个真缺陷修复**（§10.11）：**断线重连**（`smoke:m5g-reconnect`：3 节点、离线 60s、编辑 12 批；场景 A 应用层 `stop()`→`start()` **545ms**（回归轮 646ms）、场景 B 网络层断连→重拨 **757ms**（回归轮 759ms）；三节点 stateVector 逐字相等、几何 140/140 与 260/260 一致、零丢失、`peerSyncs` +2/+1 证明走的是主动重同步）、**1 万元素晚加入追平**（`smoke:m5g-catchup`：全量差量 **2.44 MiB** 走 bulk 分片（56 片 / 4 次传输），3 轮全新节点 **759–911ms**（两轮采样），门槛 2s，anti-entropy 关闭）、**恶意输入**（`smoke:m5g-malicious` **24/24**：含**裸 rbush 控制组**证明「NaN 毒化 → `search()` 返回 0 条」，端到端恶意 peer 不崩溃、不进索引（size 不变 30）、不渲染）；**本轮修掉 3 个真缺陷**：① **NaN 坐标毒化空间索引**（一个恶意元素能让全房间白板整片空白）→ 三层校验；② **>1 MiB 的文档根本同步不过去**（1 万元素整帧被守卫拒收 → 永不收敛）→ bulk 分片通道；③ **`provider.stop()` 不摘监听器 / 不清 `syncedPeers`** → provider 生命周期修复。验证：Node 侧 `smoke:m5` **48/48**、真 Chrome 侧 `smoke:m5b` **28/28**、`smoke:m5c` **47/47**、真 Chrome 端到端 `smoke:m5c-e2e` **19/19**、`smoke:m5d` **38/38**、`smoke:m5d-e2e` **36/36**、`smoke:m5e-e2e` **36/36**、**`smoke:m5f` 19/19**、**`smoke:m5f-latency` 10/10**、**`smoke:m5g-reconnect` 14/14**、**`smoke:m5g-catchup` 15/15**、**`smoke:m5g-malicious` 24/24**；性能回填：缩放中 fps 40.9（CPU p95 3.4ms）、视口 2000 可见 fps 59.9（CPU p95 7.3ms）、增量更新 fps 59.6（脏区 p50 0.1ms vs 全量 0.4ms）、离屏 40 次平移 blit 39 / 重建 1、常驻堆 56.1MB。**未做项**：DHT 公网引导等 S3 项（见 §8.3，需公网原生节点）、跨网（不同子网）协作、浏览器 WebRTC 打洞、**§11 的其余未实测项**（快照恢复 / 跨网增量延迟 / relay 带宽）、⚠ **已知缺口：`MAX_ELEMENT_COUNT`（20 万）只定义、未在任何地方强制**（元素级 DoS 面，见 §10.11.4） |
 | **M6 加固与发布** | 1.5 周 | fuzz、限额、监控、错误上报、文档 | fuzz 无崩溃；可发内测 |
 | **合计** | **~11.5 周** | | |
 
@@ -1621,7 +1745,9 @@ M5 第三轮验的是「浏览器 ↔ 原生」**两个**节点；本轮把节�
 | 收敛 | 5 节点随机并发 10,000 次编辑 | `npm run smoke:m5f`（`m5f-convergence-smoke.mjs`，**19/19 PASS**：5 轮全收敛 + 逐元素几何快照一致，见 A.19.1） |
 | 晚加入 | 不同时刻加入 100 次，校验 stateVector | `npm run smoke:m5f`（同脚本第二段，**100/100**：新节点 stateVector 与房内逐字相等，见 A.19.2） |
 | 增量同步延迟 | 5 节点同 mesh，≥10,000 次采样，**P50 < 100ms / P95 < 300ms / 消息体 < 1KB** | `npm run smoke:m5f-latency`（`m5f-latency-smoke.mjs`，10,000 次采样 × 4 对端 = 40,000 个样本，见 A.19.3） |
-| 重连 | 强制 kill 节点 / 断网 60s | 自建 |
+| **重连** | 强制 kill 节点 / 断网 60s | ✅ `npm run smoke:m5g-reconnect`（`m5g-reconnect-smoke.mjs`，**14/14 PASS**，见 A.20.1）：3 节点、离线 60s、编辑 12 批；**场景 A** 应用层 `provider.stop()`→`provider.start()`（**545ms** 收敛）、**场景 B** 网络层断连→重拨（**757ms** 收敛）；断言离线期间对端 stateVector **确实不变**、离线期间房内收敛、重连后三节点 SV 全等 + 逐元素几何一致 + **零丢失** + `peerSyncs` 增量 > 0（证明走主动重同步而非 anti-entropy 兜底） |
+| **晚加入追平（1 万元素）** | 1 万元素文档，LAN < 2s / 公网 < 5s | ✅ `npm run smoke:m5g-catchup`（`m5g-catchup-smoke.mjs`，**15/15 PASS**，见 A.20.2）：全量差量 2.44 MiB 走 bulk 分片（56 片 / 4 次传输），3 轮全新节点 **759–911ms**（两轮采样，门槛 2s）；逐元素几何一致（10000/10000）、零丢失；**anti-entropy 关闭** |
+| **恶意输入** | 超大 update / 非法坐标 / NaN 坐标 → 不崩溃、不污染索引 | ✅ `npm run smoke:m5g-malicious`（`m5g-malicious-smoke.mjs`，**24/24 PASS**，见 A.20.3）：**裸 rbush 控制组**（NaN → `search()` 1 条变 0 条）+ SpatialIndex 硬边界 + `writeElement` 拒绝 6 类非法元素 + `readElement` 对非法返回 null + **端到端恶意 peer**（index size 不变、白板不空白、渲染无恶意元素、进程不崩）+ 超大 update 被守卫拒收 + 畸形 bulk 帧不崩 |
 | 丢包 | `tc netem` 注入 5% / 10% 丢包（Linux） | tc |
 | 延迟 | 注入 100ms / 300ms RTT | tc netem delay |
 | NAT 拓扑 | 对称 NAT / 双重 NAT / CGNAT | 自建 stun/relay 模拟器，或用真实网络环境 |
@@ -1770,8 +1896,11 @@ const hasDirect = node.getConnections().some(c => c.limits == null)
 | `tools/browser/run-m5e-concurrent-e2e.mjs` | **M5 第四轮真 Chrome「多浏览器并发同房」编排器**（`npm run smoke:m5e-e2e`）：起 relay（tcp 9314 / ws 9315）+ 原生节点（tcp 9316）+ 静态服务器 → 拉**两个独立 Chrome 进程**（各自独立 profile、独立 yjs 实例）用 fragment 的 `name` 参数区分 browser-a / browser-b → 13 段剧本（并发写、同元素并发写、跨浏览器 origin 隔离、双向撤销互不越界、三方成员互见、provider 指标）→ 汇总断言 → 有 FAIL 则退出码 1（**36 断言**） |
 | `tools/smoke/m5f-convergence-smoke.mjs` | **M5 第五轮 收敛性 + 晚加入一致性**（`npm run smoke:m5f`）：**5 个真实 libp2p 节点**（TCP + Noise + Yamux + GossipSub + 真实 Provider，mDNS 关闭）连成同一 mesh → ① **收敛性**：R=5 轮 × 每轮 2,000 次随机并发编辑（create/move/resize/style/delete 五条写路径随机抽取，编辑轮转落到 5 个节点上，每 100 次一批、批间让出事件循环），判定 = 5 节点 `Y.encodeStateVector` **逐字全等且连续 3 轮稳定** + **逐元素全字段几何快照**比对；② **晚加入一致性**：分 10 批、每批 10 个新节点（**只**「建节点 → 拨号 → `provider.start()`」，不手工调 `syncWith`），判定 = 新节点 stateVector 与房内逐字相等；③ 断言 `publishErrors` / `rejected` 全 0（**19 断言**）。⚠️ 拨号必须**错峰 300ms**（libp2p 入站连接按 host IP 限流，见 A.5 第 98 条） |
 | `tools/smoke/m5f-latency-smoke.mjs` | **M5 第五轮 增量同步延迟**（`npm run smoke:m5f-latency`）：5 节点同 mesh → 逐次**只改一个探针元素的 x**（单调递增的采样序号）→ 对端读到 x===n 才记延迟，**串行采样**（等所有对端收到第 n 次再采第 n+1 次）；量 P50/P95/P99/min/max/mean + 每次采样的**增量消息体大小** + 超时数；断言 `P50 < 100ms` / `P95 < 300ms` / **消息体 < 1KB** / `rate-limited` 拒收数 = 0（**10 断言**）。⚠️ 发布速率必须 ≤ **20 次/秒**（守卫令牌桶按发布者 25/s 匀速补充，见 A.5 第 99 条） |
+| `tools/smoke/m5g-reconnect-smoke.mjs` | **M5 第六轮 断线重连**（`npm run smoke:m5g-reconnect`）：3 个真实 libp2p 节点同房 → 场景 A **应用层重连**（`provider.stop()` → 离线 60s → `provider.start()`）+ 场景 B **网络层重连**（**先摘 keep-alive 标签再关连接** → 离线 60s → 显式重拨触发 `peer:connect`）；离线期间 C 持续编辑 12 批；断言：离线期间对端 stateVector **确实不变**、离线期间房内收敛、重连后三节点 SV **逐字相等** + 逐元素几何一致 + **零丢失** + `peerSyncs` 增量 > 0（证明走主动重同步而非 anti-entropy 兜底）（**14 断言**）。⚠️ **anti-entropy 必须关掉**，否则兜底会把「重连后靠兜底补齐」伪装成「重连成功」 |
+| `tools/smoke/m5g-catchup-smoke.mjs` | **M5 第六轮 1 万元素晚加入追平**（`npm run smoke:m5g-catchup`）：造 1 万元素文档（**全量差量 2,558,189 B = 2.44 MiB**，> 单帧 1 MiB 上限 **2.44 倍**）→ 房内节点先收敛 → **3 轮**全新节点晚加入；计时从 **`node.dial()` 之前**起算到 stateVector **逐字相等**（比 §11.2 原文的「从 dialProtocol」更保守）；断言追平 < **2000ms**、逐元素几何一致、无数据丢失、**bulk 通道确实用上**（实测 56 片 / 4 次传输）；**anti-entropy 关掉**（**15 断言**） |
+| `tools/smoke/m5g-malicious-smoke.mjs` | **M5 第六轮 恶意输入**（`npm run smoke:m5g-malicious`）：① **裸 rbush 控制组**（先证明缺陷真实存在：插一个 NaN → `search()` 由 1 条变 **0 条**）；② SpatialIndex 硬边界（`upsert` 拒绝 NaN/±Infinity/1e12、非法更新移除同 id 旧条目、`rebuild` 过滤）；③ `writeElement` 拒绝 6 类非法元素且文档保持干净；④ `readElement` 对 NaN / 超长 id / 非字符串 type 返回 null；⑤ **端到端恶意 peer**：直接 `doc.transact` 写 Y.Doc 塞 5 个恶意元素 → 受害者 index **size 不变**、白板**不空白**、渲染无恶意元素、进程不崩、受害者新写的正常元素仍能同步回攻击者；⑥ 超大 update 经 sync 流被守卫拒收（`payload-too-large` 0→1）；⑦ 畸形 bulk 帧不崩（**24 断言**） |
 
-npm scripts：`npm run smoke` / `smoke:compiled` / `smoke:sync` / `smoke:gossip` / **`smoke:m1`** / **`smoke:m1b`** / **`smoke:m1c`** / **`smoke:m2`** / **`smoke:m2p`** / **`bench:render`** / **`build:browser`** / **`smoke:m3`** / **`smoke:m4`** / **`smoke:m4b`** / **`smoke:m5`** / **`smoke:m5b`** / **`smoke:m5c`** / **`smoke:m5c-e2e`** / **`smoke:m5d`** / **`build:app`** / **`smoke:m5d-e2e`** / **`smoke:m5e-e2e`** / **`smoke:m5f`** / **`smoke:m5f-latency`** / `probe`。
+npm scripts：`npm run smoke` / `smoke:compiled` / `smoke:sync` / `smoke:gossip` / **`smoke:m1`** / **`smoke:m1b`** / **`smoke:m1c`** / **`smoke:m2`** / **`smoke:m2p`** / **`bench:render`** / **`build:browser`** / **`smoke:m3`** / **`smoke:m4`** / **`smoke:m4b`** / **`smoke:m5`** / **`smoke:m5b`** / **`smoke:m5c`** / **`smoke:m5c-e2e`** / **`smoke:m5d`** / **`build:app`** / **`smoke:m5d-e2e`** / **`smoke:m5e-e2e`** / **`smoke:m5f`** / **`smoke:m5f-latency`** / **`smoke:m5g-reconnect`** / **`smoke:m5g-catchup`** / **`smoke:m5g-malicious`** / `probe`。
 | `probe-peer-id.mjs` | 校验 `@libp2p/peer-id` 导出 `peerIdFromPublicKey` 等 |
 | `probe-framing.mjs` | 校验 lib0 `readVarUint` 在字节不足时的行为与 `dec.pos` 语义 |
 
@@ -1917,6 +2046,9 @@ multiaddrs:
 | **M5 收敛性（5 节点长跑）** | 5 个真实 libp2p 节点连成同一 mesh，**10,000 次随机并发编辑**（create 4506 / move 2771 / resize 1348 / style 936 / delete 439，编辑轮转落到 5 个节点）→ **5 轮全部收敛**（stateVector 逐字全等且连续 3 轮稳定），**逐元素全字段几何快照** 5 节点完全一致（末态 4,508 元素），`appliedUpdates` 各 8000、`publishErrors` / `rejected` 全 0；耗时 84.7s（见 A.19.1） |
 | **M5 晚加入一致性** | **100 次**新节点加入（分 10 批 × 每批 10 个），**只**靠 provider 自动同步（不手工 `syncWith`）→ 新节点 `Y.encodeStateVector` 与房内**逐字相等 100/100**（见 A.19.2） |
 | **M5 增量同步延迟** | 5 节点同 mesh，**10,000 次采样 × 4 对端 = 40,000 个样本**（单调递增坐标值作采样序号精确匹配、串行采样）；P50 / P95 / P99 / min / max / mean、每次采样的增量消息体大小、超时数全部实测；断言 `rate-limited` 拒收数 = 0（见 A.19.3） |
+| **M5 断线重连** | 3 节点、**离线 60s**（编辑 12 批）、**两个场景**：A 应用层 `provider.stop()`→`provider.start()`（**545ms** 收敛）、B 网络层断连→重拨（**757ms** 收敛）；重连后三节点 stateVector **逐字相等**、逐元素几何 **140/140 与 260/260 一致**、**零丢失**、`peerSyncs` +2/+1（证明走主动重同步）；**anti-entropy 关闭**（见 A.20.1） |
+| **M5 1 万元素晚加入追平** | 1 万元素、全量差量 **2.44 MiB**（> 单帧上限 2.44 倍）走 **bulk 分片通道**（56 片 / 4 次传输）；3 轮全新节点追平 **759–911ms**（两轮采样，门槛 2000ms）；计时从 `dial()` 前起算；**anti-entropy 关闭**（见 A.20.2） |
+| **M5 恶意输入** | **裸 rbush 控制组**（NaN → `search()` 1 条变 0 条）+ SpatialIndex 硬边界 + `writeElement` 拒绝 6 类非法元素 + `readElement` 非法返回 null + **端到端恶意 peer**（index size 不变 / 白板不空白 / 渲染无恶意元素 / 进程不崩 / 正常元素仍能同步）+ 超大 update 被守卫拒收 + 畸形 bulk 帧不崩，**24/24 PASS**（见 A.20.3） |
 
 **尚未实测**（属于 §13 测试矩阵里后续阶段要做的事，本文任何指标都不代表它们已通过）：
 
@@ -1928,6 +2060,15 @@ multiaddrs:
 - **浏览器端 mDNS**（浏览器本就无 mDNS 能力）
 - DHT `put/get` 房间公告
 - 重连、断网、`tc netem` 丢包与延迟注入
+  - ⚠️ **v2.6 更新**：**断线重连已实测**（见 A.20.1，`smoke:m5g-reconnect` 14/14）——
+    两个场景（应用层 `stop()`→`start()`、网络层断连→重拨）、离线 60s、编辑 12 批，
+    重连后 stateVector 逐字相等、几何一致、零丢失。**仍未实测**：`tc netem` 丢包 / 延迟注入、
+    **跨网**断网（不同子网）。
+- **恶意输入**（§11.1）
+  - ⚠️ **v2.6 更新**：**已实测**（见 A.20.3，`smoke:m5g-malicious` 24/24）——
+    超大 update / 非法坐标 / NaN 坐标 → 不崩溃、不进索引、不被渲染。
+    **仍未实测**：加密与鉴权的抗攻击性（§9 为设计，未做渗透验证）、
+    ⚠ **元素级 DoS 面**（`MAX_ELEMENT_COUNT` 只定义未强制，见 §10.11.4）。
 - 50 peer / 1 万元素 / 60fps 的性能指标（本文给出的是**目标值**，不是实测值）
   - ⚠️ v1.8 更新：其中**单客户端 1 万元素的渲染帧率已实测**（见 A.12），但 **50 peer 并发协同**场景仍未实测
 - 加密与鉴权的抗攻击性（§9 为设计，未做渗透验证）
@@ -2062,6 +2203,15 @@ multiaddrs:
 101. ⚠️ **不能用 update 字节哈希来匹配「采样序号」**：`Y.applyUpdate` 会**重新编码**该次 apply 产生的 update，字节不保证与源端一致（`Y.encodeStateAsUpdate` 更是按当前 state vector 重算差量）。因此延迟测量必须用一个**内容确定的载体**作序号 —— 本项目用探针元素**单调递增的 x 值**（第 n 次采样把 x 写成 n，对端只在读到 x===n 时才记延迟）。（v2.5）
 102. ⚠️ **压测必须开着 anti-entropy**：关掉之后 10,000 次随机并发编辑在第 3 轮**直接卡死不收敛**（180s 超时）—— GossipSub 在这个编辑速率下会丢更新，而丢了就再也补不回来。产品默认 30s，压测里用 2s 让兜底在轮内完成。**这不是产品缺陷，是 anti-entropy 存在的意义**。（v2.5）
 103. **收敛判定只判「某一瞬间全等」会有假阳性**：编辑还在飞的时候也可能凑巧 stateVector 全等。必须**连续多轮稳定**才算收敛（本项目取连续 3 轮不变）+ **逐元素全字段快照**比对（stateVector 相等只说明「收到同一批更新」，不说明「看到同一张画布」）。另：压测必须**串行单跑** —— 两个同机 libp2p 脚本同时跑会互相拖慢到秒级。（v2.5）
+104. ⚠️ **rbush 会被 NaN 毒化**：`node_modules/rbush/index.js` 的 `extend()`（约 :440）用 `Math.min/Math.max` 聚合子节点包围盒 → **NaN 会沿着树往上传染**；`intersects()`（约 :476）用 `<=`/`>=` 比较 → 与 NaN 的比较**恒为 false** → **整棵子树被跳过** → `search()` 返回 **0 条**。后果：**一个 NaN 元素就能让全房间白板整片变空白**。本轮「恶意输入」实测里保留了**裸 rbush 控制组**（插一个 NaN 后 `search()` 由 1 条变 0 条），先证明缺陷真实存在，再证明我们的守卫挡住了它。（v2.6）
+105. ⚠️ **y-protocols 的 sync 差量是「一帧」**：step2 = `varUint(1)` + `writeVarUint8Array(update)`，整帧再套长度前缀送进流 → 1 万元素的全量差量 **2.44 MiB > 1 MiB 单帧守卫** → 整帧被拒收 → **不是「慢」，是「根本同步不过去」**。解法见 §10.11.1 的 bulk 分片通道。（v2.6）
+106. **`@libp2p/yamux` 的 `maxMessageSize` 默认 64 KiB**（`INITIAL_STREAM_WINDOW` = 256 KiB、`MAX_STREAM_WINDOW` = 16 MiB）—— 真正的瓶颈是**我们自己的 1 MiB 单帧守卫**，不是 yamux。（v2.6）
+107. ⚠️ **`conn.close()` 不等于断网**：`@libp2p/kad-dht` 给路由表里的 peer 打 `keep-alive-kad-dht` 标签（`@libp2p/kad-dht/dist/src/constants.js:58`：`KEEP_ALIVE_TAG = ${KEEP_ALIVE}-kad-dht`），而 libp2p 3.x 的 `ReconnectQueue`（`libp2p/dist/src/connection-manager/reconnect-queue.js`）监听 `peer:disconnect`、**只要对方带 keep-alive 标签就立刻重拨**（`retries = 5`）→ 实测连接 **1s 内**就被接回，「离线 60s」的窗口压根不存在。修法：**先摘标签、再关连接**（`node.peerStore.merge(peerId, { tags: { 'keep-alive-kad-dht': undefined } })`），实测摘掉后 12s 内连接数**稳定为 0**。（v2.6）
+108. **`MuxedStream` 没有 `write()`**，只有 `send(data): boolean`（`@libp2p/interface/dist/src/message-stream.d.ts:155`）→ 写 `stream.write(...)` 会抛 `TypeError: stream.write is not a function`。（v2.6）
+109. **`Y.Map` 未挂到文档上就读取**会打印 `Invalid access: Add Yjs type to a document before reading data.` —— 写恶意元素的测试里必须先把 Y.Map 挂到 scratch 文档上，否则日志里全是这个噪声。（v2.6）
+110. ⚠️ **追平 / 重连类测试必须关掉 anti-entropy**（`antiEntropyIntervalMs: 0`）：否则 30s 的兜底会把「靠兜底补齐」伪装成「主动追平 / 重连成功」。判定办法是断言 `metrics.peerSyncs` 增量 > 0 —— **兜底路径不会走主动同步**。（v2.6）
+111. ⚠️ **`MAX_ELEMENT_COUNT`（20 万）只定义、未在任何地方强制**：`packages/core/src/protocol/constants.ts` 里定义了它，但**没有任何代码路径检查它** → 元素级 DoS 面仍在。本轮**如实标注为已知缺口、未修**（见 §10.11.4）。对比例：单帧 1 MiB 与单流 8 MiB 两道上限**是真的在代码里生效**（本轮实测过）。 （v2.6）
+112. **`Y.Doc.off()` 与 `awareness.off()` 均存在**；libp2p 3.x 的 `peer:disconnect` 在 `connection-manager/index.js:277` 发射、`detail` 是 **PeerId 对象**；`unhandle(protocols, options?)` 与 `Connection.close(options?)` 都存在（`stop()` 里的 `unhandle` 要 `await`）。（v2.6）
 
 ### A.6 M1 里程碑烟测实测输出（`npm run smoke:m1`，2026-12-29，44/44 PASS）
 
@@ -3612,6 +3762,198 @@ RESULT: PASS (10 断言)
 也不是靠某一次的调度运气得来的。
 
 
+
+### A.20 M5 第六轮实测输出（断线重连 / 1 万元素晚加入追平 / 恶意输入）
+
+本轮把 §11 里**剩下三项本机可测的硬指标**压出来，并且在过程中**定位并修掉了 3 个真实产品缺陷**
+（不是上一轮那种「压测脚手架的构造坑」）—— 见 A.20.4。
+
+#### A.20.1 断线重连（`npm run smoke:m5g-reconnect`，14/14 PASS）
+
+3 个真实 libp2p 节点同房，A/B 在 C 的编辑下离线 60s，然后分别以两种方式重连。
+
+```
+M5 第六轮 ②  断线重连（离线 60s 编辑后重连，diff 收敛 100%、无数据丢失）
+  PASS  baseline-converged  (elements=20)
+
+  场景 A：应用层重连（provider.stop() → provider.start()）
+  PASS  scenario-A-stayed-offline  (offline=60s batches=12 cElements=20)
+  PASS  scenario-A-room-converged-while-offline  (elements=140)
+  PASS  scenario-A-reconverged  (elapsed=545ms sigs=ArLd77ILjgfin673BY4H|ArLd77ILjgfin673BY4…)
+  PASS  scenario-A-active-resync-used  (peerSyncs+2 elapsed=545ms)
+  PASS  scenario-A-no-data-loss  (expected=135 got=140 missing=0)
+  PASS  scenario-A-geometry-identical  (elements=140/140)
+  场景 A：重连后 545ms 收敛（主动重同步 2 次），元素 140 个，离线编辑 12 批
+
+  场景 B：网络层重连（关闭连接 → 重新拨号，触发 peer:connect）
+  PASS  scenario-B-stayed-offline  (offline=60s batches=12 cElements=140)
+  PASS  scenario-B-room-converged-while-offline  (elements=260)
+  PASS  scenario-B-reconverged  (elapsed=757ms sigs=ArLd77ILmg3in673BZoN|ArLd77ILmg3in673B…)
+  PASS  scenario-B-active-resync-used  (peerSyncs+1 elapsed=757ms)
+  PASS  scenario-B-no-data-loss  (expected=255 got=260 missing=0)
+  PASS  scenario-B-geometry-identical  (elements=260/260)
+  场景 B：重连后 757ms 收敛（主动重同步 1 次），元素 260 个，离线编辑 12 批
+  PASS  final-all-converged  (elements=260)
+
+断线重连：3 节点 / 离线 60s 编辑后重连，两个场景（应用层 stop→start、网络层断连→重拨）均收敛，stateVector 逐字相等、逐元素几何一致、离线期间编辑零丢失
+
+断言 14 条，PASS 14，FAIL 0
+```
+
+**怎么读这组数字**：
+
+- §11.1 对**重连耗时没有阈值**（只要求「diff 收敛 100%、无数据丢失」），所以 545ms / 757ms **只作记录**，不是判定；
+- 真正判定收敛的三个断言是：**stateVector 逐字相等** + **逐元素几何一致** + **零丢失**（`missing=0`）；
+- `peerSyncs+2 / +1` 是**关键证据**：它证明重连后走的是**主动重同步**路径，
+  而不是 anti-entropy 的兜底补齐 —— 所以脚本必须**把 anti-entropy 关掉**（`antiEntropyIntervalMs: 0`），
+  否则这条断言就失去意义（见 A.5 第 110 条）；
+- `stayed-offline` 断言离线期间对端 stateVector **确实不变** —— 没有它，
+  「离线」只是日志里的一行字（见 A.5 第 107 条：光 `conn.close()` 造不出离线窗口）。
+
+#### A.20.2 1 万元素晚加入追平（`npm run smoke:m5g-catchup`，15/15 PASS）
+
+```
+M5 第六轮 ①  1 万元素晚加入追平（门槛 2000ms，LAN）
+  PASS  room-has-all-elements  (elements=10000 write=311ms)
+  PASS  full-update-exceeds-single-frame-limit  (full=2558189B limit=1048576B ratio=2.44x)
+  PASS  run-1-catchup-under-2000ms  (elapsed=911ms)
+  PASS  run-1-geometry-identical  (elements=10000/10000)
+  PASS  run-1-bulk-channel-used  (sent=2 chunks=28 recv=1)
+  PASS  run-1-no-data-loss  (elements=10000)
+  PASS  run-2-catchup-under-2000ms  (elapsed=873ms)
+  PASS  run-2-geometry-identical  (elements=10000/10000)
+  PASS  run-2-bulk-channel-used  (sent=3 chunks=42 recv=1)
+  PASS  run-2-no-data-loss  (elements=10000)
+  PASS  run-3-catchup-under-2000ms  (elapsed=853ms)
+  PASS  run-3-geometry-identical  (elements=10000/10000)
+  PASS  run-3-bulk-channel-used  (sent=4 chunks=56 recv=1)
+  PASS  run-3-no-data-loss  (elements=10000)
+  PASS  all-runs-under-threshold  (runs=3 min=853ms avg=879ms max=911ms)
+
+晚加入追平：10000 元素 / 3 轮，min 853ms · avg 879ms · max 911ms（门槛 2000ms，LAN）；
+全量差量 2.44 MiB > 单帧上限 1 MiB，走 bulk 分片通道（56 片 / 4 次传输）
+
+断言 15 条，PASS 15，FAIL 0
+```
+
+**怎么读这组数字**：
+
+- **全量差量 2,558,189 B = 单帧上限的 2.44 倍** —— 这一行就是「必须有 bulk 通道」的**直接证据**：
+  没有分片通道时，这一帧会被守卫直接拒收，节点**永远追不平**（不是慢，是不同步）；
+- `chunks` 逐轮递增（28 → 42 → 56）、`sent` 递增（2 → 3 → 4 次传输）：
+  **每轮都是全新节点**，所以每轮都要重新传一遍全量 → 分片数随累计编辑量增长；
+- **两轮独立采样**（同一套脚本、同一台机器）：
+
+| 指标 | 第 1 轮（专项跑） | 第 2 轮（全量回归里跑） | 门槛 |
+|---|---|---|---|
+| 追平耗时（3 轮 min / avg / max） | 759 / 799 / 877ms | 853 / 879 / 911ms | < 2000ms |
+| 全量差量字节数 | 2,558,189 B | 2,558,189 B | — |
+| 逐元素几何一致 | 10000/10000 | 10000/10000 | 100% |
+| 数据丢失 | 0 | 0 | 0 |
+
+  两轮的最大值（877ms vs 911ms）差 34ms，都不到门槛的一半 —— 这组数字**不是偶然**。
+
+#### A.20.3 恶意输入（`npm run smoke:m5g-malicious`，24/24 PASS）
+
+```
+M5 第六轮 ③  恶意输入（超大 update / 非法坐标 / NaN 坐标 → 不崩溃、不污染索引）
+
+  A. 控制组：裸 rbush 会被 NaN 毒化
+  PASS  control-group-rbush-poisoned-by-nan  (before=1 after=0（NaN 让整棵树被跳过））
+
+  B. SpatialIndex 硬边界
+  PASS  spatial-index-rejects-invalid-rects  (before=1 after=1 rejected=3 size=1)
+  PASS  spatial-index-no-invalid-entry  (非法元素没进索引)
+  PASS  spatial-index-invalid-update-removes-old-entry  (before=1 after=0)
+  PASS  spatial-index-rebuild-filters-invalid  (size=1 rejected=2)
+
+  C. writeElement / readElement 校验
+  PASS  write-element-rejects-invalid  (rejected=6/6)
+  PASS  write-element-doc-stays-clean  (elements=0)
+  PASS  read-element-returns-null-for-nan  (NaN → null)
+  PASS  read-element-returns-null-for-long-id  (超长 id → null)
+  PASS  read-element-returns-null-for-bad-type  (type 非字符串 → null)
+  PASS  validation-helpers-agree  (reason 分类正确（坐标上限 10000000）)
+
+  D. 端到端：恶意 peer 直接写 Y.Doc
+  PASS  victim-scene-not-empty-before  (visible=30)
+  PASS  malicious-update-reached-victim  (恶意 update 已送达受害者（CRDT 语义：文档层会接受）)
+  PASS  victim-process-alive  (节点没崩)
+  PASS  victim-index-not-polluted  (index size=30)
+  PASS  victim-index-still-has-good-elements  (index size=30（正常元素仍在）)
+  PASS  victim-whiteboard-not-blank  (visible 30 → 30)
+  PASS  victim-scene-has-no-malicious-elements  (恶意元素没进渲染)
+  PASS  victim-still-syncing  (新元素 vic-good-30 已同步到攻击者)
+  PASS  collect-spatial-entries-filters-invalid  (entries=32)
+
+  E. 超大 update / 畸形 bulk 帧
+  PASS  big-update-over-limit  (size=2097171B)
+  PASS  oversized-update-rejected-by-guard  (rejected 0 → 1)
+  PASS  malformed-frame-does-not-crash  (节点还活着)
+  PASS  malicious-frame-did-not-pollute-index  (index size=31)
+
+断言 24 条，PASS 24，FAIL 0
+```
+
+**怎么读这组数字**：
+
+- **A 组是控制组**，不是我们的实现：它用**裸 rbush**（不做任何校验）插一个 NaN，
+  证明 `search()` 会由 1 条变成 **0 条** —— 也就是「**一个恶意元素能让全房间白板整片变空白**」
+  这个缺陷**真实存在**，不是理论推演。后面的 B/C/D 组才是「我们挡住了它」。
+- D 组的 `malicious-update-reached-victim` **是 PASS 而不是失败**：CRDT 语义下，
+  远端写入无法单方丢弃（否则与最终一致性冲突）。**真正的保证是**
+  「不崩溃 + 不进索引 + 不被渲染」——对应 `victim-index-not-polluted`（size 仍为 30）、
+  `victim-whiteboard-not-blank`（visible 30 → 30）、`victim-scene-has-no-malicious-elements`、
+  `victim-process-alive`。
+- `victim-still-syncing` 证明**防御没有把节点打死**：受害者新写的正常元素仍能同步回攻击者。
+- E 组的 `oversized-update-rejected-by-guard`（rejected 0 → 1）说明**单帧 1 MiB 守卫依然生效**
+  —— bulk 通道**没有绕过**体积上限。
+
+#### A.20.4 本轮定位并修掉的 3 个真缺陷 + 1 个未修缺口
+
+见 **§10.11.4**（表 + 处置）。复述三条要害：
+
+1. **NaN 坐标毒化空间索引** → 一个恶意元素能让全房间白板**整片变空白**（裸 rbush 的 `search()` 因 NaN 恒 false 而跳过整棵树）；
+2. **超过 1 MiB 的文档无法通过 sync 协议同步** → 1 万元素 = 2.44 MiB → 整帧被守卫拒收 → §11.2 的实际表现是「**永不收敛**」而不是「慢」；
+3. **`provider.stop()` 不摘监听器 + `syncedPeers` 不清理** → 重启后旧回调仍在跑、对着已断开的 peer 反复重试。
+
+⚠️ **未修的已知缺口**：`MAX_ELEMENT_COUNT`（20 万）**只定义、未在任何地方强制** → 元素级 DoS 面仍在。
+
+#### A.20.5 全量回归（v2.6，M5 第六轮落地后，2026-12-30）：**25 条命令，25 条 exit=0**
+
+| 命令 | 结果 |
+|---|---|
+| `npm run build` | PASS（`tsc -b`，零类型错误） |
+| `npm run smoke` | PASS |
+| `npm run smoke:compiled` | PASS（10 断言） |
+| `npm run smoke:sync` | PASS（5 断言） |
+| `npm run smoke:gossip` | PASS |
+| `npm run smoke:m1` | PASS |
+| `npm run smoke:m1b` | PASS |
+| `npm run smoke:m1c` | PASS |
+| `npm run smoke:m2` | PASS（30 断言） |
+| `npm run smoke:m2p` | PASS（18 断言）—— v2.2 轮那条 30fps 计时 flaky **连续四轮（v2.3 / v2.4 / v2.5 / v2.6）未复现**，阈值未放宽 |
+| `npm run smoke:m3` | PASS（19 断言，真 Chrome 经 relay 双向同步） |
+| `npm run smoke:m4` | PASS（31 断言） |
+| `npm run smoke:m4b` | PASS（22 断言） |
+| `npm run smoke:m5` | PASS（48 断言） |
+| `npm run smoke:m5b` | PASS（28 断言，真 Chrome rAF 三场景 + 像素级探针） |
+| `npm run smoke:m5c` | PASS（47 断言） |
+| `npm run smoke:m5c-e2e` | PASS（19 断言，真 Chrome + CDP 真鼠标事件） |
+| `npm run smoke:m5d` | PASS（38 断言，Node 侧多节点） |
+| `npm run smoke:m5d-e2e` | PASS（36 断言，真 Chrome ↔ 原生多节点） |
+| `npm run smoke:m5e-e2e` | PASS（36 断言，relay + 原生 + 两个真 Chrome 同房） |
+| `npm run smoke:m5f` | PASS（19 断言，210.5s）—— 收敛性 + 晚加入一致性，见 A.19.1 / A.19.2 |
+| `npm run smoke:m5f-latency` | PASS（10 断言，612.5s）—— 增量同步延迟，见 A.19.3 |
+| **`npm run smoke:m5g-reconnect`** | **PASS（14 断言，133.1s）** —— 断线重连，见 A.20.1 |
+| **`npm run smoke:m5g-catchup`** | **PASS（15 断言，7.4s）** —— 1 万元素晚加入追平，见 A.20.2 |
+| **`npm run smoke:m5g-malicious`** | **PASS（24 断言，10.3s）** —— 恶意输入，见 A.20.3 |
+
+> **本轮 25 条命令全部 exit=0，0 条 flaky。**
+> `smoke:m2p` 的 30fps 计时断言连续四轮（v2.3 / v2.4 / v2.5 / v2.6）**未复现**，**阈值未做任何放宽**。
+> 本轮全量回归**串行单跑**（两个同机 libp2p 脚本同时跑会互相拖慢到秒级，见 A.5 第 103 条）。
+> 三个新脚本的耗时之所以比专项跑短，是因为**专项跑是第一次冷启动**（含节点建链、模块加载）；
+> 全量回归时前面的脚本已经把进程与端口预热了。
 
 ---
 

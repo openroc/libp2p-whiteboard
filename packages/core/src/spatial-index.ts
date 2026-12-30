@@ -17,6 +17,7 @@
  *   反而留下重复项。
  */
 import RBush, { type BBox } from 'rbush'
+import { isValidRect } from './validation.js'
 
 export interface SpatialItem extends BBox {
   /** 元素 id */
@@ -41,6 +42,17 @@ export class SpatialIndex {
    */
   private readonly items = new Map<string, SpatialItem>()
 
+  /**
+   * 被拒绝的非法矩形计数（NaN / ±Infinity / 超范围）。
+   *
+   * ⚠️ 这不是「防御性编程的摆设」——实测（DESIGN.md 附录 A.20）：
+   * 一个 NaN 包围盒进 rbush 后，rbush 的 `extend()` 会把父节点的 minX 变成 NaN，
+   * `intersects()` 里 `NaN <= a.maxX` 恒为 false → **整棵树被跳过，
+   * `search()` 返回 0 条**，全房间白板一起变空白。
+   * 所以这里必须**硬拒绝**，并且把次数暴露出来（可观测、可断言）。
+   */
+  private rejectedInvalid = 0
+
   constructor(maxEntries = 16) {
     // ⚠️ rbush@4 的构造函数收的是**数字**（nodeSize / maxEntries），
     // 不是 v3 时代的 `{ maxEntries }` 选项对象。传对象会让 maxEntries 变成 NaN，
@@ -48,8 +60,20 @@ export class SpatialIndex {
     this.tree = new RBush<SpatialItem>(maxEntries)
   }
 
-  /** 插入或更新一个元素的空间位置 */
+  /**
+   * 插入或更新一个元素的空间位置。
+   *
+   * ⚠️ **非法矩形（NaN / ±Infinity / 超出坐标上限）一律拒绝**，
+   * 且如果该 id 之前在树里，会被**移除**（不留脏条目）。
+   * 这条是数据结构的**硬边界**：即便调用方漏了校验，NaN 也进不了 rbush。
+   */
   upsert(id: string, rect: Rect, z = 0): void {
+    if (!isValidRect(rect)) {
+      this.rejectedInvalid++
+      this.remove(id)
+      return
+    }
+
     const minX = Math.min(rect.x, rect.x + rect.w)
     const minY = Math.min(rect.y, rect.y + rect.h)
     const maxX = Math.max(rect.x, rect.x + rect.w)
@@ -105,7 +129,13 @@ export class SpatialIndex {
   rebuild(entries: readonly { id: string; rect: Rect; z?: number }[]): void {
     this.tree.clear()
     this.items.clear()
-    const list: SpatialItem[] = entries.map((e) => {
+    const list: SpatialItem[] = []
+    for (const e of entries) {
+      if (!isValidRect(e.rect)) {
+        // 同 upsert：非法矩形不进树
+        this.rejectedInvalid++
+        continue
+      }
       const item: SpatialItem = {
         id: e.id,
         z: e.z ?? 0,
@@ -115,9 +145,14 @@ export class SpatialIndex {
         maxY: Math.max(e.rect.y, e.rect.y + e.rect.h),
       }
       this.items.set(item.id, item)
-      return item
-    })
+      list.push(item)
+    }
     if (list.length > 0) this.tree.load(list)
+  }
+
+  /** 被拒绝的非法矩形累计次数（可观测性用） */
+  get rejectedInvalidCount(): number {
+    return this.rejectedInvalid
   }
 
   get size(): number {

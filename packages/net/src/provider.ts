@@ -29,6 +29,12 @@ import {
   ORIGIN,
   MAX_UPDATE_BYTES,
   ANTI_ENTROPY_INTERVAL_MS,
+  BulkAssembler,
+  BULK_CHUNK_BYTES,
+  BULK_THRESHOLD_BYTES,
+  encodeBulkChunk,
+  isBulkFrame,
+  splitIntoChunks,
   type Origin,
 } from '@libp2p-whiteboard/core'
 import { RoomGuard, type GuardOptions, type GuardRejectReason } from './guard.js'
@@ -59,6 +65,16 @@ export interface ProviderMetrics {
   awarenessExchanges: number
   /** 因守卫拒绝的消息条数（按原因分类） */
   rejected: Record<GuardRejectReason, number>
+  /** 走 bulk 分片通道发出的传输次数 */
+  bulkTransfersSent: number
+  /** 走 bulk 分片通道发出的分片总数 */
+  bulkChunksSent: number
+  /** 收到的 bulk 分片总数 */
+  bulkChunksReceived: number
+  /** 收到的 bulk 传输中重组完成的次数 */
+  bulkTransfersReceived: number
+  /** 因超出字节上限被丢弃的 bulk 传输次数 */
+  bulkRejected: number
 }
 
 export interface ProviderOptions extends GuardOptions {
@@ -155,6 +171,11 @@ export class Libp2pYjsProvider {
       'payload-empty': 0,
       'payload-too-large': 0,
     },
+    bulkTransfersSent: 0,
+    bulkChunksSent: 0,
+    bulkChunksReceived: 0,
+    bulkTransfersReceived: 0,
+    bulkRejected: 0,
   }
 
   /** 房间守卫：鉴权 + 限流 + 体积上限 */
@@ -173,6 +194,22 @@ export class Libp2pYjsProvider {
   private readonly syncedPeers = new Set<string>()
   /** peer:connect 监听器（stop 时要摘掉） */
   private peerConnectHandler: ((evt: any) => void) | null = null
+  /** peer:disconnect 监听器（stop 时要摘掉） */
+  private peerDisconnectHandler: ((evt: any) => void) | null = null
+  /**
+   * doc 'update' 监听器（stop 时要摘掉）。
+   *
+   * ⚠️ 以前 stop() 只退订 topic，却**没有摘掉 doc 上的监听** ——
+   * 于是 start→stop→start 之后，同一次本地编辑会被**广播两次**
+   * （两个残留监听器都还活着）。断线重连场景必然踩到。
+   */
+  private docUpdateHandler: ((update: Uint8Array, origin: unknown) => void) | null = null
+  /** pubsub 'message' 监听器（stop 时要摘掉，否则旧订阅规则会残留） */
+  private pubsubMessageHandler: ((evt: any) => void) | null = null
+  /** awareness 'update' 监听器（stop 时要摘掉） */
+  private awarenessUpdateHandler: ((evt: any, origin: unknown) => void) | null = null
+  /** bulk 传输编号（同一流内唯一） */
+  private bulkTransferSeq = 0
   private running = false
 
   constructor(
@@ -204,14 +241,15 @@ export class Libp2pYjsProvider {
     this.running = true
 
     // 增量广播：本地变更 → topic
-    this.doc.on('update', (update: Uint8Array, origin: unknown) => {
+    this.docUpdateHandler = (update: Uint8Array, origin: unknown) => {
       if (origin === ORIGIN.GOSSIPSUB || origin === ORIGIN.SYNC || origin === ORIGIN.SNAPSHOT) return
       safePublish(pubsub, this.topic, update, () => {
         this.metrics.publishErrors++
       })
-    })
+    }
+    this.doc.on('update', this.docUpdateHandler)
 
-    pubsub.addEventListener('message', (evt: any) => {
+    this.pubsubMessageHandler = (evt: any) => {
       const detail = evt.detail
       if (detail.topic === this.topic) {
         if (!this.acceptMessage(detail, 'topic')) return
@@ -226,11 +264,12 @@ export class Libp2pYjsProvider {
           ORIGIN.GOSSIPSUB_AWARENESS,
         )
       }
-    })
+    }
+    pubsub.addEventListener('message', this.pubsubMessageHandler)
 
     // awareness 广播（best-effort）。必须按 origin 过滤来源，
     // 否则从 topic 收到的更新会被再次 publish，形成回声放大。
-    this.awareness.on('update', ({ added, updated, removed }: any, origin: unknown) => {
+    this.awarenessUpdateHandler = ({ added, updated, removed }: any, origin: unknown) => {
       if (origin === ORIGIN.STREAM || origin === ORIGIN.GOSSIPSUB_AWARENESS) return
       const changed = added.concat(updated).concat(removed)
       if (changed.length === 0) return
@@ -238,7 +277,8 @@ export class Libp2pYjsProvider {
       safePublish(pubsub, this.awareTopic, payload, () => {
         this.metrics.publishErrors++
       })
-    })
+    }
+    this.awareness.on('update', this.awarenessUpdateHandler)
 
     await this.node.handle(SYNC_PROTOCOL, async (stream: AnyStream, connection: any) => {
       // 流级准入：libp2p 连接本身已由 Noise 加密并认证身份（connection.remotePeer），
@@ -246,20 +286,34 @@ export class Libp2pYjsProvider {
       if (!this.acceptStream(connection)) return
       const peer = connection?.remotePeer ? String(connection.remotePeer) : undefined
       const reader = new FrameReader()
+      /** 本条流的 bulk 重组器（每条流一个） */
+      const assembler = new BulkAssembler(this.guard.maxStreamBytes)
       let streamBytes = 0
       try {
         for await (const chunk of stream) {
           reader.push(toBytes(chunk))
-          for (const frame of reader.frames()) {
-            // 流级体积上限：sync 流不受 GossipSub 管辖，必须单独卡
-            if (!this.acceptFrame(frame.length, peer)) return
-            streamBytes += frame.length
+          for (const rawFrame of reader.frames()) {
+            // ⚠️ 体积判定必须作用在**线上帧**（分片）上，不能作用在重组后的整体载荷上：
+            // 重组后的载荷本来就可能 > 1 MiB（那正是 bulk 通道要解决的问题）。
+            if (!this.acceptFrame(rawFrame.length, peer)) return
+            streamBytes += rawFrame.length
             if (streamBytes > this.guard.maxStreamBytes) {
               this.metrics.rejected['payload-too-large']++
               return // 累计超限，直接掐断这条流
             }
+
+            // bulk 分片：重组完成后当作一条普通 sync 帧处理
+            let frame = rawFrame
+            if (isBulkFrame(frame)) {
+              this.metrics.bulkChunksReceived++
+              const complete = assembler.accept(frame)
+              if (complete === null) continue // 等后续分片
+              this.metrics.bulkTransfersReceived++
+              frame = complete
+            }
+
             const { type, reply } = readSyncFrame(frame, this.doc)
-            if (reply) stream.send(encodeFrame(reply))
+            if (reply) this.sendSyncPayload(stream, reply)
             if (type === SYNC_MESSAGE.STEP1) {
               // 对端给了我们的 state vector：再发一次自己的 step1，
               // 让对端也能把差量发给我们（双向同步的另一半）
@@ -312,11 +366,26 @@ export class Libp2pYjsProvider {
       // 极老版本没有 addEventListener，退化成只靠 anti-entropy 兜底
     }
 
+    // 断线：把断开的 peer 从 syncedPeers 里摘掉。
+    // ⚠️ 不摘的话，节点掉线再上线时 onPeerConnected 会因为
+    // 「这个 peer 同步过一次」而直接 return → **重连后不会重新同步**，
+    // 只能干等 30s 的 anti-entropy 兜底。
+    this.peerDisconnectHandler = (evt: any) => {
+      const peerId = evt?.detail
+      if (!peerId) return
+      this.syncedPeers.delete(String(peerId))
+    }
+    try {
+      this.node.addEventListener?.('peer:disconnect', this.peerDisconnectHandler)
+    } catch {
+      // 忽略
+    }
+
     this.startAntiEntropy()
     this.scheduleInitialSync()
   }
 
-  /** 停止 Provider：取消订阅、清理 anti-entropy 定时器 */
+  /** 停止 Provider：取消订阅、清理 anti-entropy 定时器、摘掉全部监听器 */
   async stop(): Promise<void> {
     this.running = false
     if (this.antiEntropyTimer !== null) {
@@ -335,6 +404,47 @@ export class Libp2pYjsProvider {
       }
       this.peerConnectHandler = null
     }
+    if (this.peerDisconnectHandler !== null) {
+      try {
+        this.node.removeEventListener?.('peer:disconnect', this.peerDisconnectHandler)
+      } catch {
+        // 忽略
+      }
+      this.peerDisconnectHandler = null
+    }
+
+    // ⚠️ 必须摘掉 doc / pubsub / awareness 上的监听器。
+    // 以前没摘 → start→stop→start 之后，一次本地编辑会被广播**两次**，
+    // 而且旧监听器会一直持有旧的 provider 状态。
+    if (this.docUpdateHandler !== null) {
+      try {
+        this.doc.off('update', this.docUpdateHandler)
+      } catch {
+        // 忽略
+      }
+      this.docUpdateHandler = null
+    }
+    if (this.pubsubMessageHandler !== null) {
+      try {
+        this.node.services.pubsub.removeEventListener?.('message', this.pubsubMessageHandler)
+      } catch {
+        // 节点可能已停止，忽略
+      }
+      this.pubsubMessageHandler = null
+    }
+    if (this.awarenessUpdateHandler !== null) {
+      try {
+        this.awareness.off('update', this.awarenessUpdateHandler)
+      } catch {
+        // 忽略
+      }
+      this.awarenessUpdateHandler = null
+    }
+
+    // 已同步过的 peer 要清空：重新 start 时这些 peer 的状态**已经过时**
+    // （离线期间房间里的改动我们一条都没收到），必须重新同步。
+    this.syncedPeers.clear()
+
     const pubsub = this.node.services.pubsub
     try {
       pubsub.unsubscribe(this.topic)
@@ -342,12 +452,52 @@ export class Libp2pYjsProvider {
     } catch {
       // 节点可能已停止，忽略
     }
+    // ⚠️ unhandle 是**异步**的，必须 await。
+    // 不 await 的话，stop() 之后紧接着 start() 会撞上「协议已注册」——
+    // 因为 stop() 里的 unhandle 还没生效，start() 的 handle 先跑了。
     try {
-      this.node.unhandle?.(SYNC_PROTOCOL)
-      this.node.unhandle?.(AWARE_PROTOCOL)
+      await this.node.unhandle?.(SYNC_PROTOCOL)
     } catch {
       // 老版本 libp2p 没有 unhandle，忽略
     }
+    try {
+      await this.node.unhandle?.(AWARE_PROTOCOL)
+    } catch {
+      // 忽略
+    }
+  }
+
+  /**
+   * 把一条 sync 载荷写进流里：**超过阈值就走 bulk 分片通道**。
+   *
+   * ⚠️ 为什么必须有这一步：sync 协议把「一步的差量」编码成**一帧**，
+   * 而守卫对单帧有 1 MiB 上限（`MAX_UPDATE_BYTES`）。实测 1 万元素文档的
+   * 全量差量是 2.49 MiB → 整帧被拒收 → **晚加入的节点永远追不平**
+   * （不是慢，是根本同步不过去）。
+   *
+   * 小载荷（绝大多数情况）原样单帧发送 → 既有的协议、脚本、浏览器端全不受影响。
+   */
+  private sendSyncPayload(stream: AnyStream, payload: Uint8Array): void {
+    if (payload.length <= BULK_THRESHOLD_BYTES) {
+      stream.send(encodeFrame(payload))
+      return
+    }
+    const transferId = ++this.bulkTransferSeq
+    const chunks = splitIntoChunks(payload, BULK_CHUNK_BYTES)
+    for (let i = 0; i < chunks.length; i++) {
+      const chunk = chunks[i]
+      if (!chunk) continue
+      stream.send(
+        encodeFrame(
+          encodeBulkChunk(
+            { transferId, chunkIndex: i, chunkCount: chunks.length, totalBytes: payload.length },
+            chunk,
+          ),
+        ),
+      )
+      this.metrics.bulkChunksSent++
+    }
+    this.metrics.bulkTransfersSent++
   }
 
   // ------------------------------------------------------------------
@@ -666,6 +816,8 @@ export class Libp2pYjsProvider {
 
     const reader = new FrameReader()
     const iterator = stream[Symbol.asyncIterator]() // 迭代器只建一次，否则会丢缓冲
+    /** 本条流的 bulk 重组器 */
+    const assembler = new BulkAssembler(this.guard.maxStreamBytes)
     let gotTheirStep2 = false
     let sentOurStep2 = false
     let theirStateVector: Uint8Array | null = null
@@ -688,13 +840,23 @@ export class Libp2pYjsProvider {
         break // 对端重置/关闭
       }
       reader.push(toBytes(chunk))
-      for (const frame of reader.frames()) {
+      for (const rawFrame of reader.frames()) {
+        // bulk 分片：重组完成前先攒着
+        let frame = rawFrame
+        if (isBulkFrame(frame)) {
+          this.metrics.bulkChunksReceived++
+          const complete = assembler.accept(frame)
+          if (complete === null) continue // 等后续分片
+          this.metrics.bulkTransfersReceived++
+          frame = complete
+        }
         // step1 帧里带着对端的 state vector —— 先取出来做差量度量
         const theirSv = readSyncStep1StateVector(frame)
         if (theirSv !== null) theirStateVector = theirSv
         const { type, reply } = readSyncFrame(frame, this.doc)
         if (reply) {
-          stream.send(encodeFrame(reply))
+          // 自己的差量也可能很大（对端落后很多时）→ 同样要能走分片
+          this.sendSyncPayload(stream, reply)
           if (type === SYNC_MESSAGE.STEP1) {
             sentOurStep2 = true // 已回送自己的差量
             ourDiffBytes += reply.length

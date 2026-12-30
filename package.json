@@ -39,6 +39,9 @@
     "smoke:m5e-e2e": "npm run build && node tools/browser/build-app-bundle.mjs && node tools/browser/run-m5e-concurrent-e2e.mjs --headless",
     "smoke:m5f": "node tools/smoke/m5f-convergence-smoke.mjs",
     "smoke:m5f-latency": "node tools/smoke/m5f-latency-smoke.mjs",
+    "smoke:m5g-reconnect": "node tools/smoke/m5g-reconnect-smoke.mjs",
+    "smoke:m5g-catchup": "node tools/smoke/m5g-catchup-smoke.mjs",
+    "smoke:m5g-malicious": "node tools/smoke/m5g-malicious-smoke.mjs",
     "probe": "node tools/smoke/probe-exports.mjs",
     "relay": "node packages/relay/dist/index.js"
   },

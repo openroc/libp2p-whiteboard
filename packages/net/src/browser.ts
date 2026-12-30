@@ -43,6 +43,16 @@ export {
   ORIGIN,
   deriveTopic,
   deriveRoomId,
+  // bulk（大差量分片通道）
+  BULK_TAG,
+  BULK_THRESHOLD_BYTES,
+  BULK_CHUNK_BYTES,
+  MAX_BULK_BYTES,
+  BulkAssembler,
+  isBulkFrame,
+  encodeBulkChunk,
+  decodeBulkFrame,
+  splitIntoChunks,
   // framing
   toBytes,
   encodeFrame,
@@ -80,6 +90,14 @@ export {
   readStyle,
   styleOf,
   readElement,
+  // validation（恶意输入校验层）
+  MAX_ELEMENT_ID_LENGTH,
+  MAX_ABS_COORDINATE,
+  isValidElementId,
+  isFiniteNumber,
+  validateGeometry,
+  validateElement,
+  isValidRect,
 } from '@libp2p-whiteboard/core'
 export type {
   Origin,
@@ -96,4 +114,7 @@ export type {
   ElementType,
   Style,
   RoomMeta,
+  BulkHeader,
+  ElementInvalidReason,
+  ElementValidation,
 } from '@libp2p-whiteboard/core'

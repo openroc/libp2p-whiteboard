@@ -11,6 +11,7 @@
  * - 删除用墓碑，物理删除需要全体节点确认，v1 不做。
  */
 import * as Y from 'yjs'
+import { isValidElementId, validateElement } from './validation.js'
 
 export type ElementType = 'rect' | 'ellipse' | 'line' | 'path' | 'text' | 'image' | 'group'
 
@@ -96,12 +97,18 @@ export function metaMap(doc: Y.Doc): Y.Map<unknown> {
 /**
  * 把一个普通对象写进 elements 表（元素整体原子更新）。
  *
+ * ⚠️ **写入前先校验合法性**（validation.ts）：x/y/w/h 必须有限、id 不能超长。
+ * 非法元素**不写入**并返回 false —— 宁可少一个元素，也不要往文档里塞
+ * 一个会毒化全体节点空间索引的 NaN（详见 validation.ts 顶部的实测记录）。
+ *
  * @param origin 事务的 origin（可选）。
  *   本地编辑请传 `LOCAL_ORIGIN`（见 undo.ts）—— UndoManager 只捕获
  *   `trackedOrigins` 里的 origin，不带 origin 的写入（默认 null）不会被撤销栈记录。
  *   不传时等价于 `null`，与历史行为一致。
+ * @returns 是否真的写入（false = 元素非法，已被拒绝）
  */
-export function writeElement(doc: Y.Doc, element: Element, origin?: unknown): void {
+export function writeElement(doc: Y.Doc, element: Element, origin?: unknown): boolean {
+  if (!validateElement(element).ok) return false
   const map = elementsMap(doc)
   // ⚠️ 创建子 map 与写入字段必须在**同一个事务**里。
   // 若把 `map.set(element.id, ymap)` 放在事务外，Yjs 会把它当成一次独立提交，
@@ -133,6 +140,7 @@ export function writeElement(doc: Y.Doc, element: Element, origin?: unknown): vo
     if (element.points) ymap!.set('points', element.points)
     if (element.text) ymap!.set('text', element.text)
   }, origin)
+  return true
 }
 
 /** 读取一个样式子 map */
@@ -161,24 +169,69 @@ export function styleOf(doc: Y.Doc, styleId: string): Style | null {
   return readStyle(ymap)
 }
 
-/** 读取元素（不含 points / text 的内部结构） */
+/**
+ * 读取元素（不含 points / text 的内部结构）。
+ *
+ * ⚠️ **非法元素一律返回 null**（当作「不存在」）：
+ *   - id 不是字符串 / 为空 / 超长（> MAX_ELEMENT_ID_LENGTH）；
+ *   - x/y/w/h/rotation/z 存在但不是有限数值（NaN / ±Infinity / 字符串）；
+ *   - styleId / parent 不是字符串、deleted 不是布尔。
+ *
+ * 这样上层（渲染层、空间索引层）自然就把恶意元素挡在外面 —— 它们只认
+ * `readElement()` 的返回值。缺失的字段仍然按默认值补齐（x/y/w/h/rotation/z = 0）。
+ */
 export function readElement(ymap: Y.Map<unknown>): Element | null {
   const id = ymap.get('id')
-  if (typeof id !== 'string') return null
+  if (!isValidElementId(id)) return null
+
+  const num = (key: string): number | null => {
+    const value = ymap.get(key)
+    if (value === undefined) return 0 // 缺省 → 0（与历史行为一致）
+    if (typeof value !== 'number' || !Number.isFinite(value)) return null
+    return value
+  }
+
+  const x = num('x')
+  const y = num('y')
+  const w = num('w')
+  const h = num('h')
+  const rotation = num('rotation')
+  const z = num('z')
+  if (x === null || y === null || w === null || h === null || rotation === null || z === null) {
+    return null
+  }
+
+  const type = ymap.get('type')
+  if (type !== undefined && typeof type !== 'string') return null
+
+  const styleId = ymap.get('styleId')
+  if (styleId !== undefined && typeof styleId !== 'string') return null
+
+  const parent = ymap.get('parent')
+  if (parent !== undefined && typeof parent !== 'string') return null
+
+  const deleted = ymap.get('deleted')
+  if (deleted !== undefined && typeof deleted !== 'boolean') return null
+
+  const version = num('version')
+  const createdAt = num('createdAt')
+  const updatedAt = num('updatedAt')
+  if (version === null || createdAt === null || updatedAt === null) return null
+
   return {
     id,
-    type: (ymap.get('type') as ElementType) ?? 'rect',
-    x: (ymap.get('x') as number) ?? 0,
-    y: (ymap.get('y') as number) ?? 0,
-    w: (ymap.get('w') as number) ?? 0,
-    h: (ymap.get('h') as number) ?? 0,
-    rotation: (ymap.get('rotation') as number) ?? 0,
-    z: (ymap.get('z') as number) ?? 0,
-    styleId: (ymap.get('styleId') as string) ?? '',
-    version: (ymap.get('version') as number) ?? 0,
-    createdAt: (ymap.get('createdAt') as number) ?? 0,
-    updatedAt: (ymap.get('updatedAt') as number) ?? 0,
-    ...(ymap.get('parent') !== undefined ? { parent: ymap.get('parent') as string } : {}),
-    ...(ymap.get('deleted') !== undefined ? { deleted: ymap.get('deleted') as boolean } : {}),
+    type: (type as ElementType) ?? 'rect',
+    x,
+    y,
+    w,
+    h,
+    rotation,
+    z,
+    styleId: (styleId as string) ?? '',
+    version,
+    createdAt,
+    updatedAt,
+    ...(parent !== undefined ? { parent: parent as string } : {}),
+    ...(deleted !== undefined ? { deleted: deleted as boolean } : {}),
   }
 }

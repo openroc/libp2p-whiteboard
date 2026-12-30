@@ -37,6 +37,8 @@
     "build:app": "node tools/browser/build-app-bundle.mjs",
     "smoke:m5d-e2e": "npm run build && node tools/browser/build-app-bundle.mjs && node tools/browser/run-m5d-e2e.mjs --headless",
     "smoke:m5e-e2e": "npm run build && node tools/browser/build-app-bundle.mjs && node tools/browser/run-m5e-concurrent-e2e.mjs --headless",
+    "smoke:m5f": "node tools/smoke/m5f-convergence-smoke.mjs",
+    "smoke:m5f-latency": "node tools/smoke/m5f-latency-smoke.mjs",
     "probe": "node tools/smoke/probe-exports.mjs",
     "relay": "node packages/relay/dist/index.js"
   },

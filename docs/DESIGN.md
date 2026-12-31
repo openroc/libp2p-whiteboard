@@ -2658,9 +2658,52 @@ provider 的远端更新用 `ORIGIN.GOSSIPSUB` / `ORIGIN.SYNC` / `ORIGIN.SNAPSHO
    缺 `--host` → 第二台机器**打不开页面**（本轮 B 侧是自己起页面服务绕开的）；
 3. **没有跨机验收脚本**：所有 e2e 的地址都写死 `127.0.0.1`。
 
-**待办（不在本轮范围）**：把 A/B 双机驱动固化成 `tools/browser/run-two-machine-e2e.mjs`（属**代码改动**，需另行确认）；
-**winlap 笔记本侧的手工联调**尚未执行（用 `release/wb-two-machine-kit.zip`，
-验收项：已连接 / 2 人 / 双向画图 / 双向撤销 / 无报错；期间**不要重启 relay**）。
+**winlap 侧（Windows 笔记本）SSH 部署 + 人工联调（同日完成）**：见 §10.21.1 与附录 A.26.1。
+用 `release/wb-two-machine-kit.zip` 经 SSH 投放到 winlap 的 `D:\remote`，解压后由页面服务
+（`127.0.0.1:8080`）供页；winlap 上**没有 Chrome**，改用**计划任务 + Interactive 令牌**在可见会话里
+拉起 **Edge**，以 A 侧邀请链接入房。验收项（已连接 / 2 人 / 双向画图 / 双向撤销 / 无报错）
+**逐条通过**；细节、差异与踩坑见附录 A.26.1。
+
+**待办（不在本轮范围）**：把 A/B 双机驱动固化成 `tools/browser/run-two-machine-e2e.mjs`（属**代码改动**，需另行确认）。
+### 10.21.1 winlap 侧（Windows 笔记本）SSH 部署与人工联调（2026-12-31）
+
+**为什么补这一节**：§10.21 的双机联调用的是 mac13（macOS + Chrome），是**全自动**驱动的。
+本节换一台**真实在用的 Windows 笔记本**（winlap，`192.168.3.2`，`DESKTOP-LS6A13G`），
+走**人工可见**的路线：SSH 投放到 `D:\remote` → 自起页面服务 → 在**笔记本屏幕上真的开一个浏览器**入房，
+并且让人在屏幕上**真的用鼠标画**。
+
+**部署链路**（全程走 SSH，不改仓库任何代码）：
+
+| 步骤 | 做法 | 结果 |
+|---|---|---|
+| 投递 | `scp release/wb-two-machine-kit.zip winlap:/D:/remote/` | 249,564 B，落盘一致 |
+| 解压 | `D:\remote\wbkit\` | `web/index.html`(33,395) / `web/wb-app.js`(804,161) / `serve.mjs`(2,711) / `README.txt`(1,798) |
+| 页面服务 | `node serve.mjs --port 8080`（`D:\remote\wbkit`） | `127.0.0.1:8080` LISTENING；`/` → HTTP 200 len=33,395 |
+| SPA 回退 | `GET /wb/<roomId>` | 200 len=33,395（回退到 index.html） |
+| relay 可达 | `GET http://192.168.3.52:9002/` | **HTTP 400**（relay 正常应答，即 TCP+HTTP 通） |
+| 浏览器 | 计划任务 `WB Edge`（`/it` + `/ru admin`）拉起 **Edge** | Edge 运行在**可见会话**（session 1），窗口在笔记本屏幕上 |
+
+**联调结论（详见附录 A.26.1）**：
+
+- 顶栏「**已连接 · 2 人**」，成员栏**双向互见**（A 侧 `用户-g451` ↔ winlap 侧 `用户-acqd`）；
+- winlap 侧**真实鼠标拖拽**画出的矩形 → A 侧元素数 1 → **2**；
+- winlap 侧**真实 `Ctrl+Z`** 撤销 → A 侧元素数 2 → **1**；
+- A 侧写入的元素 → winlap 侧可见；A 侧撤销 → winlap 侧同步消失；
+- winlap 侧**人工在屏幕上用鼠标画的元素**，A 侧实时收到（并可见对端光标坐标）。
+
+**与 mac13 那轮的差异（不能把两轮混着说）**：
+
+| 维度 | mac13（§10.21） | winlap（本节） |
+|---|---|---|
+| 浏览器 | 真 Chrome（headless） | 真 **Edge**（有头，winlap 上无 Chrome） |
+| 部署方式 | 远端自己起页面服务 | **SSH 投递 + 本机自起**，页面服务须脱离 SSH 会话生命周期 |
+| 驱动方式 | 全自动脚本 + 事件中枢 | 计划任务拉起 + **CDP 探针**读数 + 人工鼠标参与 |
+| 延迟采样 | 每方向 5 个样本 | **未建事件中枢，本轮未测延迟口径** |
+
+**明确没做到的边界**：❌ **未测跨机延迟口径**（本轮无事件中枢，不出 P50 数字，§11.2 相关行**不因本节变动**）；
+❌ 公网往返、≥1,000 次采样、1 万元素跨机追平、NAT 拓扑矩阵、多人矩阵 —— **仍按原口径未闭合**；
+❌ 未做浏览器兼容性矩阵（本轮只有 Edge 一款）。
+
 
 ---
 
@@ -6876,6 +6919,74 @@ B 侧（`ok: true`）：`got-invite-from-A` / `B-app-ready` / `B-joined-room`（
 
 **回归关系**：本轮**未改动任何源码**，因此 **v2.10 全量回归 36 条的结论不受影响**（A.25.14 的
 「35 条 exit=0、1 条失败」依旧成立）；本节是**追加**的跨机验证，不是回归的一部分。
+### A.26.1 winlap 侧（Windows 笔记本）SSH 部署与人工联调（2026-12-31）
+
+**方法**：不写任何驱动代码，全程走 **SSH**：把 `release/wb-two-machine-kit.zip` 投放到 winlap 的
+`D:\remote`，在 winlap 上解压并自起页面服务（`127.0.0.1:8080`），再用**计划任务 + Interactive 令牌**
+在 winlap 的**可见会话**里拉起 **Edge**，用 A 侧常驻房间的邀请链接入房；读数靠 **CDP 探针**
+（`Runtime.evaluate` 读 `window.__WB__`，`Input.dispatchMouseEvent` 发真实鼠标事件，
+`Input.dispatchKeyEvent` 发真实 `Ctrl+Z`），A 侧读数靠常驻脚本每 10 秒一行的心跳日志。
+
+**环境**：
+
+| 项 | 值 |
+|---|---|
+| 机器 | winlap，`DESKTOP-LS6A13G`，`192.168.3.2`（SSH：`Host winlap` → User `admin`） |
+| OS / Node | Windows 10 19045 / `D:\Program Files\nodejs\node.exe` v22.22.2 |
+| 浏览器 | **只有 Edge**（`C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe`，Edg/159.0.4402.55）；**无 Chrome** |
+| 磁盘 | D: 卷（DATA，1TB），kit 落 `D:\remote\wbkit\` |
+| 会话 | `query session` → `console`(ID 3, 已连接, admin)、`rdp-tcp#52`(ID 1, 运行中) → Edge 最终跑在 **session 1** |
+
+**部署读数**：
+
+| 检查项 | 结果 |
+|---|---|
+| zip 投递 | 249,564 B，`D:\remote\wb-two-machine-kit.zip` |
+| 解压产物 | `web/index.html`(33,395) / `web/wb-app.js`(804,161) / `serve.mjs`(2,711) / `README.txt`(1,798) |
+| 页面服务 | `127.0.0.1:8080` LISTENING（PID 14712），`/` → HTTP 200 len=33,395 |
+| SPA 回退 | `GET /wb/<roomId>` → 200 len=33,395 |
+| winlap → relay | `GET http://192.168.3.52:9002/` → **HTTP 400**（relay 正常应答） |
+| 浏览器启动 | 计划任务 `WB Edge`（`/it` + `/ru admin`）→ Edge 进程在 **session 1**（可见） |
+| CDP | `http://127.0.0.1:9222/json/version` → Edg/159.0.4402.55 |
+
+**联调断言（逐条通过）**：
+
+| # | 断言 | 结果 |
+|---|---|---|
+| 1 | winlap 页面就绪 | ✅ `window.__WB_READY__=true`，房间 `xgr6rslgbogtmtgb` |
+| 2 | winlap 入房后 netState | ✅ 「**已连接 · 2 人**」，成员 `用户-acqd`（我）+ `用户-g451` |
+| 3 | A 侧看到 winlap 成员 | ✅ `members` 2 条，第二个 `isLocal=false`（clientId 1152871717） |
+| 4 | A 侧看到对端光标 | ✅ `cursor={x:420,y:300.5}` —— winlap 侧真实鼠标位置 |
+| 5 | winlap 真实鼠标拖拽 → A 侧可见 | ✅ winlap `elements` 1→2（id `emyb0w5d61`），A 侧 `elements` 1→**2** |
+| 6 | winlap 真实 `Ctrl+Z` → A 侧同步撤销 | ✅ winlap `elements` 2→1（`undoDepth` 1→0、`redoDepth` 0→1），A 侧 `elements` 2→**1** |
+| 7 | A 侧写入 → winlap 可见 | ✅ winlap `ids` 出现 `a-rect-1` |
+| 8 | A 侧撤销 → winlap 同步消失 | ✅ winlap `elements` 1→0、`ids=[]` |
+| 9 | winlap 人工在屏幕上画的元素 → A 侧实时收到 | ✅ id `emyb0s3100`（人工鼠标路径），A 侧 `elements=1` |
+| 10 | 页面标题 | ✅ 两端均为「去中心化协作白板」 |
+
+**撤销 origin 隔离在 winlap 上的表现（预期行为，不是缺陷）**：winlap 重启浏览器实例后，
+之前实例手工画的元素 `emyb0s3100` 作为**历史状态**追平进来，本地 `undoDepth=0`
+→ 此时按 `Ctrl+Z` **撤不掉**它（`elements` 保持 1）。这与 §10.21 的 origin 隔离结论一致：
+撤销栈只跟踪 `trackedOrigins={LOCAL_ORIGIN}`，**跨实例追平来的历史元素不属于本实例的撤销对象**。
+在新实例上**重新画**的元素（`emyb0w5d61`）则 `undoDepth=1`，`Ctrl+Z` 正常撤销并同步到对端。
+
+**本轮踩到的坑（部署侧，不是产品缺陷）**：
+
+| # | 现象 | 根因 | 处置 |
+|---|---|---|---|
+| 1 | `Start-Process` 起的 node 服务在 SSH 会话结束后被杀 | Windows OpenSSH 会话结束会清理其派生子进程 | 改用 **WMI `Win32_Process.Create`** 起服务 → 跨会话存活（新会话复查仍在） |
+| 2 | 投递到 winlap 的 `.ps1` 里中文注释乱码，且**下一行赋值被注释吞掉** | winlap 是 **Windows PowerShell 5.1**，无 BOM 的 UTF-8 按 **GBK** 读 | 脚本改 **ASCII-only**，写出时用 **UTF-8 BOM**（`Set-Content -Encoding utf8BOM`） |
+| 3 | 同上（本机复现） | 本机 `powershell` 5.1 读 UTF-8 无 BOM 的中文脚本 → here-string 解析失败 | 本机脚本一律用 **pwsh 7** 执行 |
+| 4 | Edge 打开的 URL 里 `%2F` 变成 `F`（`p=Fip4F192.168.3.52Ftcp…`） | `.cmd` 里 `%2` 被 **cmd 当成批处理参数**展开 | 启动器改用 **PowerShell**（`open-wb.ps1` 读 `wb-url.txt`），不再经 `.cmd` 拼 URL |
+| 5 | Edge 起来了却多出两个标签（一个 URL 被破坏、一个旧房间） | 强杀 Edge 后 **会话恢复**把旧标签拉了回来 | 用 CDP `/json/close/<id>` 关掉多余 target；重启后**只剩一个**正确标签 |
+| 6 | 强杀浏览器实例后 A 侧成员数短暂掉到 1 | 旧 peer 断开、新 peer 尚未完成直连打洞 | 约 20s 内自动恢复到 2 人（退避重连生效） |
+
+**本轮没做的（明确留档）**：**未测跨机延迟口径**（无事件中枢，不出 P50 数字，§11.2 相关行不因本节变动）；
+公网往返、≥1,000 次采样、1 万元素跨机追平、NAT 拓扑矩阵、多人矩阵 —— **仍按原口径未闭合**；
+浏览器兼容性只覆盖 **Edge 一款**。
+
+**回归关系**：本轮同样**未改动任何源码**（只写文档），**v2.10 全量回归 36 条的结论不受影响**。
+
 
 
 ## 附录 B：引用来源

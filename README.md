@@ -1,241 +1,205 @@
-# libp2p-whiteboard
+# Collaborative Whiteboard (libp2p + Yjs)
 
-去中心化无限画布白板：**libp2p P2P 传输层 + Yjs CRDT 协同**。
+A **decentralized infinite canvas** whiteboard: open the same room link and draw together. No data
+ever passes through a business server — peers talk over **libp2p** (direct, or relayed through a relay
+node) and the shared content is merged automatically by the **Yjs CRDT**, so conflicts need no arbiter.
 
-> 完整技术方案（含可行性修正、版本矩阵、Provider 实现、部署、安全、性能与验收指标、逐条实测输出）见 **[docs/DESIGN.md](docs/DESIGN.md)**（当前 **v2.10**，约 6,600 行）。
-> 本 README 只是**进度索引**，细节与实测数字一律以 DESIGN.md 为准。
+> **English** | [中文](README.zh-CN.md)
+>
+> Technical design, protocol details, per-assertion measured output: **[docs/DESIGN.md](docs/DESIGN.md)** (v2.12)
+> Development, build, verification and regression conventions: **[docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)**
 
-## 当前状态
+---
 
-**M0–M12 全部落地**（M5 六轮、M6 两轮、M7–M12 六个里程碑于 2026-12-31 一次性交付）。
+## Features
 
-最新提交 `90933e2`（v2.9）。**工作区包含 M12 的全部改动，尚未提交**。
-**全量回归 36 条命令串行跑**（v2.9 的 35 条 + 新增 `smoke:m12` 1 条）：
-**35 条 exit=0、1 条失败**（`smoke:m5f` 的 `no-rejected-messages`，限流桶在 10,000 次并发编辑下偶发触发），
-逐条结果见 DESIGN.md 的 **A.25.14**。
-**性能 / 带宽门槛一律未放宽**。
+**Draw**
 
-**双机跨机联调已实测**（2026-12-31，**源码零改动**）：本机（192.168.3.52）+ mac13（192.168.3.9）
-两台真 Chrome，两节点**之间没有任何直连**，只各自连**同一台 relay 宿主**、经 `/p2p-circuit` 中继通信 →
-**A 侧 13/13、B 侧 13/13 全绿**（顶栏「已连接 · 2 人」双向互见 / 真实鼠标画图对端收到 /
-真实 `Ctrl+Z` 撤销对端消失 / 跨机晚加入追平 192ms / 两侧 console 无报错）。
-跨机增量延迟 **A→B P50 62ms / B→A P50 109ms**（各 5 样本，时间戳统一取 A 机时钟）。
-⚠️ **公网与「≥1,000 次采样」的原门槛口径仍未闭合**（本轮是同网段 LAN、样本 10 个）；
+- Infinite canvas — after zooming or panning, what you draw stays aligned
+- Shapes: **rectangle / ellipse / freehand pen / text**
+- Adjustable color and stroke width; text supports multiple lines
+- Select to move an element, or drag any of its 8 handles to resize
 
-**winlap 笔记本侧（Windows）SSH 部署 + 人工联调已实测**（同日，**源码零改动**）：
-`release/wb-two-machine-kit.zip` 经 SSH 投放到 winlap 的 `D:\remote`，自起页面服务 `127.0.0.1:8080`，
-用**计划任务 + Interactive 令牌**在**可见会话**里拉起 **Edge**（winlap 上无 Chrome）入同一房间 →
-顶栏「已连接 · 2 人」双向互见、**真实鼠标拖拽**画图 A 侧元素 1→2、**真实 `Ctrl+Z`** 撤销 A 侧 2→1、
-A 侧写入/撤销在 winlap 侧同步生效、winlap 侧人工在屏幕上画的元素 A 侧实时收到。
-⚠️ **本轮未测跨机延迟口径**（无事件中枢，不出 P50 数字）；详见 DESIGN §10.21.1 / A.26.1；
-详见 DESIGN.md 的 **§10.21** 与 **A.26**。
+**Collaborate**
 
-| 里程碑 | 状态 | 一句话 |
-|---|---|---|
-| **M0 骨架** | ✅ 完成 | 双 Node 进程，GossipSub 增量 + sync 差量 + awareness 双通道（9/9） |
-| **M1 Provider** | ✅ 全部闭合 | 鉴权 + 30s anti-entropy + 限流 + 指标 + 持久化（y-indexeddb / node:sqlite / 内存）；R-Tree 空间索引去 O(n) 全表扫描（2 万次 upsert 6226ms → **48ms**，129.3 倍） |
-| **M2 渲染层** | 🚧 只读渲染 + 相机 | Canvas2D 渲染器 + 相机 + LOD；1 万元素 / 500 可见 ≈57fps，常驻堆 56.1MB |
-| **M3 基础设施** | ✅ 最小闭环 | Relay + bootstrap 单进程；**真 Chrome 页面经 relay 连上原生节点并双向同步 Yjs 成功** |
-| **M4 房间发现** | ✅ 三策略跑通 | S1 邀请链接（含密钥 fragment）/ S2 mDNS / S4 pubsub-peer-discovery |
-| **M5 性能与体验** | 🚧 六轮迭代 | LOD、离屏缓存、增量渲染、抗锯齿、命中测试、撤销/重做、在线成员栏、元素编辑交互、多浏览器并发同房；**§11 六项本机可测硬指标全部实测** |
-| **M6 加固与发布** | ✅ 两轮 | 第一轮：元素数限额 / 错误上报 / 监控 / fuzz / 快照恢复；第二轮：**路径点数限额**、**发布打包与内测包**、**relay 字节计量与带宽实测**、**枢纽接入鉴权 + 部署工具**、**浏览器 WebRTC（直连 + 浏览器互连）** |
-| **M7 连接状态与体验**（v2.9） | ✅ 完成 | 八态连接状态机 + 指数退避重连（**默认关闭、不加随机抖动**）+ 错误码→用户文案映射；**30/30** |
-| **M8 规模与拓扑**（v2.9） | ✅ 完成 | 对端拓扑分类（direct/relayed/unknown）+ 规模配额判定（**超限只告警不踢人**）+ DHT 引导拨号；**28/28** |
-| **M9 房间清单**（v2.9） | ✅ 完成 | 房间 manifest 随邀请分发（独立协议，**不含 roomKey**）+ 兼容性逐项相等 + 不兼容对端**四处闸**封死数据；**60/60** |
-| **M10 韧性**（v2.9） | ✅ 完成 | relay 故障转移（阈值 + 冷却 + 复活）+ 断线自动追平（默认开）+ 僵尸连接清理（**静默超时且主动探测失败**）；**90/90** |
-| **M11 运维与发布**（v2.9） | ✅ 完成 | Prometheus 文本导出 + 协议版本协商（**只有无共同版本才拒绝对端**）+ GitHub Actions workflow + 故障演练 runbook；**71/71** |
-| **M12 可观测性与运维补口**（v2.10） | ✅ 完成 | 多语言文案（zh-CN/en-US）+ 清单签名信封（**载荷版本仍是 1**）+ 状态历史曲线 + 拓扑时序与房间分裂检测 + 慢节点识别 + 指标落盘/推送 + 告警规则 + 灰度流程 + 兼容演练 + 顶栏状态条；**235/235** |
+- Top bar shows, live: **room id / member count / element count / connection state**
+- Member list with a stable per-client color (the same member keeps the same color across reloads)
+- Join a room in one click with the invite link
+- Room chat (messages sync with the room, up to 300 kept)
+- Undo / redo (`Ctrl+Z` / `Ctrl+Shift+Z`) — your own actions only
+- Joining late pulls in everything already in the room; rejoining after a drop catches up on what
+  changed while you were offline
 
-### 已实测的关键数字（本机，门槛未放宽）
+**Deployment & privacy**
 
-| 指标 | 门槛 | 实测 |
-|---|---|---|
-| 收敛性 | N=5 节点、10,000 次并发编辑，stateVector 全等 | ✅ 5 轮全收敛，逐元素几何快照完全一致，84.7s |
-| 晚加入一致性 | 100 次 stateVector 相等 | ✅ **100/100** 逐字相等 |
-| 增量同步延迟 | P50 < 100ms / P95 < 300ms | ✅ **P50 4.16ms / P95 6.47ms**（40,000 样本，消息体 max 187B，超时 0） |
-| 断线重连 | 离线 60s 后重连收敛、零丢失 | ✅ 应用层重连 **545ms** / 网络层重拨 **757ms**，三节点 SV 全等、零丢失 |
-| 晚加入追平（1 万元素） | LAN < 2s | ✅ **759–911ms**（2.44 MiB 差量走 bulk 分片 56 片） |
-| 恶意输入 | 不崩溃、不污染索引 | ✅ 24/24（含裸 rbush 控制组证明 NaN 毒化真实存在） |
-| 渲染帧率 | 1 万元素 | ✅ 缩放中 40.9fps / 2000 可见 59.9fps / 增量更新 59.6fps |
-| 内存 | 1 万元素 < 250MB | ✅ 常驻堆 **56.1MB** |
-| **元素数限额**（v2.7） | 本地超限硬拒绝；远端只告警 | ✅ 本地新增被拒 / 改已有仍允许 / 远端元素**不丢弃** |
-| **路径点数限额**（v2.8） | 本地超限硬拒绝；远端只告警 | ✅ **46/46**（fuzz 断言 33 → 46）；改已有 path 再追加点**也拒**；`maxPathPoints=0` = 不限制 |
-| **fuzz 无崩溃**（v2.7） | 随机畸形输入不崩、不污染状态 | ✅ **33/33**（v2.7）/ **46/46**（v2.8 含路径点数），三种子（`20261230` / `1` / `987654321`）全绿 |
-| **快照恢复**（v2.7） | 元素数 / 几何 / stateVector 一致 | ✅ Node 侧 `node:sqlite`：50 元素 → 销毁 → restore，三项全部一致 |
-| **发布包校验**（v2.8） | SHA256 清单 / zip CRC / 无 `node:` 内建模块 / yjs 唯一 / 页面只引用 `./wb-app.js` | ✅ **21/21** |
-| **内测包端到端**（v2.8） | 脱离仓库也能连房协作 | ✅ **14/14**（只 `release/web` 起静态服务器 + 真 Chrome × 2 + relay） |
-| **Relay 中转带宽**（v2.8 / v2.10 复测） | 每活跃节点稳态 < 20,480 B/s | ✅ 稳态峰值 **9,273.5 B/s**（余量 2.2 倍；多轮观测区间 **9,273.5 – 18,619.6 B/s**，最差余量 1.10 倍）、均值 5,926.1 B/s；累计 239,237 B；收敛期突发 ≈22,077 B/s **单列**（峰值对 1 秒采样粒度敏感，**门槛未放宽**）。**v2.10 修掉「采样窗口碎裂」伪影后复测**：峰值 **8,729.6 B/s** / 均值 **5,913.9 B/s**、零流量采样点 **0/30**，**16/16**（累计字节 239,237 B 与修复前**逐字节相同** → 流量本身没变） |
-| **枢纽接入鉴权**（v2.8） | pnet 密钥 + peerId 白名单两道闸 | ✅ **5/5**；部署体检 `hub.mjs check` **13 项全 ok** |
-| **浏览器 WebRTC**（v2.8） | 直连不经 relay + 浏览器互连 | ✅ 场景 A **22/22**（`conn.direct=true`）、场景 B **32/32**，合并 **54/54** |
-| **连接状态机与退避**（v2.9） | 八态迁移 + 指数退避封顶 | ✅ **30/30**；`failed` 只由确定性错误进入、`offline` 只由重试耗尽进入；**默认自动重连关闭**、退避**不加随机抖动** |
-| **拓扑与规模配额**（v2.9） | direct/relayed 分类 + 超限只告警 | ✅ **28/28**；同一 peer 多条连接取最强（direct 优先）；**房间超限不踢人** |
-| **房间清单与准入**（v2.9） | 清单逐项相等 + 不兼容拒绝对端数据 | ✅ **60/60**；清单**不含 roomKey**；拒绝语义是「数据通道封死」（pubsub/sync/awareness/acceptStream **四处闸**） |
-| **relay 故障转移**（v2.9） | 失败达阈值即冷却并切换 | ✅ **90/90**（M10 三组）；冷却期满可复活，`order()` 按健康度排序 |
-| **断线追平**（v2.9） | 重连后自动追平，SV 逐字相等 | ✅ **90/90**（M10 三组）；`autoCatchUp` **默认开** |
-| **僵尸连接清理**（v2.9） | 静默超时**且**主动探测失败才清理 | ✅ **90/90**（M10 三组）；**只断连接、不动数据**；心跳 ping 成功**不刷新**僵尸判定时间戳 |
-| **协议版本协商**（v2.9） | 取最高共同版本；**只有无共同版本才拒绝** | ✅ **71/71**（M11）；协商失败（超时/流错误/老节点不认协议）**只上报不拒绝**；不兼容判定**只能被一次成功协商解除**；**「列表非空但全不可解析」也判不兼容**、「列表为空」才放行（M11 既有断言锁定，见 DESIGN §10.18.2） |
-| **Prometheus 导出**（v2.9） | counter `_total` + 分类展开成 label + 每个指标名只声明一次 HELP/TYPE | ✅ **71/71**（M11）；relay 逐个状态带 `relay` label、`provider_status` one-hot、`protocol_version_info{peer,version}` |
-| **多语言文案**（v2.10） | zh-CN / en-US 双语；缺键不回落成空串 | ✅ **35/35**（M12 第 1 层）；缺键回落链「英文 → 中文 → **键名**」；时长、告警、拒绝原因全部走 i18n |
-| **清单签名信封**（v2.10） | 载荷版本仍是 1，签名装在**信封**里 | ✅ **51/51**（M12 第 3 层）；**签名是对各自载荷算的** → 有 roomKey 直接验签、无密钥且载荷一致才比签名；邀请链接 `m` 参数**仍只放 5 键 v1 载荷** |
-| **状态历史与拓扑时序**（v2.10） | 环形缓冲 + 分段 + 房间分裂检测 | ✅ **37/37**（M12 第 4/5 层）；状态历史容量 128、拓扑容量 64；空房间**不判分裂** |
-| **慢节点 / 告警 / 灰度 / 兼容演练**（v2.10） | 只标记不处置；闸门不通过不推进 | ✅ **52/52**（M12 第 6–9 层）；EWMA α=0.3、样本门槛 3、阈值 1500ms；11 条告警规则；灰度 FNV-1a 确定性分桶 + 样本量/错误率双闸门 |
-| **指标落盘与顶栏状态条**（v2.10） | 追加写 + 体积轮转；推送失败**不抛** | ✅ **29/29**（M12 第 10/11 层）；三档 tone（ok/warn/err），`failed` 与 `offline` 同为 err |
-| **双机跨机联调**（v2.10 补记） | 两台真机器 × 两个真浏览器；两节点**之间无直连**，只经一台 relay 的 `/p2p-circuit` | ✅ **A 13/13 / B 13/13**；顶栏「**已连接 · 2 人**」且成员双向互见；A 用**真实鼠标**拖出的矩形 B 收到；B 写的 `b1` A 收到；A 用**真实 `Ctrl+Z`** 撤销 → B 侧元素消失；B 撤销 → A 侧 `b1` 消失；两侧 console **无 error**；跨机晚加入追平 **192ms**；跨机增量延迟 A→B **P50 62ms** / B→A **P50 109ms**（各 5 样本，**同网段 LAN，不是公网**）。**源码零改动**，驱动是临时脚本。详见 DESIGN §10.21 / A.26 |
-| **winlap 笔记本 SSH 部署 + 人工联调**（v2.10 补记） | 另一台**真实在用**的 Windows 笔记本，**可见会话**里开真浏览器入房 | ✅ 投放到 `D:\remote` + 自起 `127.0.0.1:8080` + 计划任务拉起 **Edge**；顶栏「**已连接 · 2 人**」双向互见；winlap 真实鼠标拖拽 → A 侧元素 **1→2**；winlap 真实 `Ctrl+Z` → A 侧 **2→1**；A 侧写入/撤销在 winlap 侧同步生效；winlap 侧人工画的元素 A 侧实时收到。**未测延迟口径**（无事件中枢）。详见 DESIGN §10.21.1 / A.26.1 |
+- **No centralized business or state server**: a relay only forwards and bootstraps and **holds no
+  business data**
+- Data is stored locally in the browser's IndexedDB (one click to turn it off)
+- Status and error messages ship in zh-CN / en-US
 
-### 尚未做（DESIGN.md 中已如实标注）
+---
 
-- **跨网压测**：公网 relay、不同子网协作（需公网原生节点）
-- **公网 relay 实际部署**：部署工具已交付（`hub.mjs render` / `check`），但**没有真的部署到公网**
-- **浏览器跨 NAT 打洞**：WebRTC 路径已实测，但用的是 **host candidate**（`iceServers: []`）；真打洞需公网 STUN + TURN + 两个不同子网
-- **DHT 公网引导**（S3，浏览器不可用）
-- **跨节点元素数 / 路径点数硬限额**（需换 CRDT 模型，属 v2）
-- 跨浏览器 + 跨后端组合恢复、崩溃中途的持久化恢复
-- **跨网增量延迟、首屏可交互**（公网口径仍未实测；**跨机 LAN 经 relay 的参考值已实测**：A→B P50 62ms / B→A P50 109ms，样本 10 个，**不构成公网达标证据**）
-- ~~**winlap 笔记本侧的手工联调**（v2.10 补记）~~ ✅ **已实测**（见上表与 DESIGN §10.21.1 / A.26.1）：走 SSH 部署 + 计划任务拉起 Edge 入房，验收项逐条通过；本轮**未测跨机延迟口径**（无事件中枢），公网与「≥1,000 次采样」口径**仍按原样未闭合**
-- **跨机验收脚本固化**（v2.10 补记）：本轮双机驱动是仓库根临时 `.tmp-*.mjs`（用完即删），尚未固化为 `tools/browser/run-two-machine-e2e.mjs`（属代码改动，待确认）
-- **CI workflow 未在 GitHub 上实跑**（v2.9）：`.github/workflows/ci.yml` 已落地，但**本仓库没有远程**，workflow 从未在真实 GitHub Actions 上执行过
-- **Prometheus 采集端未实跑**（v2.9）：导出的是**文本格式**并已双路验证格式，但**没有真的让 Prometheus 去抓**（未验证 `/metrics` 的 HTTP 暴露面与抓取间隔）
-- **多 relay 真实拓扑下的故障转移**（v2.9）：M10 用注入式故障验证，**没有真的拉起 2 个以上 relay 再杀掉其中一个**
-- **50 peer 房间**（v2.9）：M8 的配额与拓扑分类只在小规模（2–3 节点）验证过，**50 peer 一次都没跑过**
-- **灰度流程未在真实多版本生产环境推进过**（v2.10）：闸门逻辑（样本量 / 错误率双闸门）用**注入样本**验证，
-  **没有真的按阶段放量观察线上指标**
-- **指标推送端点未实跑**（v2.10）：M12 验证了**导出文本格式**与「推送失败只记录不抛」的容错口径，
-  但**没有真的让 Prometheus / 收集器去抓**（`/metrics` 的 HTTP 暴露面与抓取间隔仍未验证）
-- **房间分裂未在真实网络分区下复现**（v2.10）：分裂检测用**拓扑注入**（把某成员从可达集合里摘掉）验证，
-  **没有真的用防火墙 / 断网把两个节点切开**
-- **清单签名未做跨节点真实对接**（v2.10）：签名信封与升级路径在**同进程双节点**上验证过，
-  但**没有跨进程 / 跨浏览器**验证签名不一致时的拒绝路径
+## Quick start
 
-## 目录结构
+### 1. Requirements
 
-```
-packages/
-  core/    纯逻辑：Y.Doc schema、组帧、sync 编解码、空间索引、快照压缩、
-           撤销栈、输入校验、元素数限额、路径点数限额、协议常量
-  net/     libp2p 层：node 工厂、YjsProvider、房间守卫、发现层、错误上报
-  render/  渲染层：相机、视口、LOD、离屏缓存、增量渲染、命中测试、编辑交互
-  app/     应用壳：房间编排、邀请链接、成员栏、元素编辑写回、持久化接入
-  relay/   基础设施节点：Relay + bootstrap 单进程（不存业务数据）+ 字节计量 + 接入鉴权
-tests/     unit / integration / net / perf / fuzz
-tools/smoke/      Node 侧烟测脚本（36 条回归命令）
-tools/browser/    真 Chrome E2E 页面与驱动（CDP）、esbuild 打包
-tools/release/    发布打包：构建 / 校验 / 静态服务 / 零依赖 zip / 内测包 e2e
-tools/deploy/     枢纽节点生产化部署工具（keygen / render / check）
-docs/DESIGN.md    方案正文 + 全部实测输出
-```
+| Item | Requirement |
+|---|---|
+| Node | **>= 24.22.1** (`node --version`) |
+| npm | 11+ |
+| Browser | Real Chrome / Edge (needs IndexedDB and ESM import maps) |
 
-分层原则：`core` 不依赖 `net`/`render`（可单测）；`net` 不依赖 `render`；`app` 负责编排。
-
-## 常用命令
+### 2. Install and build
 
 ```powershell
-npm install                 # 安装依赖（npm workspaces，根目录 hoisting）
-npm run build               # tsc -b 全量构建
-
-# 基础烟测
-npm run smoke               # Provider 烟测（GossipSub + 差量 + Awareness + 组帧）
-npm run smoke:compiled      # 编译产物端到端（10 断言）
-npm run smoke:sync          # 四通道同步烟测
-npm run probe               # 校验各 @libp2p/* 包的导出符号
-npm run relay               # 启动 Relay + bootstrap 节点（需先 npm run build）
-
-# 分里程碑烟测
-npm run smoke:m1            # Provider 鉴权 / 限流 / anti-entropy / 持久化
-npm run smoke:m2            # 渲染层（Node 侧，30 断言）
-npm run smoke:m2p           # 渲染性能（18 断言，doc build 门槛 5000ms）
-npm run smoke:m3            # 真 Chrome ↔ 原生节点经 relay 双向同步
-npm run smoke:m4            # 房间发现三策略
-npm run smoke:m5            # 渲染细节（48 断言）
-npm run smoke:m5b           # 真 Chrome rAF 三场景 + 像素级探针（28 断言）
-npm run smoke:m5c           # 撤销/重做 + 成员栏 + 编辑交互（47 断言）
-npm run smoke:m5c-e2e       # 真 Chrome + CDP 真鼠标事件（19 断言）
-npm run smoke:m5d           # Node 侧多节点（38 断言）
-npm run smoke:m5d-e2e       # 真 Chrome ↔ 原生多节点（36 断言）
-npm run smoke:m5e-e2e       # relay + 原生 + 两个真 Chrome 同房（36 断言）
-npm run smoke:m5f           # 收敛性 + 晚加入一致性（19 断言，约 200s）
-npm run smoke:m5f-latency   # 增量同步延迟（10 断言，约 612s）
-npm run smoke:m5g-reconnect # 断线重连（14 断言，约 133s）
-npm run smoke:m5g-catchup   # 1 万元素晚加入追平（15 断言）
-npm run smoke:m5g-malicious # 恶意输入（24 断言）
-npm run smoke:m6-fuzz       # M6：限额 / 计数一致性 / 错误上报 / 监控 / 快照恢复（46 断言，含路径点数限额）
-npm run smoke:relay-bw     # relay 字节计量与带宽实测（16 断言，稳态 < 20 KB/s）
-npm run smoke:hub-auth     # 枢纽接入鉴权：pnet 密钥 + peerId 白名单（5 断言）
-npm run smoke:webrtc       # 浏览器 WebRTC：直连 + 浏览器互连（54 断言）
-npm run smoke:m7            # M7：连接状态机 + 退避节奏 + 错误文案（30 断言）
-npm run smoke:m8            # M8：拓扑分类 + 规模配额 + DHT 引导拨号（28 断言）
-npm run smoke:m9            # M9：房间清单编解码 + 兼容性 + 准入拒绝（60 断言）
-npm run smoke:m10           # M10：relay 故障转移 + 断线追平 + 僵尸连接清理（90 断言）
-npm run smoke:m11           # M11：协议版本协商 + Prometheus 导出格式（71 断言）
-npm run smoke:m12           # M12：多语言 / 清单签名 / 状态历史 / 拓扑时序 / 慢节点 / 告警 / 灰度 / 兼容演练 / 顶栏状态条 / 指标落盘（235 断言）
-
-# 发布与部署
-npm run build:release      # 打内测包（单文件 bundle + SHA256 清单 + zip，三道硬自检）
-npm run release:verify     # 校验内测包（21 项）
-npm run release:serve      # 只服务 release/web（验证「脱离仓库也能跑」）
-npm run smoke:release      # 内测包端到端（14 断言）
-npm run deploy:hub         # 枢纽部署工具：keygen / render / check
+npm install          # install dependencies (npm workspaces)
+npm run build        # full build of packages/* (tsc -b)
+npm run build:app    # build the browser bundle (produces app/wb-app.js)
 ```
 
-> **fuzz 脚本可用 `M6_FUZZ_SEED` 覆盖种子**（默认 `20261230`）：
-> `$env:M6_FUZZ_SEED='1'; npm run smoke:m6-fuzz`
+### 3. Start a relay (forwarding only — it stores nothing)
+
+```powershell
+npm run relay
+```
+
+It prints its multiaddrs, e.g.:
+
+```
+whiteboard relay started
+multiaddrs:
+   /ip4/0.0.0.0/tcp/9001/p2p/12D3Koo...
+   /ip4/0.0.0.0/tcp/9002/ws/p2p/12D3Koo...
+```
+
+**Use the `/ws` address for browsers** (browsers can only speak WebSocket) and keep the trailing
+`/p2p/<peerId>` segment. Replace `0.0.0.0` with a routable address (`127.0.0.1` for a local-only
+session, your LAN IP when other machines connect).
+
+### 4. Serve the page
+
+```powershell
+node tools/browser/serve.mjs --port 8788
+```
+
+Open **<http://127.0.0.1:8788/app>**.
+
+### 5. Open a room
+
+1. Paste the relay's **`/ws`** address into the sidebar field "relay multiaddr" (leave it empty for a
+   single-machine session);
+2. Click **"新建房间"** (*New room*) in the top bar;
+3. Click **"复制邀请链接"** (*Copy invite link*). The link looks like
+   `http://127.0.0.1:8788/wb/<roomId>#k=<key>&p=<peerAddr>&r=<relayAddr>`;
+4. **Open another browser window** (also at `/app`), paste the link into the sidebar field "邀请链接"
+   (*Invite link*) and click **"加入房间"** (*Join room*);
+5. The top bar turns into "已连接 · N 人" (*Connected · N people*) — draw on one side and the other
+   side sees it immediately.
+
+> The room key lives in the URL **fragment** (after `#`), so it is never sent to the server in an HTTP
+> request.
 >
-> **回归必须串行单跑** —— 两个同机 libp2p 脚本并发会互相拖慢到秒级，计时类断言会误报。
+> To let people **open the link directly**, use the release build (`npm run build:release` →
+> `npm run release:serve`): its static server falls back to the app for `/wb/<roomId>`. The dev server
+> (`tools/browser/serve.mjs`) maps `/wb/*` to the M4 invite-link test page instead, so during
+> development use "paste the link → Join room".
 
-## 环境要求
+---
 
-- Node >= 24.22.1（`node --version`）
-- npm 11+
-- 真 Chrome / Edge（`smoke:m3` / `m4b` / `m5b` / `m5c-e2e` / `m5d-e2e` / `m5e-e2e` / `smoke:webrtc` / `smoke:release` 需要；脚本用 `mkdtemp` 起独立 profile，可与日常浏览器并存）
+## Usage
 
-## 依赖矩阵
+### Layout
 
-实查并锁定：`libp2p@3.6.2` / `@libp2p/gossipsub@17.2.9` / `@libp2p/circuit-relay-v2@4.2.22` /
-`@libp2p/kad-dht@16.4.16` / `@libp2p/webrtc@8.0.5` / `yjs@13.6.33` / `y-protocols@1.0.7` /
-`y-indexeddb@9.0.12` / `rbush@4.0.1`。
+| Area | Contents |
+|---|---|
+| **Top bar** | Room id, member count, element count, connection state and state history; New room / Copy invite link / Undo / Redo / Reset view |
+| **Sidebar** | Tools, color and stroke width, text content, room connection, member list, chat, log |
+| **Canvas** | The drawing area; a hint strip at the bottom shows the current mouse/keyboard behavior |
 
-## 口径提醒
+### Tools
 
-- 「去中心化」= **无中心化业务/状态服务器**。Relay / bootstrap 属必需基础设施，只做转发与引导，**不持有任何业务数据**；浏览器端无法真正零信令，必须先连可达的 relay 交换 SDP。
-- **限额口径**：本地新增元素超限**硬拒绝**，**改已有元素仍允许**，**远端超限只告警不丢弃**（CRDT 语义下远端写入无法单方丢弃）。
-- **路径点数限额口径**（v2.8）：本地写 path 超 2 万点**硬拒绝**，**改已有 path 再追加点也拒**（点数是体积不是条目数），**远端超限只告警不丢弃**。
-- **relay 的监控端口不得与 TCP / WS 传输端口相同**：Windows 上 `0.0.0.0:P` 与 `127.0.0.1:P` 能共存绑定 → HTTP 会劫持 libp2p 连接 → 报 `EncryptionFailedError: Unexpected EOF`。relay 已在启动期**直接拦截**端口撞车（不是静默劫持）。
-- **yjs 的 `Y.Map.size` 是 O(n)**（`[...createMapIterator(this)].length`，全量物化）。在写入口读它会让复杂度变 O(n²) —— 本仓库的元素数统计改用 observer 维护的 O(1) 计数，详见 DESIGN.md §10.12.1。
-- **阈值一律不放宽**。计时类断言偶发波动时是查产品代码，不是调门槛。
-- **relay 上的流量是突发的**（gossipsub 批量转发）：没有字节穿过的 1 秒窗口，速率**合法为 0**；
-  所以「每个采样点都必须非零」是错的口径，正确口径是「每个活跃对端**至少有一个**非零采样点」；
-  稳态峰值对 1 秒采样粒度敏感（实测区间 9,273.5 – 18,619.6 B/s），长期守门槛应改**滑动窗口**计量。
-- **relay 计量口径**（v2.10）：采样有**两个触发源**（后台定时器 1s 一次 **和** `/stats` 每次 HTTP 读时的 `sample()`）。
-  没有**最小采样窗口守卫**时，两个源交替触发会把速率窗口切成碎片（最短几十毫秒），
-  而流量是突发的 → `delta / 极短窗口` 折算出**假尖峰**（实测 285,500 B/s，真实吞吐只有 ~6 KB/s，
-  relay 累计字节与修复前**逐字节相同**）。`RelayMeter` 现在**距上次采样不足一个间隔就整次跳过**，
-  于是**被接受的窗口恒 ≥ 1 秒**。改计量时**不要动 20,480 B/s 门槛**，也不要把监控端点的读当成新窗口。
-- **版本协商的两档分界**（v2.10 澄清）：「对端列表**非空但一个版本都解析不出来**」→ `no-common-version`
-  （双方不是同一套版本方案 → **拒绝对端**）；「对端列表**为空**」→ `malformed-versions`
-  （对端什么都没报 → 谈崩了 → **放行**）。这条分界由 **M11 既有断言**（`negotiate-unparsable-remote`）锁定，
-  改它等于**推翻既有口径**，不是「顺手修个 bug」。
-- **E2E 端口口径**（v2.10）：`smoke:m3` 的 9101 / 9102 / 9103 只是**默认端口**；
-  本机被别的项目占用时（实测撞到另一个 p2p demo 的 `serve --port 9101`）会**自动顺延**，
-  显式传 `--relay-tcp` / `--relay-ws` / `--native-tcp` 则**照用不改**（占用即失败）。
-- **房间清单口径**（v2.9）：清单走独立协议 `/whiteboard/manifest/1.0.0`，**不含 roomKey**；兼容性**逐项相等**（版本 / roomId / 三种配额）；不兼容对端被**拒绝对端数据**（四处闸），**但不断言 TCP 连接消失**。
-- **版本协商口径**（v2.9）：**「协商没成」≠「版本不兼容」** —— 超时 / 流错误 / 老节点不认协议都只**上报**，
-  **只有真的「无共同版本」才拒绝对端数据**；不兼容判定**只能被一次成功的重新协商解除**（libp2p 会自动重拨，不能用「一次握手失败」清判定）。
-- **僵尸判定口径**（v2.9）：**静默超 `peerTimeoutMs` 且主动探测失败**才算僵尸；**心跳 ping 只做传输层早死探测，成功时不得刷新僵尸判定用的时间戳**；清理**只断连接、不动数据**。
-- **CI 口径**（v2.9）：`.github/workflows/ci.yml` 里烟测**必须串行**跑（Node 版本对齐 `engines.node` = 24.22.1）；并发跑同机 libp2p 会互相拖慢到秒级、计时断言误报。
-- **清单签名口径**（v2.10）：**载荷版本仍是 1**，签名装在**信封**里（`{version:2, manifest:<v1载荷>, signature}`）——
-  因为 v1 载荷若把版本改成 2，**既有 `parseRoomManifest` 会直接拒绝它**（M9 的 60 条断言要求「未来版本必须解析失败」）。
-  签名 = `HMAC-SHA256(key=roomKey, msg=canonicalJson(v1载荷))` → base64url；比较用 `timingSafeEqualString`。
-  **签名是对各自载荷算的** → 载荷不同必然签名不同，**不能**用「签名不等」直接判篡改：
-  **有 roomKey 才直接验签**；**无密钥时只有载荷完全一致**才用签名不等判 `signature-mismatch`，其余交回载荷逐项核对。
-- **三个默认关闭的开关**（v2.10）：自动重连 `reconnectMaxAttempts`、心跳 `heartbeatIntervalMs`、巡检 `sweepIntervalMs`
-  **默认仍是 0（关闭）** —— 改默认值会改变既有烟测的流量特征与延迟指标，属于**改门槛**而非加功能；
-  推荐配置预设见 DESIGN.md §14.4.6。
-- **灰度口径**（v2.10）：分桶用 **FNV-1a 32 位**哈希 → 0..99，**确定性**（同一 peerId 永远落同一桶）；
-  闸门是**双闸门**（样本量下限 + 错误率上限），任一不满足就**不推进**（`next: null`）。
+| Tool | How to use |
+|---|---|
+| **选择 / Select** | Click to select; drag to move; 8 handles (corners + edges) resize the element |
+| **矩形 / Rectangle** | Press and drag on the canvas |
+| **椭圆 / Ellipse** | Press and drag on the canvas |
+| **画笔 / Pen** | Press and drag to draw freely |
+| **文字 / Text** | Type the text (possibly multi-line) in the sidebar "文字内容" box first, then pick the Text tool and click once on the canvas to place it |
 
-## 参考
+### Canvas navigation
 
-- libp2p 文档：https://libp2p.io/docs/
-- GossipSub / pub-sub 语义：https://libp2p.io/docs/pubsub/
-- 浏览器 WebRTC 连通性：https://libp2p.io/docs/webrtc-browser-connectivity
-- 浏览器节点可达性：https://libp2p.io/docs/browser-connectivity
+| Action | Result |
+|---|---|
+| **Mouse wheel** | Zoom anchored at the pointer position |
+| **Space + drag** or **middle-button drag** | Pan the canvas |
+| **顶栏「复位视图」 / "Reset view"** | Reset zoom and pan to the initial state |
+
+### Rooms and collaboration
+
+- **新建房间 / New room** — generates a room id and key; the URL updates accordingly.
+- **复制邀请链接 / Copy invite link** — copies the link carrying room id, key and relay address.
+- **加入房间 / Join room** — paste an invite link and click the button. When the link already carries
+  a relay address, the sidebar relay field can be left empty.
+- **成员栏 / Member list** — shows who is online; colors are derived from a stable hash of the
+  clientId, so a member keeps the same color.
+- **持久化：开 / 关 / Persistence: on / off** — toggles writing the local content into the browser's
+  IndexedDB.
+
+### Chat
+
+- **Enter** sends, **Shift+Enter** inserts a newline; the "发送" (*Send*) button works too.
+- Messages are synced to every member of the room; at most **300** are kept (the oldest are dropped
+  first).
+- Chat is **not part of the undo stack** — `Ctrl+Z` never removes a chat message.
+
+### Undo / redo
+
+- `Ctrl+Z` undoes, `Ctrl+Shift+Z` redoes (the top-bar buttons do the same).
+- Only **your own** drawing / editing / deletion is affected — never anyone else's.
+
+---
+
+## FAQ
+
+**The top bar stays "未连接" (*Not connected*)?**
+Make sure the relay is running (`npm run relay`) and that the sidebar holds the relay's **`/ws`**
+multiaddr (including `/p2p/<peerId>`). It may stay empty for a local-only session; it is required
+when connecting from another machine.
+
+**"Port in use" / `EncryptionFailedError`?**
+The relay's TCP (9001), WS (9002) and monitoring port (9201) **must be different** — the relay
+refuses to start on a port clash instead of silently hijacking the transport. Override with
+`WB_RELAY_TCP_PORT` / `WB_RELAY_WS_PORT` / `WB_RELAY_STATS_PORT` (set the last one to `0` to disable
+monitoring).
+
+**The page loads but nothing responds?**
+The page loads a **build artifact**, `app/wb-app.js`. After changing `app/index.html` or any app-layer
+source, run `npm run build:app` before reloading.
+
+**Both of us are in the room but see nothing from each other?**
+Check the sidebar log and the top-bar state: a wrong relay address, or two peers that are neither on
+the same network nor on a reachable path, is the usual cause.
+
+**The vertical scrollbar is thick and always visible on a small screen?**
+It has been narrowed to 7px and now hides itself when idle; it appears when the pointer moves over
+the sidebar.
+
+---
+
+## Documentation
+
+| Document | Contents |
+|---|---|
+| **[docs/DESIGN.md](docs/DESIGN.md)** | Full technical design: feasibility corrections, dependency version matrix, Provider implementation, room discovery, security, performance, acceptance criteria, **all measured output** |
+| **[docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)** | Development guide: directory layout, build, full command list, milestones and measured numbers, regression records, known gaps and conventions |
+
+## License
+
+[MIT](LICENSE) © 2026 openroc
+
+## References
+
+- libp2p docs: https://libp2p.io/docs/
+- GossipSub / pub-sub semantics: https://libp2p.io/docs/pubsub/
+- Browser WebRTC connectivity: https://libp2p.io/docs/webrtc-browser-connectivity
+- Browser node reachability: https://libp2p.io/docs/browser-connectivity

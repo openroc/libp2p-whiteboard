@@ -1,0 +1,234 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <title>M13：椭圆断链 / 文字排版 / 群聊 UI 验收页</title>
+    <style>
+      body {
+        font: 13px/1.6 ui-monospace, Menlo, Consolas, monospace;
+        margin: 16px; color: #1c1c1c; background: #fafafa;
+      }
+      #stage { border: 1px solid #ccc; background: #fff; display: block; }
+      #out { white-space: pre-wrap; margin-top: 12px; padding: 12px; background: #fff; border: 1px solid #ddd; }
+    </style>
+    <script type="importmap">
+      {
+        "imports": {
+          "yjs": "/node_modules/yjs/dist/yjs.mjs",
+          "lib0/": "/node_modules/lib0/",
+          "rbush": "/node_modules/rbush/index.js",
+          "quickselect": "/node_modules/quickselect/index.js",
+          "@libp2p-whiteboard/core": "/packages/core/dist/browser.js",
+          "@libp2p-whiteboard/render": "/packages/render/dist/index.js"
+        }
+      }
+    </script>
+  </head>
+  <body>
+    <h1>M13 渲染口径验收页</h1>
+    <p>
+      画布 400×300，白底。<b>像素级</b>验证：① 椭圆不再与前一个矩形连成一条线；
+      ② 文字元素没有方框；③ 文字完全落在自己的包围盒里。
+    </p>
+    <canvas id="stage" width="400" height="300"></canvas>
+    <div id="out">ready…</div>
+
+    <script type="module">
+      import { createDoc, writeElement } from '@libp2p-whiteboard/core'
+      import {
+        buildScene,
+        createCamera,
+        WhiteboardRenderer,
+        measureTextBox,
+      } from '@libp2p-whiteboard/render'
+
+      const canvas = document.getElementById('stage')
+      const ctx = canvas.getContext('2d', { willReadFrequently: true })
+      const renderer = new WhiteboardRenderer(ctx)
+
+      /** 画一批元素（返回渲染统计） */
+      function draw(elements) {
+        ctx.setTransform(1, 0, 0, 1, 0, 0)
+        const doc = createDoc()
+        for (const e of elements) {
+          writeElement(doc, {
+            id: e.id,
+            type: e.type ?? 'rect',
+            x: e.x, y: e.y, w: e.w, h: e.h,
+            rotation: 0,
+            z: e.z ?? 1,
+            styleId: '',
+            version: 1,
+            createdAt: 1,
+            updatedAt: 1,
+            ...(e.text !== undefined ? { text: e.text } : {}),
+          })
+        }
+        const scene = buildScene(doc, null, createCamera(0, 0, 1), 400, 300, { marginRatio: 0 })
+        return renderer.render(scene, {
+          background: '#ffffff',
+          canvasWidth: 400,
+          canvasHeight: 300,
+        })
+      }
+
+      /** 背景像素判定：白底且不透明 */
+      function isInk(d, i) {
+        const a = d[i + 3]
+        if (a < 16) return false
+        // 背景是 #ffffff；彩色/深色即为墨迹
+        return !(d[i] > 245 && d[i + 1] > 245 && d[i + 2] > 245)
+      }
+
+      /** 矩形区域内的墨迹像素数 */
+      function inkInRect(x, y, w, h) {
+        const d = ctx.getImageData(0, 0, canvas.width, canvas.height).data
+        const x0 = Math.max(0, Math.round(x))
+        const y0 = Math.max(0, Math.round(y))
+        const x1 = Math.min(canvas.width, Math.round(x + w))
+        const y1 = Math.min(canvas.height, Math.round(y + h))
+        let n = 0
+        for (let py = y0; py < y1; py++) {
+          for (let px = x0; px < x1; px++) {
+            if (isInk(d, (py * canvas.width + px) * 4)) n++
+          }
+        }
+        return n
+      }
+
+      /**
+       * 任意矩形区域内的墨迹像素数（左上 + 右下坐标）。
+       * 用来判断「两个图形之间的空白区域是不是干净的」。
+       */
+      function inkInRegion(x0, y0, x1, y1) {
+        const d = ctx.getImageData(0, 0, canvas.width, canvas.height).data
+        const ax = Math.max(0, Math.round(x0))
+        const ay = Math.max(0, Math.round(y0))
+        const bx = Math.min(canvas.width, Math.round(x1))
+        const by = Math.min(canvas.height, Math.round(y1))
+        let n = 0
+        for (let py = ay; py < by; py++) {
+          for (let px = ax; px < bx; px++) {
+            if (isInk(d, (py * canvas.width + px) * 4)) n++
+          }
+        }
+        return n
+      }
+
+      /** 线段上的墨迹像素数（沿线采样，每个采样点看半径 r 的邻域） */
+      function inkOnSegment(x0, y0, x1, y1, r = 2) {
+        const d = ctx.getImageData(0, 0, canvas.width, canvas.height).data
+        const steps = 400
+        let n = 0
+        for (let s = 0; s <= steps; s++) {
+          const t = s / steps
+          const cx = Math.round(x0 + (x1 - x0) * t)
+          const cy = Math.round(y0 + (y1 - y0) * t)
+          for (let dy = -r; dy <= r; dy++) {
+            for (let dx = -r; dx <= r; dx++) {
+              const px = cx + dx
+              const py = cy + dy
+              if (px < 0 || py < 0 || px >= canvas.width || py >= canvas.height) continue
+              if (isInk(d, (py * canvas.width + px) * 4)) n++
+            }
+          }
+        }
+        return n
+      }
+
+      /**
+       * 盒子**四条边**上的墨迹。
+       *
+       * 用来判断「文字有没有被描成方框」：方框会在边界上留下一整圈 1px 线，
+       * 而字形只落在盒子内部。
+       *
+       * 采样取的是**边界所在的那一行/列**（四舍五入后）：
+       *   上边 = round(y)、下边 = round(y+h)、左边 = round(x)、右边 = round(x+w)。
+       * 这样「1px 描边正好压在盒边」的情况一定被采样到（描边以边界线为中心，
+       * 上下各扩 0.5px，会覆盖到 round 后的那一行/列）。
+       */
+      function inkOnBoxEdges(x, y, w, h) {
+        const d = ctx.getImageData(0, 0, canvas.width, canvas.height).data
+        const at = (px, py) => {
+          if (px < 0 || py < 0 || px >= canvas.width || py >= canvas.height) return 0
+          return isInk(d, (py * canvas.width + px) * 4) ? 1 : 0
+        }
+        const x0 = Math.round(x)
+        const x1 = Math.round(x + w)
+        const y0 = Math.round(y)
+        const y1 = Math.round(y + h)
+        let top = 0, bottom = 0, left = 0, right = 0
+        for (let px = x0; px < x1; px++) {
+          top += at(px, y0)
+          bottom += at(px, y1)
+        }
+        for (let py = y0; py < y1; py++) {
+          left += at(x0, py)
+          right += at(x1, py)
+        }
+        return { top, bottom, left, right }
+      }
+
+      /** 全画布墨迹的包围盒 */
+      function inkBounds() {
+        const d = ctx.getImageData(0, 0, canvas.width, canvas.height).data
+        let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity
+        for (let py = 0; py < canvas.height; py++) {
+          for (let px = 0; px < canvas.width; px++) {
+            if (!isInk(d, (py * canvas.width + px) * 4)) continue
+            if (px < minX) minX = px
+            if (px > maxX) maxX = px
+            if (py < minY) minY = py
+            if (py > maxY) maxY = py
+          }
+        }
+        if (minX === Infinity) return null
+        return { minX, minY, maxX, maxY }
+      }
+
+      /**
+       * 「旧实现」对照：同一路径里先 rect 再 ellipse（**不** moveTo），
+       * 用来证明本验收页**能看见**那条连线（否则测试不敏感）。
+       */
+      function drawBuggyControl() {
+        ctx.setTransform(1, 0, 0, 1, 0, 0)
+        ctx.clearRect(0, 0, canvas.width, canvas.height)
+        ctx.fillStyle = '#ffffff'
+        ctx.fillRect(0, 0, canvas.width, canvas.height)
+        ctx.strokeStyle = '#111111'
+        ctx.lineWidth = 1
+        ctx.beginPath()
+        ctx.rect(20, 20, 30, 30)
+        ctx.ellipse(240, 130, 40, 30, 0, 0, Math.PI * 2)
+        ctx.stroke()
+        // 连线从矩形的当前点 (50,50) 连到椭圆起点 (280,130)。
+        // 采样只取两个图形之间的**空白走廊** x∈[70,180]：
+        // 走廊里既没有矩形/椭圆自身的描边，也没有阴影。
+        const corridor = inkOnSegment(70, 50 + 20 * (80 / 230), 180, 50 + 130 * (80 / 230), 2)
+        // 两图形之间的**整片空白**：矩形右缘 50、椭圆左缘 200，
+        // 取 x∈[65,190]（避开图形描边，也避开渲染器的阴影 blur 4）。
+        // 旧实现会把连线整条画在这片区域里（实测 240 个墨迹像素）。
+        const region = inkInRegion(65, 10, 190, 145)
+        return {
+          segment: inkOnSegment(50, 50, 280, 130, 2),
+          mid: inkOnSegment(50 + (280 - 50) * 0.3, 50 + (130 - 50) * 0.3, 50 + (280 - 50) * 0.7, 50 + (130 - 50) * 0.7, 2),
+          corridor,
+          region,
+        }
+      }
+
+      window.__M13__ = {
+        draw,
+        inkInRect,
+        inkInRegion,
+        inkOnSegment,
+        inkOnBoxEdges,
+        inkBounds,
+        drawBuggyControl,
+        measure: (t) => measureTextBox(ctx, t, null),
+        ready: true,
+      }
+      document.getElementById('out').textContent = 'ready'
+    </script>
+  </body>
+</html>

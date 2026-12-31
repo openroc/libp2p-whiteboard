@@ -39,6 +39,8 @@ export {
   zoomCameraAt,
   screenToWorld,
   worldToScreen,
+  applyWorldTransform,
+  applyCameraTransform,
   viewportOf,
   clampScale,
   MIN_SCALE,
@@ -67,10 +69,20 @@ export {
   previewGeometry,
   // renderer
   WhiteboardRenderer,
+  // text（文字度量与排版口径：写入方与绘制方共用）
+  measureTextBox,
+  textFont,
+  textFontSize,
+  textLineHeight,
+  textLines,
+  DEFAULT_TEXT_FONT_SIZE,
+  DEFAULT_TEXT_FONT_FAMILY,
+  TEXT_LINE_HEIGHT,
 } from '@libp2p-whiteboard/render'
 export type {
   Camera,
   Viewport,
+  TransformTarget,
   Scene,
   SceneElement,
   SceneStats,
@@ -87,6 +99,8 @@ export type {
   RenderOptions,
   RenderStats,
   Canvas2DLike,
+  TextBox,
+  TextMeasureContext,
 } from '@libp2p-whiteboard/render'
 
 

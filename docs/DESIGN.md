@@ -1,6 +1,6 @@
 # 去中心化无限画布白板：基于 libp2p + CRDT 的可行性修正与实现方案
 
-> 文档版本：v2.10
+> 文档版本：v2.12
 > 编写日期：2026-12-28（M1 落地于 2026-12-29；M1 加固轮于 2026-12-29 收尾；真实浏览器 IndexedDB 实测于 2026-12-29 完成；M1 收尾轮于 2026-12-29 完成；M2 渲染层于 2026-12-29 落地并完成真机压测；M3 基础设施于 2026-12-30 落地并完成真 Chrome 经 relay 双向同步实测；M4 房间发现于 2026-12-30 落地，S1/S2/S4 三策略各跑通一条完整加入流程；M5 第一轮于 2026-12-30 落地，离屏缓存 / 增量渲染 / 抗锯齿 / 命中测试四项落地并完成真 Chrome 压测；M5 第二轮于 2026-12-30 落地，撤销/重做 / 在线成员栏 / 元素编辑交互三项落地并完成真 Chrome 端到端实测；M5 第三轮于 2026-12-30 落地，撤销/重做与成员栏完成**真多节点**联调：Node 侧双节点烟测 + 真 Chrome（浏览器节点 ↔ 原生节点）端到端；M5 第四轮于 2026-12-30 落地，**多浏览器并发同房**（relay + 原生节点 + 两个独立真 Chrome，三方互见与并发写收敛实测）+ **路径平滑默认开**；M5 第五轮于 2026-12-30 落地，**§11 的三项本机可测硬指标**全部压出实测值：收敛性（5 节点 / 10,000 次随机并发编辑 / 5 轮全收敛）、晚加入一致性（100/100 次 stateVector 与房内逐字相等）、增量同步延迟（10,000 次采样 × 4 对端 = 40,000 个样本）；**M5 第六轮于 2026-12-30 落地**，**§11 的另外三项本机可测硬指标**全部压出实测值：**断线重连**（离线 60s 编辑后重连，两个场景 stateVector 逐字相等、逐元素几何一致、零丢失）、**1 万元素晚加入追平**（759–911ms，门槛 2s）、**恶意输入**（超大 update / 非法坐标 / NaN 坐标 → 不崩溃、不进索引、不被渲染））**；M7–M11 五个里程碑于 2026-12-31 一次性落地**（连接状态机与退避重连 / 拓扑分类与规模配额 / 房间清单准入 / 韧性 / 运维与发布）
 > 全部依赖版本、API 形态与协议行为均在编写当天于 npm 实查 + 本地烟测验证，验证脚本见附录 A。
 > v1.1 变更：§7.4 组帧实现回填为实测通过形态（`writeUint8Array`）；§7.2 补齐 `safePublish`/超时/异常兜底；§7.2.1 补齐 `isMember`/`guardAccept`/`metrics` 定义；§14.1 修正 bootstrap 配置位置；附录 A 增补 `provider-smoke.mjs` 实测输出与**覆盖边界**。
@@ -200,6 +200,49 @@
 >   **winlap 侧的手工联调留作下一步**。
 > - 首次在**两台真实机器**上验证「去中心化」本身：两个节点**之间没有任何直接连接**，
 >   只各自连同一台 relay 宿主、经 `/p2p-circuit` 中继通信。
+
+> **v2.11 变更（M13 交互与渲染修复：椭圆断链 / 文字排版与去框 / 细滚动条 + 闲置自动隐藏 / 房间群聊）**：
+> - §10 新增 **§10.22**，分四小节写明四项修复的口径与实测依据（§10.22.1 椭圆断链、§10.22.2 文字排版与去框、
+>   §10.22.3 细滚动条 + 闲置自动隐藏、§10.22.4 房间群聊）。
+> - 附录 A 新增 **A.27**（M13 实测输出：`smoke:m13` **16/16** + `smoke:m13-e2e` **17/17** + 既有回归逐条结果）。
+> - 新增源码：渲染层 **`packages/render/src/text.ts`**（文字度量与排版口径：14px sans-serif、行距 1.4、拆行、测盒）；
+>   app 层新增**群聊**（`doc.getArray('chat')`、写入 origin `'chat'`、上限 300）与**文字输入框** `#textInput`；
+>   新增烟测 **`tools/smoke/m13-ui-smoke.mjs`**、真浏览器验收页 **`tools/browser/m13-ui.html`**
+>   与驱动 **`tools/browser/run-m13-ui-e2e.mjs`**；npm script 补 `smoke:m13` / `smoke:m13-e2e`。
+> - 本轮**修掉 3 个真 bug**：① **画椭圆会链在前一个矩形上** —— 批绘制把同样式元素合进一条 path，
+>   `rect()` 把当前点留在矩形**右上角**，随后的 `ellipse()` 从那里拉一条直线 → ellipse 分支先
+>   `moveTo` 到椭圆自己的起点；② **文字溢出方框、而且被一个方框围着** —— text 元素原来落在
+>   `appendShape()` 的 default 分支被 `ctx.rect` 描成方框，元素盒子又写死 `w:10 / h:24`
+>   → text 排除出形状批、盒子改用 `measureTextBox()` 实测值、多行逐行绘制；
+>   ③ **小屏时垂直滚动条太粗、而且一直杵在那儿** → 见 §10.22.3。
+> - 记下 **3 个 Blink 事实**（真 Chrome 159 实测，免得重复踩）：`scrollbar-width` 非 `auto` 时
+>   Blink 会**忽略** `::-webkit-scrollbar`；滚动条伪元素**不吃祖先的 `:hover`**；
+>   `getComputedStyle(el, '::-webkit-scrollbar-thumb')` 不可靠 —— 要判「显形」只能看**截图像素**。
+> - **既有断言一条没推翻**：M9 **60/60**、M11 **71/71**、M12 **235/235**、M5 **48**、M5c **47** 全绿（见 A.27.3）。
+> **v2.12 变更（M14 相机对齐修复：缩放 / 平移后，覆盖层必须跟着走）**：
+> - §10 新增 **§10.23**，分四小节写明本轮修复的口径与实测依据（§10.23.1 现象与根因、
+>   §10.23.2 修法：变换单一来源、§10.23.3 `app/wb-app.js` 是构建产物的坑、§10.23.4 判据口径）。
+> - 附录 A 新增 **A.28**（M14 实测输出：`smoke:m14` **14/14** + `smoke:m14-e2e` **9/9** + 既有回归逐条结果）。
+> - 新增源码：渲染层 **`packages/render/src/camera.ts`** 增补 `applyWorldTransform` / `applyCameraTransform`
+>   / `TransformTarget`；**`packages/render/src/renderer.ts`** 的内部变换改为调用同一个 `applyWorldTransform`
+>   （不再自己写 translate/scale）；app 层 **`packages/app/src/browser.ts`** 导出新增三个符号。
+> - 页面改动（**`app/index.html`**）：拖拽**虚线预览框**与**画笔轨迹**改为
+>   `ctx.save()` → `applyCameraTransform(ctx, camera)` → 画 → `ctx.restore()`；
+>   **选中手柄**改走 `worldToScreen(camera, h)`（保持固定 8px 屏幕尺寸，缩放后仍可抓取）；
+>   新增测试钩子 `__WB__.setCamera / zoomAt / panBy / worldToScreen`。
+> - 本轮**修掉 1 个真 bug**：放大缩小、平移之后**再画矩形，虚线预览框位置不对**（没跟着缩放、平移一起变动），
+>   画笔轨迹与选中手柄同样错位 —— 根因是**页面里同时存在两套坐标系**：元素由渲染器**自己**套了一次相机变换，
+>   覆盖层却由页面直接用**世界坐标**画在未变换的 ctx 上 → 修法是把变换收敛成**单一来源**
+>   （渲染器与覆盖层共用 `applyWorldTransform`）。
+> - 修复前后实测（真 Chrome 159，相机 `scale=1.331` / `origin=(141.25,132.18)`，
+>   鼠标在画布局部 (300,200)→(420,300) 拖拽）：虚线框包围盒由 **(366,282)–(457,358)（偏差 83px）**
+>   变为 **(299,199)–(420,301)（偏差 ±1px）**；落地元素同位；手柄四角命中 4/4；轨迹 ±6px。
+> - 记下一个**会重复踩的坑**：`app/wb-app.js` 是 `npm run build:app` 产出的**构建产物**
+>   （gitignored）—— 改完 app 层代码不重跑 `build:app`，浏览器跑的还是旧 bundle
+>   （本轮实测 `applyCameraTransform` 为 `undefined` → 虚线框**直接不画**，看起来像另一套 bug）。
+> - **既有断言一条没推翻**：M9 **60/60**、M11 **71/71**、M12 **235/235**、M5 **48**、M5c **47**、
+>   M13 **16/16** 全绿，M14 新增 **14** + **9** 条全绿（见 A.28）。**阈值一律未放宽**。
+>
 
 ---
 
@@ -2706,6 +2749,140 @@ provider 的远端更新用 `ORIGIN.GOSSIPSUB` / `ORIGIN.SYNC` / `ORIGIN.SNAPSHO
 
 
 ---
+
+### 10.22 M13 交互与渲染修复口径（椭圆断链 / 文字排版 / 细滚动条 / 群聊，2026-12-31）
+
+**这一轮解决四个用户可见的问题**，且都改了产品代码（不是只写文档）：
+① 画椭圆会「链」在前一个矩形上；② 输入的文字溢出方框（而且字还被一个方框围着）；
+③ 屏幕变小时垂直滚动条太粗、并且一直杵在那儿；④ 房间里没有群聊。
+
+#### 10.22.1 椭圆断链：根因与修法
+
+**根因（真 Chrome 像素级实测，不是推测）**：渲染器是**批绘制** —— 样式相同的元素合并进同一条
+path，最后一次 `fill()` / `stroke()`。`ctx.rect()` 会把 path 的**当前点**留在矩形右上角
+`(x+w, y)`（**不是**直觉上的 `(x, y)`）；随后的 `ctx.ellipse()` 会**从当前点拉一条直线**到椭圆起点
+`(cx+rx, cy)`。于是同一样式批里，排在矩形之后的第一个椭圆必然带一条连线。
+
+**修法**：`appendShape()` 的 ellipse 分支在 `ctx.ellipse()` 之前先 `ctx.moveTo(cx + rx, cy)`
+（椭圆**自己的**起点），把连线长度压成 0。**没有**改成「每元素一次 beginPath」—— 那会把批绘制
+的性能收益整个抹掉。
+
+**实测口径**：旧实现在两个图形之间的空白区域留下 **240 个墨迹像素**；修复后 **0**。
+
+#### 10.22.2 文字排版与「去掉方框」
+
+**单一口径**：新增 `packages/render/src/text.ts`，渲染层与 app 层共用同一套度量：
+`DEFAULT_TEXT_FONT_SIZE = 14`、`DEFAULT_TEXT_FONT_FAMILY = 'sans-serif'`、`TEXT_LINE_HEIGHT = 1.4`；
+`textLines()` 按 `/\r\n|\r|\n/` 拆行；`measureTextBox(ctx, text, style)` 返回 `{ w, h, lines }`
+（宽 = 最宽一行；高 = 行数 × 行距）。
+
+**「方框」的来源**：text 元素原来落在 `appendShape()` 的 `default` 分支 → `ctx.rect(x, y, w, h)`
+→ 被**描**成一个与文字无关的矩形框；同时元素盒子是写死的 `w:10 / h:24`，字一多就「溢出方框」。
+
+**修法**（两处必须一起改）：
+1. text 元素**排除出形状批**（`fillable` 与 `strokeable` 都过滤 `type === 'text'`），文字只由
+   渲染器的「文字单独画」循环绘制 → 不再有方框；
+2. 元素盒子按 `measureTextBox()` 的**实测值**写入（`Math.max(1, Math.ceil(...))`），
+   **多行文本逐行下移行距**绘制，字与盒子天然吻合。
+
+**输入侧**：侧栏新增「文字内容」多行输入框 `#textInput`（可换行），优先取它；为空时回退
+`window.prompt`。app 侧的 `measureTextSafe()` 先把 transform 归一（`setTransform(1,0,0,1,0,0)`）
+再量，避免在带缩放的画布上量出错误宽度。
+
+#### 10.22.3 细滚动条 + 闲置自动隐藏
+
+**两个 Blink 事实（真 Chrome 159 实测，写下来免得下次再踩）**：
+
+| 事实 | 实测 | 后果 |
+|---|---|---|
+| `scrollbar-width` 只要不是 `auto`，Blink 就**忽略** `::-webkit-scrollbar` | `scrollbar-width: thin` → 实际 **10px**；只写 `::-webkit-scrollbar{width:7px}` → **7px** | 两套写法**不能**挂在同一个选择器上 |
+| 滚动条伪元素**不吃祖先的 `:hover`** | 鼠标停在侧栏里，滑块仍不画出来（像素级实测：滑块列 **0** 个滑块像素） | 显形不能靠 `#side:hover::-webkit-scrollbar-thumb` |
+
+**修法**：
+- **分引擎**：Chromium / Blink / Safari 走 `::-webkit-scrollbar`（**7px**）；标准属性
+  （`scrollbar-width: thin` / `scrollbar-color`）放进 `@supports not (selector(::-webkit-scrollbar))`
+  —— 该条件在 Firefox 为真、在 Blink 为假，于是两边各走各的。
+- **显形**：JS 监听 `mouseenter / mouseleave / focusin / focusout`，在容器上挂/摘 `.wb-sb-on` 类；
+  CSS 用 `#side.wb-sb-on::-webkit-scrollbar-thumb { background: #3d4652 }`。类名是静态选择器，
+  滚动条部件能正常解析。
+- **平时透明**：滑块与轨道默认 `background: transparent` → 看不见（闲置即隐藏）；
+  悬停 / 聚焦才显形。
+
+**实测口径**：小屏（900×420）下侧栏与聊天框滚动条**实际占宽都是 7px**（已扣掉边框）；
+闲置态截图里滑块列 0 个滑块像素、1200 个面板底色像素；悬停态 788 个滑块像素。
+
+#### 10.22.4 房间群聊
+
+**落点**：app 层用 `doc.getArray('chat')` —— Y.Doc 的共享类型**按名字跨端对齐**，整个 doc 的
+update 里带着它，provider 收到就应用（`Y.applyUpdate(doc, data, ORIGIN.GOSSIPSUB)`），
+所以群聊消息天然跨端同步。**不改 core 的 `DOC_MAPS`**（避免动到既有 smoke 断言）。
+
+**三条约束**：
+1. **写入 origin = `'chat'`**：撤销栈的 scope 只有 elements 表、且只跟踪 `LOCAL_ORIGIN`
+   （`packages/core/src/undo.ts`），所以聊天记录**不会被 Ctrl+Z 吃掉**（有烟测断言守着）。
+2. **条数上限 300**：超出时 `arr.delete(0, over)` 裁掉最旧的（实测：发 305 条 → 保留 300 条，
+   首条 `m5`、末条 `m304`）。
+3. **UI**：侧栏「群聊」区块（`#chatLog` + `#chatInput`），`Enter` 发送、`Shift+Enter` 换行；
+   自己发的消息高亮（`.mine`）；每条消息带作者名与时间戳。
+
+**每条消息的形态**：`{ id, author, text, ts }`，作者名本地随机生成（如 `用户-abc4`）。
+
+
+### 10.23 M14 相机对齐口径（缩放 / 平移后，覆盖层必须跟着走，2026-12-31）
+
+#### 10.23.1 现象与根因
+
+**现象**：放大缩小、平移之后**再画矩形**，拖拽中的**虚线预览框位置不对** —— 它没有跟着缩放、平移
+一起变动；画笔轨迹、选中手柄也有同样的问题。
+
+**根因**：页面里其实有**两套坐标系**在同时用：
+
+1. **元素**由 `WhiteboardRenderer.render()` 绘制，渲染器**自己**套了一次相机变换
+   （`translate(-originX*scale, -originY*scale)` + `scale(scale, scale)`）→ 元素位置是对的；
+2. **覆盖层**（拖拽预览框 / 画笔轨迹 / 选中手柄）由页面 `draw()` **直接**画在 ctx 上，
+   用的是**世界坐标**，而此时 ctx 上**没有相机变换** → 缩放 / 平移之后，它们还留在屏幕坐标原处。
+
+也就是说：**同一个场景里，元素走变换、覆盖层不走变换**，两者必然错开。
+
+真 Chrome 159 实测（相机 `scale = 1.331`、`origin = (141.25, 132.18)`，
+鼠标在画布局部坐标 (300,200) → (420,300) 拖拽）：
+
+| 实现 | 虚线框包围盒（画布局部） | 与期望 (300,200)–(420,300) 的差 |
+|---|---|---|
+| 修复前（世界坐标原样画） | (366,282)–(457,358) | **83px** |
+| 修复后（套相机变换） | (299,199)–(420,301) | **±1px** |
+
+#### 10.23.2 修法：把变换收敛成**单一来源**
+
+1. **render 层新增单一来源**（`packages/render/src/camera.ts`）：
+   - `applyWorldTransform(ctx, originX, originY, scale)` —— 把 2D 上下文切到**世界坐标系**；
+   - `applyCameraTransform(ctx, camera)` —— 同上，直接吃一个相机。
+   - **渲染器自己也改成调它**（`renderer.ts` 里原来那两行 translate/scale 被替换掉）
+     → 元素与覆盖层从此**不可能再分叉**。
+2. **页面覆盖层套上同一套变换**（`app/index.html`）：
+   - 虚线预览框、画笔轨迹：`ctx.save()` → `applyCameraTransform(ctx, camera)` → 画 → `ctx.restore()`。
+     描边宽度随之变成**世界单位**，与最终落地的元素**完全一致**（放大后预览线宽跟着变粗，和真实元素一样）。
+   - **选中手柄反过来**：手柄是**固定 8px 的屏幕尺寸**（放大到 2 倍时不能变成 16px，否则抓不住），
+     所以位置用 `worldToScreen(camera, h)` 换算到**屏幕坐标**再画。
+3. **测试接口**：`__WB__.setCamera / zoomAt / panBy / worldToScreen`（e2e 驱动用）。
+
+#### 10.23.3 记下一个会重复踩的坑：`app/wb-app.js` 是构建产物
+
+`app/wb-app.js` 由 `npm run build:app` 产出到 `tools/browser/dist/wb-app.js`。
+改完 `app/index.html` 或 app 层源码，**不重跑 `build:app` 的话浏览器跑的还是旧 bundle**。
+
+本轮实测就中了一次：页面里 `applyCameraTransform` 是 `undefined` → `draw()` 抛异常 →
+虚线框**直接不画了**（探针读到的蓝像素为 **0**），看起来像「另一套 bug」，很容易误判方向。
+→ **任何改 app 层代码的验收，`npm run build:app` 必须排在跑测试之前**。
+
+#### 10.23.4 判据口径（像素级 + 阳性对照）
+
+- **虚线框**：用「蓝色像素包围盒」和期望的**屏幕矩形**比（±3px）；
+- **阳性对照**：同时算出**旧实现**会落在哪（= 世界坐标原样画），要求两者相差 **> 20px**
+  —— 否则说明这套判据不灵敏（防假阴性）；
+- **落地元素**：松手后元素的包围盒必须与预览框**同一处**（±3px）；
+- **手柄**：白色手柄簇的中心必须落在元素的**四个屏幕角**（±7px），共 8 个手柄；
+- **轨迹**：取样区域要**避开画布上已有的其它蓝色元素**（否则会把别的元素的墨迹算进来）。
 
 ## 11. 验收指标（可度量）
 
@@ -6988,6 +7165,127 @@ B 侧（`ok: true`）：`got-invite-from-A` / `B-app-ready` / `B-joined-room`（
 **回归关系**：本轮同样**未改动任何源码**（只写文档），**v2.10 全量回归 36 条的结论不受影响**。
 
 
+
+### A.27 M13 实测输出（交互与渲染修复，2026-12-31）
+
+**背景**：用户提了四个问题 —— 画椭圆会链上矩形、输入的文字超出方框、屏幕小时垂直滚动条要细且
+闲置自动隐藏、房间里要能群聊。实现口径见 §10.22；本节只记**实测输出**。
+
+#### A.27.1 `npm run smoke:m13`（Node 侧，16/16 PASS）
+
+| # | 断言 | 实测值 |
+|---|---|---|
+| 1 | ellipse-present-in-scene | ellipseIdx=3 |
+| 2 | ellipse-breaks-path-with-moveTo | 前一个路径操作 = `{"op":"moveTo","x":280,"y":130}`（期望 `moveTo(280,130)`） |
+| 3 | text-element-not-stroked-as-rect | rect 操作数 = 2（期望 2：矩形的 fill + stroke 各一次，文字**不**产生 rect） |
+| 4 | text-renders-per-line | fillText = `["Hello","World"]` |
+| 5 | text-second-line-offset-by-line-height | 第二行 y = 219.6（期望 219.6） |
+| 6 | text-calls-counted | textCalls = 2 |
+| 7 | text-line-height-uses-default-font-size | lineH = 19.6 |
+| 8 | measure-splits-lines | lines = ab / cdef |
+| 9 | measure-width-is-max-line | w = 28（期望 4×7 = 28） |
+| 10 | measure-height-is-lines-times-line-height | h = 39.2 |
+| 11 | measure-sets-font | font = `14px sans-serif` |
+| 12 | chat-syncs-a-to-b | B 侧收到 `[{"id":"m1","author":"用户-a","text":"你好","ts":1}]` |
+| 13 | chat-syncs-b-to-a | A 侧消息数 = 2 |
+| 14 | chat-converges-both-sides | A = 2 / B = 2 |
+| 15 | undo-has-element-step | undoDepth = 1 |
+| 16 | undo-removes-element-but-keeps-chat | 元素被撤销，聊天记录仍在（`别撤我`） |
+
+#### A.27.2 `npm run smoke:m13-e2e`（真 Chrome 驱动，17/17 PASS）
+
+| # | 断言 | 实测值 |
+|---|---|---|
+| 1 | control-old-impl-does-chain-ellipse | 旧实现两图形之间墨迹 = **240**（阳性对照，证明探针灵敏） |
+| 2 | ellipse-no-longer-chained-to-rect | 两图形之间墨迹 = **0**（整幅 622） |
+| 3 | text-has-no-rectangle-frame | 四边墨迹 = `{top:0, bottom:0, left:0, right:0}` |
+| 4 | text-glyphs-are-drawn | 盒内墨迹 = 102 |
+| 5 | control-rect-frame-is-detected | 矩形四边墨迹 = `{top:14, bottom:14, left:20, right:20}`（阳性对照） |
+| 6 | text-stays-inside-its-own-box | 墨迹包围盒 `{minX:21,minY:201,maxX:33,maxY:211}` ⊂ 元素盒 `(20,200,14.0,19.6)` |
+| 7 | app-room-doc-created | 新建房间拿到 doc |
+| 8 | chat-send-records-message | 1 条，作者 `用户-abc4` |
+| 9 | chat-message-shows-in-sidebar | 侧栏 DOM 含消息与作者 |
+| 10 | chat-trims-to-max-300 | 保留 300 条，首 `m5` / 末 `m304` |
+| 11 | undo-does-not-remove-chat | 撤销前后聊天条数不变（300 → 300），元素数 0 |
+| 12 | scrollbar-is-thin-on-small-screen | 侧栏 / 聊天框滚动条实际占宽均 **7px**（≤ 8） |
+| 13 | scrollbar-uses-custom-7px-rule | `::-webkit-scrollbar` 宽度 = 7px / 7px |
+| 14 | scrollbar-reveals-on-hover | 悬停时滑块像素 = **788**（> 0） |
+| 15 | scrollbar-hidden-when-not-needed | 移开后滑块像素 = 0、面板底色像素 = 1200 |
+| 16 | app-page-no-console-errors | 0 |
+| 17 | scrollbar-css-has-hover-reveal | `{show:true, thin:true, fallback:true}` |
+
+> 判据说明：① 椭圆用「两图形之间的整片空白区域」而不是某条假想线段 —— 旧实现的连线起点是
+> `rect()` 留下的当前点（**矩形右上角** `(x+w, y)`），斜率与直觉不同，按线段采样会采空；
+> ② 文字用「盒子四条边」而不是四个角 —— 字形本身会落在左上角附近，角上有墨是正常的；
+> ③ 滚动条的显形用**截图像素**判定 —— Blink 对 `::-webkit-scrollbar-thumb` 的 computed style
+> 不可靠（同一位置有时读到 `thumb:hover` 色、有时读到透明），只有画出来的像素算数。
+
+#### A.27.3 既有全量回归（串行单跑，全部 PASS）
+
+| 脚本 | 结果 |
+|---|---|
+| `npm run probe` | PASS（导出探针） |
+| `npm run smoke:compiled` | PASS（编译产物真包） |
+| `npm run smoke:m5` | PASS（48 断言） |
+| `npm run smoke:m5c` | PASS（47 断言） |
+| `npm run smoke:m9` | 断言 60 条，PASS 60，FAIL 0 |
+| `npm run smoke:m11` | 断言 71 条，PASS 71，FAIL 0 |
+| `npm run smoke:m12` | 断言 235 条，PASS 235，FAIL 0 |
+
+**既有断言未被推翻**：M9 的 60 条、M11 的 71 条、M12 的 235 条、M5 的 48 条、M5c 的 47 条
+全部保持原数与全绿。
+
+
+### A.28 M14 实测输出（相机对齐，2026-12-31）
+
+#### A.28.1 `npm run smoke:m14`（14/14 PASS，Node 侧）
+
+| # | 断言 | 结果 |
+|---|---|---|
+| 1 | `apply-camera-transform-translate` | 平移量 = `(-originX*scale, -originY*scale)` ✔ |
+| 2 | `apply-camera-transform-scale` | 缩放量 = `scale` ✔ |
+| 3 | `transform-matches-world-to-screen` | 变换后的世界点 ≡ `worldToScreen` ✔ |
+| 4 | `renderer-transform-equals-overlay-transform` | **渲染器内部变换 ≡ 覆盖层变换**（单一来源） ✔ |
+| 5 | `overlay-aligns-with-elements` | 覆盖层世界点 ≡ 元素渲染路径 ✔ |
+| 6 | `element-path-equals-world-to-screen` | 元素路径 ≡ `worldToScreen`（无额外偏移） ✔ |
+| 7 | `zoom-keeps-anchor-point-fixed` | 缩放锚点下的世界坐标不动 ✔ |
+| 8 | `pan-shifts-world-origin-by-screen-delta` | 平移量按屏幕像素 ÷ scale 换算 ✔ |
+| 9 | `screen-world-roundtrip` | 屏幕 ⇄ 世界往返一致 ✔ |
+| 10 | `page-has-preview-block` | 页面存在预览框绘制段 ✔ |
+| 11 | `page-has-path-block` | 页面存在画笔轨迹绘制段 ✔ |
+| 12 | `page-has-handle-block` | 页面存在选中手柄绘制段 ✔ |
+| 13 | `overlays-apply-camera-transform` | 覆盖层里 `applyCameraTransform` ≥ 2 次（预览框 + 轨迹） ✔ |
+| 14 | `handles-use-world-to-screen` | 手柄走 `worldToScreen`（保持 8px 屏幕尺寸） ✔ |
+
+#### A.28.2 `npm run smoke:m14-e2e`（9/9 PASS，真 Chrome 159 像素级）
+
+| # | 断言 | 实测 |
+|---|---|---|
+| 1 | `app-room-doc-created` | 房间 doc 就绪 ✔ |
+| 2 | `camera-set-to-zoomed-panned-state` | 相机 = `(141.25, 132.18, scale 1.331)` ✔ |
+| 3 | `preview-follows-camera-zoom-and-pan` | 虚线框 = **(299,199)–(420,301)**，期望 (300,200)–(420,300) ±3 ✔ |
+| 4 | `control-old-impl-was-misaligned` | **旧实现位置 (367,282)–(457,358)，相差 83px > 20px**（判据灵敏） ✔ |
+| 5 | `committed-element-lands-where-preview-was` | 落地元素 = **(299,199)–(420,301)**（与预览框同位） ✔ |
+| 6 | `selection-handles-on-screen-corners` | 白色手柄 8 个，**四角命中 4/4** ✔ |
+| 7 | `pen-stroke-follows-camera` | 轨迹 = **(599,399)–(700,461)**，期望 (600,400)–(700,460) ±6 ✔ |
+| 8 | `app-page-no-console-errors` | console 无 error ✔ |
+| 9 | `page-source-applies-camera-transform` | 页面源码覆盖层套变换 + 手柄走 `worldToScreen` ✔ |
+
+#### A.28.3 既有全量回归（串行单跑，全部 PASS）
+
+| 脚本 | 结果 |
+|---|---|
+| `npm run probe` | PASS（导出探针） |
+| `npm run smoke:compiled` | PASS（编译产物真包） |
+| `npm run smoke:m5` | PASS（48 断言） |
+| `npm run smoke:m5c` | PASS（47 断言） |
+| `npm run smoke:m9` | 断言 60 条，PASS 60，FAIL 0 |
+| `npm run smoke:m11` | 断言 71 条，PASS 71，FAIL 0 |
+| `npm run smoke:m12` | 断言 235 条，PASS 235，FAIL 0 |
+| `npm run smoke:m13` | 16/16 PASS |
+
+**既有断言未被推翻**：M9 的 60 条、M11 的 71 条、M12 的 235 条、M5 的 48 条、M5c 的 47 条、
+M13 的 16 条全部保持原数与全绿。**阈值一律未放宽**。
 
 ## 附录 B：引用来源
 

@@ -72,6 +72,37 @@ export function screenToWorld(
   }
 }
 
+/** 最小 2D 上下文能力：世界→画布变换只需要平移与缩放 */
+export interface TransformTarget {
+  translate(x: number, y: number): void
+  scale(x: number, y: number): void
+}
+
+/**
+ * 把 2D 上下文切到**世界坐标系**（世界坐标 → 画布坐标）。
+ *
+ * 画布左上角对应世界坐标 (originX, originY)，`scale` 是「像素 / 世界单位」。
+ *
+ * ⚠️ **必须与 `WhiteboardRenderer.render` 内部用同一套变换**（渲染器自己也调它），
+ *    否则「画元素」与「画覆盖层」（拖拽预览框 / 画笔轨迹 / 选中手柄）
+ *    会**各画各的**：缩放或平移之后，覆盖层还留在屏幕坐标原处，
+ *    看起来就是「虚线框位置不对、没跟着缩放平移走」（M14 实测过的坑）。
+ */
+export function applyWorldTransform(
+  ctx: TransformTarget,
+  originX: number,
+  originY: number,
+  scale: number,
+): void {
+  ctx.translate(-originX * scale, -originY * scale)
+  ctx.scale(scale, scale)
+}
+
+/** 同上，但直接吃一个相机 */
+export function applyCameraTransform(ctx: TransformTarget, camera: Camera): void {
+  applyWorldTransform(ctx, camera.x, camera.y, camera.scale)
+}
+
 /**
  * 平移相机：`dx`/`dy` 是**屏幕像素**的拖动量（向右拖 → 视口左边界左移）。
  */

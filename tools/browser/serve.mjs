@@ -93,6 +93,19 @@ const server = http.createServer(async (req, res) => {
       file = path.join(here, 'invite-e2e.html')
     } else if (url.pathname === '/webrtc' || url.pathname === '/webrtc.html') {
       file = path.join(here, 'webrtc-e2e.html')
+    } else if (url.pathname === '/m13ui' || url.pathname === '/m13ui.html') {
+      file = path.join(here, 'm13-ui.html')
+    } else if (
+      url.pathname === '/app' ||
+      url.pathname === '/app/' ||
+      url.pathname === '/app/index.html'
+    ) {
+      // 应用本体页面（app/index.html）。它按 <meta name="wb-base"> 解析
+      // 入口脚本 → 根路径的 /wb-app.js（见下一条路由）。
+      file = path.join(repoRoot, 'app', 'index.html')
+    } else if (url.pathname === '/wb-app.js') {
+      // 应用 bundle（npm run build:app 产物）
+      file = path.join(here, 'dist', 'wb-app.js')
     } else {
       file = await resolveFile(url.pathname)
     }

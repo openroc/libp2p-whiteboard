@@ -16,6 +16,8 @@
  */
 import type { LodTier } from './lod.js'
 import type { Scene, SceneElement } from './scene.js'
+import { applyWorldTransform } from './camera.js'
+import { textFont, textLineHeight, textLines } from './text.js'
 
 /**
  * 渲染器用到的 2D 上下文能力（真实 CanvasRenderingContext2D 满足这个结构）。
@@ -274,9 +276,10 @@ export class WhiteboardRenderer {
     }
 
     // 世界坐标 → 画布坐标：整体平移 + 缩放一次，后续都用世界坐标画
+    // ⚠️ 走 camera 层的 `applyWorldTransform`（与页面覆盖层同一套变换），
+    //    免得「元素」与「预览框 / 手柄」各画各的。
     ctx.save()
-    ctx.translate(-originX * scale, -originY * scale)
-    ctx.scale(scale, scale)
+    applyWorldTransform(ctx, originX, originY, scale)
 
     // 批绘制：同样式分组，一次 fill/stroke 画一堆
     const groups = new Map<string, SceneElement[]>()
@@ -322,8 +325,15 @@ export class WhiteboardRenderer {
         ctx.shadowOffsetY = 1
       }
 
-      // 填充与描边分两趟：填充色不同时不能混在一批
-      const fillable = bucket.filter((el) => el.type !== 'line' && el.type !== 'path')
+      // 填充与描边分两趟：填充色不同时不能混在一批。
+      //
+      // ⚠️ **文字不进这两批**（M13）：文字由下面的「文字单独画」循环负责。
+      //    若让 text 落到 appendShape 的 default 分支，它会被 ctx.rect 描成
+      //    一个矩形框 —— 每个字都带着一个与内容无关的方框，
+      //    且框比字小 → 视觉上就是「文字溢出方框」。
+      const fillable = bucket.filter(
+        (el) => el.type !== 'line' && el.type !== 'path' && el.type !== 'text',
+      )
       if (fillable.length > 0) {
         ctx.beginPath()
         for (const el of fillable) this.appendShape(el, scale, options.smoothPaths !== false)
@@ -331,16 +341,23 @@ export class WhiteboardRenderer {
         drawCalls += 1
       }
 
-      ctx.beginPath()
-      for (const el of bucket) this.appendShape(el, scale, options.smoothPaths !== false)
-      ctx.stroke()
-      drawCalls += 1
+      const strokeable = bucket.filter((el) => el.type !== 'text')
+      if (strokeable.length > 0) {
+        ctx.beginPath()
+        for (const el of strokeable) this.appendShape(el, scale, options.smoothPaths !== false)
+        ctx.stroke()
+        drawCalls += 1
+      }
 
       ctx.restore()
       void key
     }
 
-    // 文字单独画（无法批）
+    // 文字单独画（无法批）。
+    //
+    // ⚠️ 多行（M13）：文本里的换行符拆成多行，逐行下移 **行距**（字号 × 1.4）。
+    //    元素的高由写入方按同一口径算好（见 text.ts 的 measureTextBox），
+    //    所以画出来的字与元素的包围盒是吻合的。
     for (const el of visible) {
       if (el.lod !== 'full' && el.lod !== 'simple') continue
       if (!el.text) continue
@@ -348,13 +365,18 @@ export class WhiteboardRenderer {
       ctx.save()
       ctx.globalAlpha = style?.opacity ?? DEFAULT_STYLE.opacity
       ctx.fillStyle = style?.stroke ?? DEFAULT_STYLE.stroke
-      const fontSize = style?.fontSize ?? 14
-      ctx.font = `${fontSize}px ${style?.fontFamily ?? 'sans-serif'}`
+      ctx.font = textFont(style)
       ctx.textAlign = 'left'
       ctx.textBaseline = 'top'
-      ctx.fillText(el.text, el.x, el.y)
+      const lineH = textLineHeight(style)
+      const lines = textLines(el.text)
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i]!
+        if (!line) continue
+        ctx.fillText(line, el.x, el.y + i * lineH)
+        textCalls += 1
+      }
       ctx.restore()
-      textCalls += 1
     }
 
     ctx.restore()
@@ -388,8 +410,17 @@ export class WhiteboardRenderer {
       case 'ellipse': {
         const cx = el.x + el.w / 2
         const cy = el.y + el.h / 2
+        const rx = Math.abs(el.w / 2)
+        const ry = Math.abs(el.h / 2)
         if (ctx.ellipse) {
-          ctx.ellipse(cx, cy, Math.abs(el.w / 2), Math.abs(el.h / 2), 0, 0, Math.PI * 2)
+          // ⚠️ 必须先 moveTo 到椭圆**自己的起点**（M13）。
+          //    批绘制把同样式元素合进同一个 path：上一个元素若是矩形，
+          //    rect() 会把「当前点」留在矩形角上；随后的 ellipse() 会从当前点
+          //    拉一条直线到椭圆起点 —— 于是椭圆看起来「链」在前一个矩形上
+          //    （真 Chrome 实测：连线段上有像素，moveTo 后归零）。
+          //    moveTo 开一条新子路径，当前点就落在椭圆起点，连线长度为零。
+          ctx.moveTo(cx + rx, cy)
+          ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2)
         } else {
           ctx.rect(el.x, el.y, el.w, el.h)
         }

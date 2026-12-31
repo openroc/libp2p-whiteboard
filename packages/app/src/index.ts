@@ -8,3 +8,5 @@ export * from './persistence.js'
 export * from './room.js'
 export * from './members.js'
 export * from './editor.js'
+// M12：顶栏状态条（状态机 → 文案/色调 + 迷你曲线数据）
+export * from './statusbar.js'

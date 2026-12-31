@@ -50,6 +50,7 @@
     "smoke:m9": "node tools/smoke/m9-manifest-smoke.mjs",
     "smoke:m10": "node tools/smoke/m10-resilience-smoke.mjs",
     "smoke:m11": "node tools/smoke/m11-ops-smoke.mjs",
+    "smoke:m12": "node tools/smoke/m12-ops-smoke.mjs",
     "smoke:webrtc": "npm run build && node tools/browser/build-browser-bundle.mjs && node tools/browser/run-webrtc-e2e.mjs --headless",
     "deploy:hub": "node tools/deploy/hub.mjs",
     "build:release": "node tools/release/build-release.mjs",

@@ -1,6 +1,6 @@
 # 去中心化无限画布白板：基于 libp2p + CRDT 的可行性修正与实现方案
 
-> 文档版本：v2.9
+> 文档版本：v2.10
 > 编写日期：2026-12-28（M1 落地于 2026-12-29；M1 加固轮于 2026-12-29 收尾；真实浏览器 IndexedDB 实测于 2026-12-29 完成；M1 收尾轮于 2026-12-29 完成；M2 渲染层于 2026-12-29 落地并完成真机压测；M3 基础设施于 2026-12-30 落地并完成真 Chrome 经 relay 双向同步实测；M4 房间发现于 2026-12-30 落地，S1/S2/S4 三策略各跑通一条完整加入流程；M5 第一轮于 2026-12-30 落地，离屏缓存 / 增量渲染 / 抗锯齿 / 命中测试四项落地并完成真 Chrome 压测；M5 第二轮于 2026-12-30 落地，撤销/重做 / 在线成员栏 / 元素编辑交互三项落地并完成真 Chrome 端到端实测；M5 第三轮于 2026-12-30 落地，撤销/重做与成员栏完成**真多节点**联调：Node 侧双节点烟测 + 真 Chrome（浏览器节点 ↔ 原生节点）端到端；M5 第四轮于 2026-12-30 落地，**多浏览器并发同房**（relay + 原生节点 + 两个独立真 Chrome，三方互见与并发写收敛实测）+ **路径平滑默认开**；M5 第五轮于 2026-12-30 落地，**§11 的三项本机可测硬指标**全部压出实测值：收敛性（5 节点 / 10,000 次随机并发编辑 / 5 轮全收敛）、晚加入一致性（100/100 次 stateVector 与房内逐字相等）、增量同步延迟（10,000 次采样 × 4 对端 = 40,000 个样本）；**M5 第六轮于 2026-12-30 落地**，**§11 的另外三项本机可测硬指标**全部压出实测值：**断线重连**（离线 60s 编辑后重连，两个场景 stateVector 逐字相等、逐元素几何一致、零丢失）、**1 万元素晚加入追平**（759–911ms，门槛 2s）、**恶意输入**（超大 update / 非法坐标 / NaN 坐标 → 不崩溃、不进索引、不被渲染））**；M7–M11 五个里程碑于 2026-12-31 一次性落地**（连接状态机与退避重连 / 拓扑分类与规模配额 / 房间清单准入 / 韧性 / 运维与发布）
 > 全部依赖版本、API 形态与协议行为均在编写当天于 npm 实查 + 本地烟测验证，验证脚本见附录 A。
 > v1.1 变更：§7.4 组帧实现回填为实测通过形态（`writeUint8Array`）；§7.2 补齐 `safePublish`/超时/异常兜底；§7.2.1 补齐 `isMember`/`guardAccept`/`metrics` 定义；§14.1 修正 bootstrap 配置位置；附录 A 增补 `provider-smoke.mjs` 实测输出与**覆盖边界**。
@@ -174,6 +174,32 @@
 > - 本轮**新增 CI**：`.github/workflows/ci.yml`（Node **24.22.1** 对齐 `engines.node`、`npm ci` → `npm run build`
 >   → **串行**跑 `smoke:m1` / `m7` / `m8` / `m9` / `m10` / `m11` / `m5f` / `m5g-reconnect` / `m5g-catchup` / `m5g-malicious`）。
 >   ⚠️ **烟测必须串行**：同机并发会把时间敏感断言跑挂 → **假失败**（这是排期口径，不是实现缺陷）。
+> **v2.10 变更（M12 可观测性与运维补口：多语言 / 清单签名 / 状态历史 / 拓扑时序 / 慢节点 / 指标落盘 / 告警 / 灰度 / 兼容演练 / 顶栏状态条）**：
+> - §10 新增 **§10.20 M12 可观测性与运维补口**，分十小节写明每项的口径、边界与实现位置。
+> - §12 里程碑表新增 **M12 一行**；§13 测试矩阵新增 **11 行**；§14 新增 **§14.4 故障演练 runbook（M12）**。
+> - 附录 A：新增 **A.25**（M12 实测输出 + v2.10 全量回归表）；脚本表补 **1 个新脚本与 1 个新 npm script**（`smoke:m12`）；**CI 门禁（§14.3.4）加入 `smoke:m12`**。
+> - 本轮**修掉 2 个真 bug**（都是 M12 首版自己引入的，靠烟测暴露）：
+>   ① **清单签名比对会在载荷不同的时候误报「签名不匹配」**：初版把「双方都有信封 → 签名必须相等」
+>   当成硬规则，可签名是**对各自载荷**算出来的 —— 载荷只要有一处不同（房间 id、配额……），
+>   签名必然不同 → 「对方房间 id 不同」会被误报成「对方在篡改清单」。
+>   改为：**有房间密钥 → 直接验签**（篡改与换密钥都归 `signature-mismatch`）；
+>   **没有密钥可比对 → 只有载荷完全一致时**才用签名不等判 `signature-mismatch`，
+>   其余情况交回载荷逐项核对。
+>   ② **i18n 文案表漏了一个键**：`manifest.reject.signature-missing` 只在英文表里存在，
+>   中文取文案会**回落到键名本身**（界面显示 `manifest.reject.signature-missing`）→ 已补中文文案。
+> - ⚠️ **清单载荷版本没有变**：`ROOM_MANIFEST_VERSION` 仍是 **1**。签名走的是**外层的 v2 信封**
+>   （`{version:2, manifest:<v1 载荷>, signature}`），**载荷一个字节都没改** → 邀请链接 `m` 参数
+>   仍是 5 键、仍然不含签名、仍然不含密钥，老节点照样能读。
+
+> **v2.10 补记③（零改动路线的「双机跨机联调」实测：两台真机器 × 两个真浏览器 × 只经一台 relay 的 `/p2p-circuit`）**：
+> - §10 新增 **§10.21 双机跨机联调**（拓扑、口径、结论与**明确没做到的边界**）；附录新增 **A.26**（完整实测输出 + 踩坑记录）。
+> - §11.2 回填**跨机增量延迟**实测值（A→B P50 **62ms** / B→A P50 **109ms**）与**跨机晚加入追平**（**192ms**），
+>   并**明确标注这两组数字不满足原行的门槛口径**（原口径要公网 + ≥1,000 次采样）——**门槛与既有断言一条没动**。
+> - 本轮**没有改动任何源码**：A/B 双机驱动全部是仓库根的临时 `.tmp-*.mjs`，用完即删；
+>   B 侧机器由 winlap（无远程控制通道、无法自动化）换成同网段的 **mac13**（192.168.3.9，macOS + 真 Chrome），
+>   **winlap 侧的手工联调留作下一步**。
+> - 首次在**两台真实机器**上验证「去中心化」本身：两个节点**之间没有任何直接连接**，
+>   只各自连同一台 relay 宿主、经 `/p2p-circuit` 中继通信。
 
 ---
 
@@ -2318,12 +2344,22 @@ M1–M9 把「正常协作」做扎实了，但**故障**这一侧还缺三样�
 
 | 原因码 | 含义 | 是否拒绝对端数据 |
 |---|---|---|
-| `no-common-version` | 双方真的没有共同版本 | ✅ **拒绝**（与 M9 同口径：一个字节都不进来） |
-| `malformed-versions` | 对端给的版本列表看不懂 | ❌ 放行，只上报 |
+| `no-common-version` | 双方真的没有共同版本；**或**对端列表非空但一个版本都解析不出来（双方不是同一套版本方案） | ✅ **拒绝**（与 M9 同口径：一个字节都不进来） |
+| `malformed-versions` | 对端**一个版本都没报**（版本列表为空，或回的根本不是版本列表） | ❌ 放行，只上报 |
 | `handshake-failed` | **握手本身没成**（超时 / 流错误 / 老节点不认这个协议） | ❌ 放行，只上报 |
 
 ⚠️ `handshake-failed` 这一档**不是不兼容**：老节点不认识 `/whiteboard/version/1.0.0`，
 属于「本次没谈成」。若据此拒绝对端，**新版本节点一上线就把全场老节点拒掉，等于自断手脚**。
+
+⚠️ **「列表非空但一个版本都解析不出来」判不兼容**（**M11 既有口径**，由 `smoke:m11` 的
+`negotiate-unparsable-remote` 断言锁定）：对端报了一堆看不懂的版本（`2.0` / `v1` /
+`not-a-version`）→ 说明双方用的根本不是同一套版本方案 → 判 `no-common-version`、**拒绝对端**。
+而「列表为空」是对端**什么都没报**（协议没谈成）→ 判 `malformed-versions`、**放行**。
+
+> M12 初版曾把「全不可解析」也改成放行 —— 那会**推翻 M11 的 71 条既有断言**
+> （`smoke:m11` 的 `negotiate-unparsable-remote` 期望 `no-common-version`）。
+> v2.10 全量回归实测到这条冲突后**已回退**：实现（`core/protocol/version.ts`）、
+> 演练矩阵（§10.20.9）与本文档口径重新对齐。**阈值与既有断言一条没动。**
 
 #### 10.18.3 记账与解除
 
@@ -2374,7 +2410,262 @@ relay 侧已有的监控 HTTP 服务（`packages/relay/src/stats-server.ts`）�
 
 ---
 
+### 10.20 M12 可观测性与运维补口
+
+M12 把「本机完全能做、但之前没写」的运维与可观测性能力补齐，
+分成**十个子项**，每项都是**纯函数 / 无状态类**（除了两个 provider 接线点），
+因此可以被烟测逐值断言。
+
+| 子项 | 位置 | 一句话口径 |
+|---|---|---|
+| M7-b 多语言 | `packages/core/src/i18n.ts` | 一张文案表 × 两种语言，缺键回落 zh-CN → 键名，**永不返回空串** |
+| M9-a 清单签名 | `packages/core/src/protocol/manifest.ts` | HMAC-SHA256(roomKey, 规范化载荷) → base64url，恒定时间比对 |
+| M9-b 清单升级 | 同上 | **载荷版本仍是 1**；签名走**外层 v2 信封**，v1 ↔ v2 无损可逆 |
+| M7-a 状态历史 | `packages/net/src/status.ts` | 环形缓冲（128）+ 覆盖率 + 阶梯区间 |
+| M8-a 拓扑时序 | `packages/net/src/topology.ts` | 环形缓冲（64）+ 相邻差分（加入/离开/恢复/形态变化） |
+| M8-b 分裂检测 | 同上 | 「房内成员不可达」→ 疑似分裂；**房里没人不算** |
+| M10-a 慢节点 | `packages/net/src/slow-peers.ts` | EWMA + 样本门槛，**只标记不处置** |
+| M11-a 指标落盘 | `packages/net/src/metrics-store.ts` | 文件 sink（轮转）/ HTTP sink（失败不抛），**不进浏览器入口** |
+| M11-b 告警规则 | `packages/net/src/alerts.ts` | 11 条默认规则，**只读调用方给的上下文**，文案走 i18n |
+| M11-c 灰度流程 | `packages/net/src/rollout.ts` | FNV-1a 确定性分桶（0..99）+ 样本量/错误率双闸门 |
+| M11-d 兼容演练 | `packages/net/src/compat-drill.ts` | 用 core 的协商函数跑版本矩阵，产出「兼容/不兼容/放行」结论 |
+| M7-c 顶栏状态条 | `packages/app/src/statusbar.ts` | 状态 → `{tone, text}` 视图模型，**不碰 DOM** |
+
+#### 10.20.1 多语言文案（`packages/core/src/i18n.ts`）
+
+- **一张键表**：`MessageKey` 由中文表 `ZH` 的键推导（`keyof typeof ZH`），
+  英文表 `EN: Record<MessageKey, string>` → **英文漏一个键，编译就报错**；
+- **回落链**：`en-US` → `zh-CN` → **键名本身**。⚠️ **永远不返回空串** ——
+  UI 上出现 `state.connected` 比出现空白更容易排查；
+- **纯函数**：不读时钟、不读环境变量 → 同样的输入永远同样的输出 → 烟测可逐字断言；
+- **占位**：`{name}` 形式；**没提供的占位原样保留**（不做空串替换）；
+- `resolveLocale()` 认 `zh` / `zh-CN` / `zh-Hans` / `en` / `en-US`，认不出来回落 `zh-CN`（**不抛错**）。
+
+**接入点**：`describeProviderError` / `describeManifestRejection` / `describeVersionRejection`
+/ `detectRoomSplit` / `evaluateAlerts` / `nextRolloutStage` 全部接受 `locale` 参数，默认 `zh-CN`。
+
+#### 10.20.2 清单签名信封（v2）与 v1 → v2 升级路径
+
+**载荷版本没变**：`ROOM_MANIFEST_VERSION === 1` 保持不变，签名走**外层信封**：
+
+```json
+{ "version": 2, "manifest": { "version": 1, "roomId": "...", "maxPeers": 50, ... }, "signature": "<base64url>" }
+```
+
+- **签名算法**：`HMAC-SHA256(key = roomKey, msg = canonicalJson(v1 载荷))` → base64url（无 padding）；
+  密钥用 `@noble/hashes` 的 `hmac(sha256, key, msg)`（**三参**）；
+- **签的是载荷，不是信封**：`issuedAt` 之类信封字段不参与签名 → 签名可以跨实现比对；
+- **恒定时间比对**：`timingSafeEqualString`（异或累积），
+  **不用 `===`** —— 后者会在第一个不同字节处提前返回，耗时泄露「前缀匹配了多少」；
+- **解析兼容**：`parseRoomManifestEnvelope()` 同时吃 **v2 信封**与**裸 v1 载荷**（老节点只发后者）；
+- **升级/降级无损**：`upgradeRoomManifest(v1, key)` 只在外面套一层；`downgradeRoomManifest(env)` 只把载荷取出来；
+  **载荷一个字节都没变**。
+
+**兼容性判定顺序**（`checkManifestCompatibility`）：
+
+```
+manifest-missing → version-mismatch → manifest-version-unsupported
+  → signature-mismatch → signature-missing
+  → room-id-mismatch → peer-quota → element-quota → path-quota
+```
+
+**签名档位的三条口径**：
+
+1. **有房间密钥 → 直接验签**：对端信封的签名验不过 → `signature-mismatch`。
+   这一步**同时**覆盖「载荷被改过」与「对端用了另一把密钥」两种情况；
+2. **没有密钥可比对 → 只有载荷完全一致时**才用「签名不等」判 `signature-mismatch`；
+   ⚠️ 载荷不同的情况交回**载荷逐项核对**，否则「对方房间 id 不同」会被误报成「对方在篡改清单」
+   （这是本轮修掉的真 bug ①）；
+3. **单方有签名 → 默认放行**（向后兼容）；只有显式 `requireSignature: true` 才拒为 `signature-missing`。
+
+**provider 接线口径**：
+
+- **只有拿到 `roomKey` 才发 v2 信封**，否则**仍发 v1 裸载荷**
+  → M9 既有行为与 60 条断言**完全不受影响**；
+- 邀请链接的 `m` 参数**继续只放 5 键 v1 载荷**（不塞签名、不塞密钥）→ 老链接照常能进房；
+- 清单签名类拒绝计入 `metrics.manifestSignatureFailures`。
+
+#### 10.20.3 状态历史曲线（`packages/net/src/status.ts`）
+
+- **环形缓冲**：`StatusHistory` 容量固定（默认 **128**），满了丢最老的 ——
+  状态机在高频抖动时（relay 反复切换）无界数组就是内存泄漏；
+- **可注入时钟**：`new StatusHistory({ capacity, now })` → 烟测能逐值断言时间轴；
+- **三种读法**：`samples()`（逐条）、`segments()`（阶梯区间，连续同状态合并）、`coverage()`（各状态占比 + `connectedRatio`）；
+- provider 侧：`statusHistory()` / `statusCoverage()` / `statusSegments()`；
+  `health().status` 给出 `{ samples, transitions, connectedRatio }`。
+
+#### 10.20.4 拓扑时间序列与房间分裂检测（`packages/net/src/topology.ts`）
+
+- `TopologyTimeline` 环形缓冲（默认 **64**）+ `diffTopology(prev, next)` 差分：
+  `joined` / `left` / `reconnected` / `linkChanged`；
+- ⚠️ `reconnected` 与 `linkChanged` **不重叠**：「之前不可达、现在可达」算 `reconnected`，
+  其余形态变化（直连 ↔ 中转）算 `linkChanged`；
+- **分裂检测口径**（`detectRoomSplit`）：
+  - **不可达** = 房内成员里 `links[peer] === 'unknown'`（本节点与它**没有任何可用连接**，直连和中转都不算）；
+  - **判定为分裂候选** = 房里**至少还有 1 个成员**（`peers >= 1`）**且**存在不可达成员；
+  - **房里一个成员都没有不算分裂** —— 那只是「大家都走了」，不是「被切开」；
+- ⚠️ 本函数**只观测不断连**：分裂判定不改变任何连接状态。
+
+#### 10.20.5 慢节点识别（`packages/net/src/slow-peers.ts`）
+
+- **EWMA**：`alpha` 默认 0.3，`ewma = α·新样本 + (1-α)·旧值`；
+- **样本门槛**：`minSamples` 默认 **3** —— 一次抖动不该判死；
+- **阈值**：`slowRttMs` 默认 **1500**；
+- ⚠️ **只标记不处置**：慢节点**仍在协作**，不踢、不降权、不断连
+  （与 M10 的「僵尸清理」是两件事：僵尸是「不响应」，慢节点是「响应慢」）；
+- provider 侧：`health().slowPeers` 给出 `{ count, ewmaRttMs }`，指标 `metrics.slowPeersDetected`。
+
+#### 10.20.6 指标落盘 / 推送（`packages/net/src/metrics-store.ts`）
+
+- **文件 sink**：`FileMetricsSink` 追加写 + **体积轮转**（`path` → `path.1` → `path.2` …，
+  超出 `maxFiles` 的最老文件丢弃；用 `rename` 而不是 `unlink`，先改名再删，删失败也不丢当前文件）；
+- **HTTP sink**：`HttpMetricsSink` 用 `POST` + `AbortSignal.timeout`，
+  ⚠️ **失败只记录不抛**（网络不通不该影响节点），失败原因进 `sink.error`；
+- **流水线**：`createMetricsPipeline(source, { sinks, intervalMs })` → 定时抓取 → 分发；
+  ⚠️ **抓取抛错也被吞掉**，错误进 `pipeline.lastError`；
+- ⚠️ **只从 `net/src/index.ts` 导出，不进 `net/src/browser.ts`** —— 它 `import 'node:fs'`,
+  进浏览器 bundle 会直接崩（浏览器端要指标请用 §10.19 的纯函数导出器）。
+
+#### 10.20.7 告警规则（`packages/net/src/alerts.ts`）
+
+- **11 条默认规则**：`provider-offline` / `provider-failed` / `provider-reconnecting` /
+  `error-burst` / `peer-limit` / `relay-down` / `stale-peers` / `slow-peers` /
+  `version-incompatible` / `element-quota` / `room-split`；
+- **规则只读调用方给的上下文**（`AlertContext`），**不读时钟、不读全局状态** → 可逐条断言；
+- 三档级别：`info` / `warning` / `critical`；
+- 文案走 i18n（中英各一套），`{n}` 之类的参数由规则自己传。
+
+#### 10.20.8 灰度流程（`packages/net/src/rollout.ts`）
+
+- **确定性分桶**：`cohortBucket(peerId, salt)` = FNV-1a 32 位散列 `% 100` → **0..99**；
+  ⚠️ **不用 `Math.random()`**：随机分桶不可复现，同一批人每次上线都换一批；
+- **阶段命中**：`selectRolloutStage(plan, peerId)` → 命中覆盖率最大且不超过该桶的阶段；
+- **进度统计**：`rolloutProgress(plan, peers)` → 当前阶段、覆盖率、命中节点、逐节点桶号；
+- **推进闸门**：`nextRolloutStage(plan, currentStageId, gate, locale)`：
+  - 样本量不足（默认要求 **10**）→ **不推进**；
+  - 错误率超上限（默认 **1%**）→ **不推进**；
+  - ⚠️ **闸门不通过时停在当前阶段**（`next: null`），**绝不允许跳级**；
+  - 已经是最后阶段 → 明确返回「没有下一阶段」。
+
+#### 10.20.9 向后兼容演练（`packages/net/src/compat-drill.ts`）
+
+- 直接复用 core 的 `negotiateProtocolVersion`（**不另写一套判定**，避免两处口径漂移）；
+- **结论三档**（与 M11 一致）：
+  - `no-common-version` → **不兼容**（唯一允许拒绝对端的情况）；
+  - `malformed-versions` / `handshake-failed` → **按兼容处理**（放行）；
+  - 其余 → **兼容**；
+- 默认 **6 例**版本矩阵（同版本 / 取最高共同版本 / 老客户端 / 无共同版本 / 空列表 / 全不可解析列表），
+  期望结论**逐例写死**：
+
+| 用例 | 本端 | 对端 | 期望结论 | 依据 |
+|---|---|---|---|---|
+| `same-version` | `1.0.0` | `1.0.0` | 兼容 | 有共同版本 |
+| `pick-highest-common` | `1.0.0` / `2.0.0` | `1.0.0` / `2.0.0` | 兼容 | 取最高共同版本 `2.0.0` |
+| `old-client-only` | `1.0.0` / `2.0.0` | `1.0.0` | 兼容 | 老客户端只支持 `1.0.0` |
+| `no-common-version` | `1.0.0` | `2.0.0` | **不兼容** | 无交集 → 拒绝对端 |
+| `empty-remote-list` | `1.0.0` | （空） | **放行** | 对端什么都没报 → 谈崩了 ≠ 不兼容 |
+| `unparsable-remote-list` | `1.0.0` | `not-a-version` | **不兼容** | 双方不是同一套版本方案（M11 既有口径） |
+
+⚠️ `unparsable-remote-list` 这一例在 M12 初版写成「放行」，与 M11 既有断言冲突；
+v2.10 全量回归实测到后**已改回「不兼容」**（判定逻辑没改，改的是演练矩阵的期望值）。
+
+#### 10.20.10 顶栏状态条（`packages/app/src/statusbar.ts`）
+
+- **纯函数 view model**：状态 → `{ tone, text, title? }`，**不碰 DOM**
+  → 这段逻辑能离线单测，烟测也能逐字断言；
+- **三档色调**：`ok` / `warn` / `err`，对应页面既有的 `.stat.ok / .stat.warn / .stat.err`（CSS 不需要改）；
+- **迷你曲线**：`statusHistorySeries(samples, { limit, locale })` → 一排小柱子（保留**最近**的 N 个）；
+- 页面接线（`app/index.html`）：`provider.onStatus((s) => applyStatus(s))` 驱动顶栏 `#netState`
+  与 `#netHistory`；`renderMembers()` 只在 `state === 'connected'` 时刷新人数。
+
+**实测**：`npm run smoke:m12` → **235/235 PASS**（含真实节点的清单信封 / 状态历史 / 拓扑采样 / health 分区）。
+
+---
+
+### 10.21 双机跨机联调（零改动路线，2026-12-31）
+
+**为什么做这一节**：此前本方案的所有 e2e（§13 测试矩阵的每一行）都在**一台机器的 `127.0.0.1`** 上闭环。
+本节第一次用**两台真实机器 + 两个真实浏览器**验证「去中心化」这件事本身：
+两个节点**之间没有任何直接连接**，只各自连到**同一台 relay 宿主**，经 `/p2p-circuit` 中继通信。
+
+**实测拓扑**：
+
+```
+  ┌───────────────────────────────┐            ┌───────────────────────────────┐
+  │ A 侧：Windows 本机              │            │ B 侧：mac13 (macOS)           │
+  │ 192.168.3.52                   │            │ 192.168.3.9                   │
+  │ · relay 宿主 0.0.0.0:9001/9002 │            │ · 页面服务 127.0.0.1:8080      │
+  │ · 页面服务 127.0.0.1:8788      │            │ · 真 Chrome (headless)        │
+  │ · 真 Chrome (headless)         │            │ · 浏览器节点（无直连 A）       │
+  │ · 浏览器节点                    │            │                               │
+  └──────────────┬────────────────┘            └──────────────┬────────────────┘
+                 │            仅经 relay 的 /p2p-circuit 中继（A↔B 无直连）           │
+                 └───────────────────────────────────────────────┘
+```
+
+- A 侧的浏览器节点与 relay 宿主**同机**；B 侧**只认 A 的 relay 地址**（邀请链接 `p=` 参数里的 relay multiaddr），
+  **没有**任何指向 A 浏览器节点的直连地址；
+- relay peerId 全程不变（`12D3KooWDnua9mHojAL99qyE8oVrSQ96NnryDcGcvGDueJsGV3cQ`），
+  **relay 与页面服务全程未重启**（重启一次邀请链接就失效，因为 relay 没有固定身份，见 §10.21 的「边界」）。
+
+**测量口径（必须写清，否则 LAN 数字会被当公网数字用）**：
+
+| 维度 | 本轮取值 | 与原口径的差异 |
+|---|---|---|
+| 网络形态 | **同网段 LAN**（`192.168.3.0/24`），中继链路**无公网往返** | ❌ 不是公网 |
+| 延迟样本量 | 每方向 **5 个**，合计 **10 个** | ❌ 远小于「≥1,000 次采样」 |
+| 晚加入负载 | **5 个元素** | ❌ 不是 1 万元素 |
+| 客户端 | 两个**真实 Chrome**，真实鼠标拖拽 + 真实 `Ctrl+Z` | ✅ 是真实浏览器 |
+| 代码改动 | **零**（驱动脚本是仓库根临时 `.tmp-*.mjs`） | ✅ 零改动 |
+| 时钟 | 延迟时间戳**统一取 A 机时钟**（事件中枢在 A 机进程内，以收包时刻为准） | 规避跨机时钟偏差 |
+
+**结论（实测，见附录 A.26）**：
+
+- **A 侧 13/13、B 侧 13/13 全绿**；
+- 顶栏显示「**已连接 · 2 人**」，成员栏**双向互见 2 人**；
+- A 用**真实鼠标拖拽**画出的矩形，B 侧收到；
+- B 写的 `b1`，A 侧收到；
+- A 用**真实 `Ctrl+Z`** 撤销自己画的矩形，B 侧该元素消失；
+- B 撤销 `b1`，A 侧 `b1` 消失；
+- 两侧页面 console **无 error / uncaught / unhandledrejection**。
+
+**跨机增量延迟（经 relay 中继）**：A→B **P50 62ms**（样本 `[27,62,107,53,96]`）、
+B→A **P50 109ms**（样本 `[100,109,115,118,102]`）。
+
+**跨机晚加入追平**：B 入房时 A 已有 **5 个元素**，B 侧追平到齐耗时 **192ms**。
+
+**撤销语义（core 层核实，不靠联调反推）**：`createUndoController` 是标准
+`Y.UndoManager(scope=elementsMap(doc), trackedOrigins={LOCAL_ORIGIN})`；
+provider 的远端更新用 `ORIGIN.GOSSIPSUB` / `ORIGIN.SYNC` / `ORIGIN.SNAPSHOT`，**都不在 `trackedOrigins` 里**
+→ **origin 隔离成立**：本地撤销不会吃掉远端元素。探针输出：
+`{"before":["local1","remote1"],"depthBefore":1,"after":["remote1"],"remoteSurvived":true}`。
+
+**明确没做到的边界（不写成「已验证」）**：
+
+- ❌ **公网**：两机同网段 LAN，**没有跨公网的往返**；§11.2「跨网增量延迟」那一行**仍按原口径未闭合**；
+- ❌ **样本量**：每方向 5 个延迟样本，**不构成**「≥1,000 次采样」的达标证据；
+- ❌ **1 万元素跨机追平**：本轮只追了 **5 个元素**；1 万元素的追平数据仍是**本机 LAN** 的 v2.6 口径（759–911ms）；
+- ❌ **NAT 拓扑**：只测了「同网段直连 relay」一种，**没有**对称 NAT / 双重 NAT / CGNAT / IPv6-only；
+- ❌ **规模**：只有 **2 人**，§11.3 与 §13 的多人矩阵未在跨机口径下复测；
+- ⚠️ **终态元素数不作判据**：撤销/删除是**异步**同步到对端的，终态读数 A 侧 `elemCount=0`、B 侧 `elemCount=5`；
+  本轮断言**不依赖终态元素数相等**（收敛判据见 §10.10.1 的 stateVector 口径）。
+
+**本轮顺手暴露、但按「零改动」约定未改的代码缺口**（留档）：
+
+1. **relay 没有固定身份**：`packages/relay/src/index.ts:81` 的 `createLibp2p()` **未传 `privateKey`**
+   → peerId 每次重启都变 → 邀请链接随之失效（本轮靠「全程不重启」规避）；
+2. **发布服务只监听回环地址**：`tools/release/serve-release.mjs:81` 硬编码 `server.listen(port, '127.0.0.1')`，
+   缺 `--host` → 第二台机器**打不开页面**（本轮 B 侧是自己起页面服务绕开的）；
+3. **没有跨机验收脚本**：所有 e2e 的地址都写死 `127.0.0.1`。
+
+**待办（不在本轮范围）**：把 A/B 双机驱动固化成 `tools/browser/run-two-machine-e2e.mjs`（属**代码改动**，需另行确认）；
+**winlap 笔记本侧的手工联调**尚未执行（用 `release/wb-two-machine-kit.zip`，
+验收项：已连接 / 2 人 / 双向画图 / 双向撤销 / 无报错；期间**不要重启 relay**）。
+
+---
+
 ## 11. 验收指标（可度量）
+
 
 ### 11.1 正确性
 
@@ -2391,7 +2682,7 @@ relay 侧已有的监控 HTTP 服务（`packages/relay/src/stats-server.ts`）�
 | **路径点数限额**（v2.8 新增） | 本地写入超 2 万点的路径 → **硬拒绝**；远端超限 → **只告警不丢弃** | ✅ **实测通过**：本地新增超限路径 → `path-points-exceeded`（`path-points-limit-blocks-new-path`）、**改已有路径再追加点同样被拒**（`path-points-limit-blocks-update-existing`）、`maxPathPoints=0` = 不限制、`pathPointsStats()` 统计准确且能识别超限、`appendPathPoints()` 强制上限、形状非法判 `bad-points`、写入时 points 归一化为 `Y.Array`；端到端远端超限 → **远端路径未被丢弃**且 `pathPointsExceeded >= 1` + 错误上报 `limit / path-points-exceeded`，`provider.health().pathPoints` 正确反映。fuzz 断言 **33 → 46** 条。见 §10.13.1 与附录 A.22.1 |
 | **房间清单兼容性**（v2.9 新增） | 清单**逐项相等**才算兼容；任一项不等 → 不兼容并给出原因码；**清单不含 roomKey** | ✅ **实测通过**：六档原因码逐条触发（`manifest-missing` / `version-mismatch` / `room-id-mismatch` / `peer-quota-mismatch` / `element-quota-mismatch` / `path-quota-mismatch`）；清单编解码 roundtrip 逐字段相等；体积超 `MAX_MANIFEST_BYTES` 被拒；`describeManifestRejection` 每个码都有中文文案。见 §10.16 与附录 A.23.3 |
 | **清单准入拒绝**（v2.9 新增） | 不兼容对端**一个字节都不许进来**（四处闸） | ✅ **实测通过**：不兼容对端被加入 `rejectedPeers` → pubsub message / sync 流 / awareness 流 / `acceptStream` **四处全部拒收**；`manifestRejections` 计数递增；`health()` 反映被拒对端。**判定以「数据通道封死」为准，不断言 TCP 连接消失**。见 §10.16.3 与附录 A.23.3 |
-| **协议版本协商**（v2.9 新增） | 双方取**最高共同版本**；**无共同版本才拒绝对端**；握手没成 ≠ 不兼容 | ✅ **实测通过**：同版本两个真实节点协商出 `1.0.0`；无共同版本（本地 `1.0.0` vs 对端 `2.0.0`）→ 判 `no-common-version` **并拒绝对端数据**；`handshake-failed`（老节点不认这个协议）→ **放行**、只上报 `version-negotiation-incomplete`；`malformed-versions` → 放行。**不兼容判定只能被一次成功协商解除**。见 §10.18 与附录 A.24.1 |
+| **协议版本协商**（v2.9 新增） | 双方取**最高共同版本**；**无共同版本才拒绝对端**；握手没成 ≠ 不兼容 | ✅ **实测通过**：同版本两个真实节点协商出 `1.0.0`；无共同版本（本地 `1.0.0` vs 对端 `2.0.0`）→ 判 `no-common-version` **并拒绝对端数据**；`handshake-failed`（老节点不认这个协议）→ **放行**、只上报 `version-negotiation-incomplete`；`malformed-versions`（对端列表为空）→ 放行。**不兼容判定只能被一次成功协商解除**。见 §10.18 与附录 A.24.1 |
 | **僵尸连接清理**（v2.9 新增） | 静默超时 **且** 主动探测失败才清理；**只断连接、不动数据** | ✅ **实测通过**：静默超时但探测成功 → **不清理**（`peerProbesRescued` 递增）；静默超时且探测失败 → **清理**（`stalePeersDisconnected` / `staleConnectionsClosed` 递增、协作层记账已清）；清理后**远端写入仍在文档里**（CRDT 语义不被破坏）。见 §10.17.3 与附录 A.23.4 |
 
 ### 11.2 性能
@@ -2399,13 +2690,14 @@ relay 侧已有的监控 HTTP 服务（`packages/relay/src/stats-server.ts`）�
 | 指标 | v1 门槛 | 测量口径 |
 |---|---|---|
 | 增量同步延迟（同 mesh） | P50 < 100ms，P95 < 300ms | ✅ **v2.5 实测**：5 节点同 mesh、10,000 次采样 × 4 对端 = **40,000 个样本**，**P50 = 4.16ms**（门槛 100ms，余量 24 倍）/ **P95 = 6.47ms**（门槛 300ms，余量 46 倍）/ P99 8.21ms / min 1.19ms / max 31.68ms / mean 4.22ms；**消息体 avg 183.4B / max 187B**（门槛 < 1KB）；**超时 0**；`rate-limited` 拒收 0。见附录 A.19.3 |
-| 跨网增量延迟 | P50 < 500ms | 3 节点公网，含 relay，采样 ≥1,000 次 |
-| 晚加入追平（1 万元素） | < 2s（LAN）/ < 5s（公网） | ✅ **v2.6 实测**（LAN，**门槛 2s，未放宽**）：1 万元素文档全量差量 **2,558,189 B（2.44 MiB）**（> 单帧 1 MiB 上限 **2.44 倍** → 必须走 bulk 分片通道，实测 **56 片 / 4 次传输**）；**3 轮全新节点**晚加入追平：专项跑 **759 / 799 / 877ms**（min/avg/max），全量回归跑 **911 / 873 / 853ms**（min 853 / avg 879 / max 911）—— 两轮合计范围 **759–911ms**（门槛 2000ms，余量 **2.2 倍**）；逐元素几何一致（10000/10000）、无数据丢失。计时从 **`node.dial()` 之前**起算（比 §11.2 原文的「从 dialProtocol」**更保守**）到 stateVector **逐字相等**；**anti-entropy 关掉**（否则兜底会把「靠兜底补齐」伪装成「主动追平成功」）。见附录 A.20.2 |
+| 跨网增量延迟 | P50 < 500ms | 3 节点公网，含 relay，采样 ≥1,000 次 | ⚠️ **按本行口径仍未实测**（公网 / ≥1,000 次采样）。**跨机 LAN 经 relay 的参考实测**见下一行——**那一行不构成本行的达标证据** |
+| 跨机增量延迟（**双机双浏览器，LAN 经 relay**，**非门槛口径**） | 参考值（**非门槛**） | ✅ **v2.10 补记实测**（2026-12-31）：A（192.168.3.52）↔ B（mac13 192.168.3.9）两台**真 Chrome**，各连**同一台 relay 宿主**，经 `/p2p-circuit` 中继：A→B **P50 62ms**（样本 `[27,62,107,53,96]`）、B→A **P50 109ms**（样本 `[100,109,115,118,102]`），**合计 10 个样本**；时间戳**统一取 A 机时钟**。**网络形态（同网段 LAN，不是公网）与样本量（10，不是 ≥1,000）都不满足上一行门槛口径**。见 §10.21 与附录 A.26 |
+| 晚加入追平（1 万元素） | < 2s（LAN）/ < 5s（公网） | ✅ **v2.6 实测**（LAN，**门槛 2s，未放宽**）：1 万元素文档全量差量 **2,558,189 B（2.44 MiB）**（> 单帧 1 MiB 上限 **2.44 倍** → 必须走 bulk 分片通道，实测 **56 片 / 4 次传输**）；**3 轮全新节点**晚加入追平：专项跑 **759 / 799 / 877ms**（min/avg/max），全量回归跑 **911 / 873 / 853ms**（min 853 / avg 879 / max 911）—— 两轮合计范围 **759–911ms**（门槛 2000ms，余量 **2.2 倍**）；逐元素几何一致（10000/10000）、无数据丢失。计时从 **`node.dial()` 之前**起算（比 §11.2 原文的「从 dialProtocol」**更保守**）到 stateVector **逐字相等**；**anti-entropy 关掉**（否则兜底会把「靠兜底补齐」伪装成「主动追平成功」）。见附录 A.20.2。**跨机追平参考实测**（**非 1 万元素**）：B 入房时 A 已有 **5 个元素**，B 侧追平到齐耗时 **192ms**（同 LAN 经 relay，见 §10.21 与附录 A.26） |
 | 首屏可交互 | < 1.5s（本地）/ < 3s（公网） | 从打开链接到画布可编辑 |
 | 渲染帧率 | 见 §10.4 | **自建 rAF 压测页 + 真 Chrome 自动化**（v1.8 改写口径：原写「Chrome Performance 手工录制，≥3s 采样」，不可回归、不可进 CI；现为 `tools/browser/render-smoke.html` + `tools/browser/run-render-bench.mjs`，每场景 rAF 采样 3s） |
 | 渲染帧率（M5 新增场景） | 见 §10.4 | v2.1 实测：**缩放中 fps 40.9 / p50 16.7ms / CPU p95 3.4ms**；**视口 2000 可见 fps 59.9 / CPU p95 7.3ms**；**增量更新 fps 59.6 / 脏区重绘 p50 0.1ms vs 全量 0.4ms**（见附录 A.15） |
 | 内存占用 | 1 万元素常驻 < 250MB | Chrome Task Manager |
-| Relay 中转带宽 | 每活跃节点 < 20 KB/s（稳态） | ✅ **v2.8 实测**（relay 侧统计，门槛 20,480 B/s **未放宽**）：3 节点经 relay 协作、写 38 元素（各端元素数 **[38, 38, 38]**）、relay 累计收发 **239,237 B**；**稳态峰值 9,273.5 B/s**（余量 2.2 倍）/ **均值 5,926.1 B/s**；5 次同脚本运行的**观测区间**：峰值 **9,273.5 – 18,619.6 B/s**（最差余量 **1.10 倍**）、均值 4,681.7 – 6,078.3 B/s（峰值对 1 秒采样粒度敏感）；**收敛期首轮同步的突发峰值 ≈22,077 B/s 单独报告**（不计入稳态门槛）。断言 **16/16 PASS**，见附录 A.22.3 |
+| Relay 中转带宽 | 每活跃节点 < 20 KB/s（稳态） | ✅ **v2.8 实测**（relay 侧统计，门槛 20,480 B/s **未放宽**）：3 节点经 relay 协作、写 38 元素（各端元素数 **[38, 38, 38]**）、relay 累计收发 **239,237 B**；**稳态峰值 9,273.5 B/s**（余量 2.2 倍）/ **均值 5,926.1 B/s**；5 次同脚本运行的**观测区间**：峰值 **9,273.5 – 18,619.6 B/s**（最差余量 **1.10 倍**）、均值 4,681.7 – 6,078.3 B/s（峰值对 1 秒采样粒度敏感）；**收敛期首轮同步的突发峰值 ≈22,077 B/s 单独报告**（不计入稳态门槛）。断言 **16/16 PASS**，见附录 A.22.3；**v2.10 修掉「采样窗口碎裂」伪影后复测**：稳态峰值 **8,729.6 B/s** / 均值 **5,913.9 B/s**、零流量采样点 **0/30**，断言 **16/16 PASS**（见附录 A.25.14） |
 
 | **Prometheus 导出格式**（v2.9 新增） | counter 一律 `_total`；**同名指标的 HELP/TYPE 只声明一次**；label 值必须转义 | ✅ **实测通过**：导出文本能被逐条解析（**71/71** 断言覆盖文本格式纯函数与真实节点导出）；同名指标的多个 label 样本**不重复** HELP/TYPE；`provider_status` one-hot 恰好一个为 1；`escapeLabelValue` 对 `\n` / `"` / `\` 正确转义。见 §10.19 与附录 A.24.2 |
 
@@ -2435,6 +2727,32 @@ relay 侧已有的监控 HTTP 服务（`packages/relay/src/stats-server.ts`）�
 > 仍未实测的各行：**跨网增量延迟**（公网 3 节点含 relay）、**首屏可交互**、
 > **内存占用**（1 万元素渲染侧已测，协同侧未测）。
 
+> **v2.10 回填（计量口径修掉一个真 bug）**：全量回归里 `smoke:relay-bw` 一度报
+> `per-node-bandwidth-under-20KBs` 失败，稳态峰值 **285,500 B/s**（门槛 20,480 B/s）。
+> 定位结论：**这不是带宽回归，是计量采样窗口被切碎造成的伪影** ——
+> 采样有**两个触发源**（后台定时器 1s 一次 **和** `/stats` 每次 HTTP 请求时的 `meter.sample()`），
+> 两个源交替触发把速率窗口切成碎片（最短只有几十毫秒）；
+> 而 gossipsub 的流量是**突发**的，一批字节在几十毫秒内穿过 relay，
+> `delta / 极短窗口` 就折算出**假尖峰**。同一时刻的真实吞吐只有 ~6 KB/s，
+> 且 relay 累计收发字节（**239,237 B**）与修复前**逐字节相同** —— 流量本身一点没变。
+>
+> **修法（阈值不动、既有断言不动）**：`RelayMeter` 增加**最小采样窗口守卫**
+> （默认 = 一个采样间隔）：距上次采样不足一个间隔时**整次跳过**（不更新基线），
+> 于是**被接受的采样窗口恒 ≥ 1 秒**，突发被自然摊平；
+> 监控端点读快照时的 `sample()` 因此变成幂等操作，不会再切碎窗口。
+> 修完复测：稳态峰值 **8,729.6 B/s** / 均值 **5,913.9 B/s**（门槛 20,480 B/s），
+> **零流量采样点 0 / 30**（修复前是「连续 4 个 0 采样点夹着一个尖峰」），断言 **16/16 PASS**。
+> 详见附录 A.25.14。
+
+> **v2.10 补记（双机跨机联调实测，2026-12-31）**：见 §10.21 与附录 A.26。
+> - 拿到了**跨机（LAN，经 relay 中继）的增量延迟实测值**：A→B P50 **62ms** / B→A P50 **109ms**（各 5 个样本，合计 10 个）；
+>   另测得**跨机晚加入追平 192ms**（B 入房时 A 已有 5 个元素）。
+> - ⚠️ **这三组数字都不能当门槛达标证据**：网络形态是**同网段 LAN（不是公网）**、
+>   样本量是 **10（不是 ≥1,000 次）**、追平负载是 **5 个元素（不是 1 万元素）**。
+>   因此表中「**跨网增量延迟**」一行**仍按原口径标记为未闭合**，「晚加入追平（1 万元素）」的达标结论
+>   **仍然只来自 v2.6 的本机 LAN 口径**。**门槛与既有断言一条没动。**
+> - 跨机联调**没有改动任何源码**；双机驱动是仓库根临时脚本，用完即删。
+
 ### 11.3 规模与拓扑
 
 - 房间人数：v1 支持 50 人同房协作（同时在线），v2 500。
@@ -2459,7 +2777,8 @@ relay 侧已有的监控 HTTP 服务（`packages/relay/src/stats-server.ts`）�
 | **M9 房间清单准入** | 1.5 周 | 房间 manifest 随邀请分发，不兼容拒绝 | ✅ **已完成**（§10.16，`packages/core/src/protocol/manifest.ts` + provider 接入）：① **清单结构**（`version/roomId/maxPeers/maxElementCount/maxPathPoints`，走独立协议 `/whiteboard/manifest/1.0.0`，**体积上限 1 KiB**、**不含 roomKey**）；② **兼容性判定**（**逐项相等**才兼容，六档原因码 + 中文文案）；③ **准入拒绝**（`rejectedPeers` 四处闸：pubsub message / sync 流 / awareness 流 / `acceptStream`，**一个字节都不进来**；判定以「数据通道封死」为准）。`npm run smoke:m9` → **60/60 PASS**。**未做项**：清单的签名与防篡改（当前靠邀请链接本身的安全）、清单的版本升级路径（v1→v2 迁移） |
 | **M10 韧性** | 1.5 周 | relay 故障转移、断线追平、僵尸连接清理 | ✅ **已完成**（§10.17，`packages/net/src/resilience.ts`）：① **relay 故障转移**（`RelayPool`：healthy/degraded/down 三档、连续失败阈值、冷却重试、`order()` 给出尝试顺序、切换次数计入指标）；② **断线追平**（`catchUpWithRoomPeers` 主动同步，不等 30s anti-entropy 兜底）；③ **僵尸清理**（最终口径 = **静默超时 `peerTimeoutMs` 且主动探测失败**，心跳 ping 只做传输层早死探测且**不得刷新判定时间戳**，探测用 provider 层 sync 往返；**只断连接、不动数据**）。心跳与巡检**默认关闭**，`autoCatchUp` 默认开。`npm run smoke:m10` → **90/90 PASS**。**未做项**：跨网故障转移实测、慢节点（非僵尸）识别、多 relay 真实公网切换 |
 | **M11 运维与发布** | 1.5 周 | Prometheus 指标导出、协议版本协商、CI、故障演练 runbook | ✅ **已完成**（§10.18 / §10.19）：① **协议版本协商**（core 纯函数 `negotiateProtocolVersion` 取最高共同版本 + net 侧 `VersionNegotiator` 主动/被动握手，线格式 `{"v":["1.0.0"]}\n`；**三档原因码**，只有 `no-common-version` 才拒绝对端数据，`handshake-failed` 放行；**不兼容判定只能被一次成功协商解除**）；② **Prometheus 导出**（`renderPrometheusText` / `collectProviderMetrics` / `createPrometheusExporter`，counter 一律 `_total`、分类计数展开成 label、relay 逐个带 `relay` label、`provider_status` one-hot、`protocol_version_info` 为 info 型）；③ **CI**（`.github/workflows/ci.yml`，Node 24.22.1、`npm ci` → build → **串行**跑 10 个烟测）；④ **故障演练 runbook**（§14.3，三条演练步骤 + 判定口径 + 对应命令）。`npm run smoke:m11` → **71/71 PASS**。**未做项**：指标落盘与远端存储、告警规则、灰度发布流程、版本协商的**向后兼容演练**（本轮只做到「无共同版本 → 拒绝」） |
-| **合计** | **~15 周** | | |
+| **M12 可观测性与运维补口** | 1.5 周 | 多语言、清单签名、状态历史、拓扑时序、慢节点、指标落盘、告警、灰度、兼容演练、顶栏状态条 | ✅ **已完成**（§10.20）：① **多语言**（`packages/core/src/i18n.ts`：一张键表 × zh-CN/en-US，缺键回落 zh-CN → 键名，**永不返回空串**；英文表漏键**编译就报错**）；② **清单签名信封**（core/protocol/manifest.ts：HMAC-SHA256(roomKey, 规范化载荷) → base64url，**恒定时间比对**；**载荷版本仍是 1**，签名走外层 v2 信封，邀请链接 `m` 参数仍是 5 键不含签名 → M9 既有 60 条断言不受影响）；③ **状态历史**（net/status.ts：128 环形缓冲 + 覆盖率 + 阶梯区间）；④ **拓扑时序与分裂检测**（net/topology.ts：64 环形缓冲 + 差分 + 「房内成员不可达 → 疑似分裂，房里没人不算」）；⑤ **慢节点识别**（net/slow-peers.ts：EWMA + 样本门槛，**只标记不处置**）；⑥ **指标落盘/推送**（net/metrics-store.ts：文件 sink 轮转 / HTTP sink 失败不抛，**不进浏览器入口**）；⑦ **告警规则**（net/alerts.ts：11 条默认规则，只读调用方上下文）；⑧ **灰度流程**（net/rollout.ts：FNV-1a 确定性分桶 + 样本量/错误率双闸门，闸门不过**停在当前阶段**）；⑨ **兼容演练**（net/compat-drill.ts：复用 core 协商函数跑 6 例版本矩阵）；⑩ **顶栏状态条**（app/statusbar.ts：状态 → `{tone,text}` 纯函数 + 迷你曲线，**不碰 DOM**）。**实测**：`npm run smoke:m12` → **235/235 PASS**（见附录 A.25）。**未做项**：三个默认关闭的开关（自动重连 / 心跳 / 巡检）**默认仍为关**，见 §14.4.6 的口径说明 |
+| **合计** | **~16.5 周** | | |
 
 **并行建议**：M0/M1 由一人，M2 由一人（渲染与网络解耦），M3 由一人（偏运维）。双人团队约 8 周。
 
@@ -2526,9 +2845,20 @@ relay 侧已有的监控 HTTP 服务（`packages/relay/src/stats-server.ts`）�
 | **relay 故障转移**（v2.9 新增） | 连续失败达阈值才判 down；冷却期满可重试；`order()` 顺序为「当前 → 健康 → 降级 → 冷却期满 → 冷却中」；切换次数计入指标 | ✅ `npm run smoke:m10`（`m10-resilience-smoke.mjs`，**90/90 PASS**，见 A.23.4） |
 | **断线追平**（v2.9 新增） | 断线期间的本地编辑在重连后**主动追平**（不等 anti-entropy 兜底）；`catchUpRuns` 递增、`pending_local_edits` 归零 | ✅ `npm run smoke:m10`（同脚本追平组，见 A.23.4） |
 | **僵尸连接清理**（v2.9 新增） | 静默超时**且**探测失败才清理；**探测成功不清理**（`peerProbesRescued` 递增）；**只断连接、不动数据**（远端写入仍在文档里） | ✅ `npm run smoke:m10`（同脚本僵尸组，见 A.23.4） |
-| **协议版本协商**（v2.9 新增） | 同版本协商出 `1.0.0`；**无共同版本 → 拒绝对端数据**；`handshake-failed` / `malformed-versions` → **放行**；**不兼容判定只能被成功协商解除** | ✅ `npm run smoke:m11`（`m11-ops-smoke.mjs`，**71/71 PASS**，见 A.24.1） |
+| **协议版本协商**（v2.9 新增） | 同版本协商出 `1.0.0`；**无共同版本 → 拒绝对端数据**（含「列表非空但全不可解析」）；`handshake-failed` / `malformed-versions`（对端列表为空）→ **放行**；**不兼容判定只能被成功协商解除** | ✅ `npm run smoke:m11`（`m11-ops-smoke.mjs`，**71/71 PASS**，见 A.24.1） |
 | **Prometheus 导出**（v2.9 新增） | counter 一律 `_total`；**同名指标 HELP/TYPE 只声明一次**；label 值正确转义；`provider_status` one-hot；真实节点导出可解析 | ✅ `npm run smoke:m11`（同脚本导出组，见 A.24.2） |
 | **CI 门禁**（v2.9 新增） | 干净环境（`npm ci` → build）下 10 个烟测**串行**全绿 | ✅ `.github/workflows/ci.yml`（Node 24.22.1，串行跑 m1/m7/m8/m9/m10/m11/m5f/m5g-*） |
+| **多语言文案**（v2.10 新增） | zh-CN / en-US 两表**键集合一致**（英文漏键**编译即报错**）；缺键回落 zh-CN → 键名，**永不返回空串**；`{n}` 占位替换；未提供的占位**原样保留** | ✅ `npm run smoke:m12`（`m12-ops-smoke.mjs`，**235/235 PASS**，见 A.25.2） |
+| **清单签名**（v2.10 新增） | 签名可验签；**改载荷即验不过**；恒定时间比对；有密钥 → 先验签（篡改与换密钥都归 `signature-mismatch`）；无密钥 → 载荷不同不误报 | ✅ `npm run smoke:m12`（同脚本清单组，见 A.25.4） |
+| **清单升级路径**（v2.10 新增） | **载荷版本仍是 1**；v2 信封解析兼容裸 v1；v1 ↔ v2 无损可逆；邀请链接 `m` 参数**仍恰好 5 键、不含签名** | ✅ `npm run smoke:m12`（同脚本清单组，见 A.25.4；M9 既有 60 条断言仍全绿，见 A.23.3） |
+| **状态历史**（v2.10 新增） | 环形缓冲**容量固定**（满了丢最老的）；覆盖率 / 阶梯区间 / 迁移次数正确；真实节点上有样本 | ✅ `npm run smoke:m12`（同脚本状态组 + 真实节点组，见 A.25.5） |
+| **拓扑时序与分裂检测**（v2.10 新增） | 差分区分 `reconnected` 与 `linkChanged`（**不重叠**）；**不可达成员 → 疑似分裂**；**房里没人不算分裂** | ✅ `npm run smoke:m12`（同脚本拓扑组，见 A.25.6） |
+| **慢节点识别**（v2.10 新增） | EWMA 逐值可断言；**样本门槛**（3 次）不到不判；**只标记不处置**（仍在协作） | ✅ `npm run smoke:m12`（同脚本慢节点组，见 A.25.7） |
+| **指标落盘 / 推送**（v2.10 新增） | 文件 sink 追加写 + **体积轮转**；HTTP sink **失败不抛**；流水线抓取抛错也被吞掉；**不进浏览器入口** | ✅ `npm run smoke:m12`（同脚本指标组，见 A.25.12） |
+| **告警规则**（v2.10 新增） | 11 条默认规则逐条触发；健康态**不误报**；文案中英各一套 | ✅ `npm run smoke:m12`（同脚告警组，见 A.25.8） |
+| **灰度流程**（v2.10 新增） | 分桶**确定性**（FNV-1a，0..99）；阶段命中；**闸门不过停在当前阶段**（不跳级） | ✅ `npm run smoke:m12`（同脚本灰度组，见 A.25.9） |
+| **兼容演练**（v2.10 新增） | 6 例版本矩阵全过；`no-common-version` → **不兼容**（含「列表非空但全不可解析」），`malformed-versions`（对端列表为空）→ **放行** | ✅ `npm run smoke:m12`（同脚本演练组，见 A.25.10） |
+| **顶栏状态条**（v2.10 新增） | 6 态 → 3 档色调映射正确；中英文案逐字断言；迷你曲线**保留最近的 N 个** | ✅ `npm run smoke:m12`（同脚本顶栏组，见 A.25.11） |
 
 ---
 
@@ -2667,9 +2997,100 @@ const hasDirect = node.getConnections().some(c => c.limits == null)
 | 项 | 内容 |
 |---|---|
 | **Node 版本** | **24.22.1**（对齐 `engines.node`；低于此版本会被引擎门槛拦下） |
-| **流程** | `npm ci` → `npm run build` → **串行**跑 `smoke:m1` / `smoke:m7` / `smoke:m8` / `smoke:m9` / `smoke:m10` / `smoke:m11` / `smoke:m5f` / `smoke:m5g-reconnect` / `smoke:m5g-catchup` / `smoke:m5g-malicious` |
+| **流程** | `npm ci` → `npm run build` → **串行**跑 `smoke:m1` / `smoke:m7` / `smoke:m8` / `smoke:m9` / `smoke:m10` / `smoke:m11` / **`smoke:m12`** / `smoke:m5f` / `smoke:m5g-reconnect` / `smoke:m5g-catchup` / `smoke:m5g-malicious` |
 | **为什么串行** | 同机并发 libp2p 脚本会互相拖慢到**秒级** → 时间敏感断言会挂 → **假失败**。这是排期口径，**不是实现缺陷** |
 | **失败怎么办** | **不得放宽阈值**、不得删断言。先判定是「产品缺陷 / 断言口径错 / 环境偶发 / 计时 flaky」四类，再分别处置（分类口径见 A.22.7） |
+
+### 14.4 故障演练 runbook（M12）
+
+M12 的演练覆盖**清单准入、房间分裂、慢节点告警、灰度闸门、指标落盘**五类
+「平时看不出来、出事才发现」的问题。
+
+> ⚠️ **前置**：同样**必须先 `npm run build`** —— `smoke:m12` 从**编译产物** import。
+
+#### 14.4.1 演练 A：清单签名不符（被篡改 / 换了密钥）
+
+| 项 | 内容 |
+|---|---|
+| **触发条件** | 房间密钥不一致，或对端清单载荷被改过 |
+| **准备** | 两个 provider 都传 `roomKey` + `manifest`（有密钥才发 v2 信封）；想复现「换密钥」，让对端用**另一把** `roomKey` |
+| **操作** | A 用密钥 K1 签名，B 用密钥 K2 签名 → 两者握手 → 观察 A 的判定 |
+| **观测点** | `metrics.manifestSignatureFailures`；`health()` 里的对端准入状态；`describeManifestRejection('signature-mismatch')` 的文案 |
+| **判定口径** | ① 拒绝码是 `signature-mismatch`（**不是**载荷不匹配的码）；② **没有密钥可比对时不得误报** —— 载荷不同应落到 `room-id-mismatch` 之类的具体码；③ 单方有签名时**默认放行**（老节点兼容），只有 `requireSignature: true` 才拒为 `signature-missing` |
+| **命令** | `npm run build && npm run smoke:m12`（清单组） |
+| **注意** | ⚠️ 签名走**外层 v2 信封**，**载荷版本仍是 1**。别把信封版本当成载荷版本 —— 老节点只认载荷 |
+
+#### 14.4.2 演练 B：房间分裂（网络分区）
+
+| 项 | 内容 |
+|---|---|
+| **触发条件** | 房内成员里有人**当前不可达**（本节点与它没有任何可用连接） |
+| **准备** | 3 节点同房；用防火墙/`netsh` 或直接停掉其中一个节点的进程，让它留在成员名单里但连不上 |
+| **操作** | 让 C 与 A/B 断开 → 观察 A 侧的分裂判定与告警 |
+| **观测点** | `provider.roomSplit()`（`split` / `isolated` / `reachable` / `total`）；`metrics.roomSplitDetected`；`evaluateAlerts()` 里的 `room-split` 告警；`provider.topologySamples()` 的时间序列 |
+| **判定口径** | ① `split === true` 且 `isolated` 列出不可达成员；② **房里一个人都没有时 `split` 必须是 false**（那是「大家都走了」，不是「被切开」）；③ ⚠️ **只观测不断连** —— 分裂判定**不改变任何连接状态** |
+| **命令** | `npm run smoke:m12`（拓扑组 + 真实节点组） |
+| **注意** | 判定口径是「**房内成员不可达**」，不是「连接数变少」—— relay/bootstrap 的连接数变化与房间分裂无关 |
+
+#### 14.4.3 演练 C：慢节点与告警
+
+| 项 | 内容 |
+|---|---|
+| **触发条件** | 某个对端**能通信但很慢**（RTT 高），或近期错误上报激增 |
+| **准备** | `slowPeerThresholdMs`（默认 1500）与 `slowPeerMinSamples`（默认 3）；告警上下文 `AlertContext` 由调用方组装 |
+| **操作** | 人为把某个对端的 RTT 拉高（或注入错误上报）→ 观察慢节点判定与告警列表 |
+| **观测点** | `health().slowPeers`（`count` / `ewmaRttMs`）；`metrics.slowPeersDetected`；`evaluateAlerts(ctx)` 返回的告警 id 与级别 |
+| **判定口径** | ① **样本数不到 3 次不判慢**（一次抖动不算）；② 慢节点**仍在协作** —— 判定**不踢人、不降权、不断连**；③ 健康态下 `evaluateAlerts` **一条都不该报**（误报比漏报更伤） |
+| **命令** | `npm run smoke:m12`（慢节点组 + 告警组） |
+| **注意** | 慢节点与 M10 的**僵尸清理是两件事**：僵尸是「不响应」（会被断连），慢节点是「响应慢」（只标记） |
+
+#### 14.4.4 演练 D：灰度闸门与推进
+
+| 项 | 内容 |
+|---|---|
+| **触发条件** | 准备把灰度比例从 5% 提到 25% |
+| **准备** | `RolloutPlan`（阶段列表 + 分桶盐）；闸门参数 `minSampleSize`（默认 10）与 `maxErrorRate`（默认 1%） |
+| **操作** | 喂一批节点给 `rolloutProgress`，再调 `nextRolloutStage` |
+| **观测点** | `cohortBucket(peerId, salt)` 的桶号；`rolloutProgress` 的 `stageId` / `percentage` / `buckets`；`nextRolloutStage` 的 `ok` / `next` / `reason` |
+| **判定口径** | ① 闸门不过 → **`next` 必须是 null**（**停在当前阶段，绝不跳级**）；② 同一个 `peerId` + 同一个 `salt` → **桶号恒定**（确定性分桶，可复现）；③ 换盐才换人群 |
+| **命令** | `npm run smoke:m12`（灰度组） |
+| **注意** | ⚠️ 灰度进度统计的是**计划内的分桶**，不是「谁在线」。别拿在线节点数当样本量 |
+
+#### 14.4.5 演练 E：指标落盘与推送
+
+| 项 | 内容 |
+|---|---|
+| **触发条件** | 需要把 Prometheus 文本长期留档，或推给远端采集端 |
+| **准备** | `FileMetricsSink`（`path` / `maxBytes` / `maxFiles`）或 `HttpMetricsSink`（`url` / `timeoutMs`）；`createMetricsPipeline` 定时抓取 |
+| **操作** | 让流水线跑几轮，然后看落盘文件与远端返回码 |
+| **观测点** | 落盘文件大小与 `.1` / `.2` 轮转文件；`sink.error`；`pipeline.lastError` |
+| **判定口径** | ① **sink 失败绝不抛出**（监控是辅助，协同才是主线）；② 抓取函数抛错也被吞掉，错误进 `lastError`；③ 轮转是 `rename` 不是 `unlink` |
+| **命令** | `npm run smoke:m12`（指标组） |
+| **注意** | ⚠️ `metrics-store` **只从 `@libp2p-whiteboard/net` 导出，不进 `/browser` 入口**（它 `import 'node:fs'`）。浏览器端要指标请用 §10.19 的纯函数导出器 |
+
+#### 14.4.6 三个默认关闭的开关（自动重连 / 心跳 / 巡检）
+
+| 开关 | ProviderOptions | 默认 | 为什么默认关 |
+|---|---|---|---|
+| **自动重连** | `reconnectMaxAttempts` | **0（关）** | 打开会改变流量特征与延迟基线 → 既有烟测的延迟断言会失真 |
+| **心跳** | `heartbeatIntervalMs` | **0（关）** | 心跳是常驻流量，房间规模上去后是实打实的带宽成本 |
+| **巡检** | `sweepIntervalMs` | **0（关）** | 巡检会周期性拨对端，在 NAT 环境下容易把「慢」误判成「死」 |
+
+⚠️ **本轮不把它们改成默认开**：默认值是**产品行为契约**，一改就要重跑所有受影响的回归并重订基线。
+需要长跑场景时，按下面的**推荐配置预设**显式打开：
+
+```ts
+// 长跑 / 生产预设：三个开关一起开
+const prov = new Libp2pYjsProvider(node, doc, aware, {
+  topic,
+  reconnectMaxAttempts: 5,     // 最多重连 5 次
+  heartbeatIntervalMs: 30_000,  // 30s 一次心跳
+  sweepIntervalMs: 60_000,     // 60s 一次僵尸巡检
+})
+```
+
+> ⚠️ **巡检开启后**，M10 的僵尸判定口径才真正生效
+> （静默超 `peerTimeoutMs` **且**主动探测失败才清理；探测成功不清理）。
 
 ---
 
@@ -2733,8 +3154,9 @@ const hasDirect = node.getConnections().some(c => c.limits == null)
 | `tools/smoke/m9-manifest-smoke.mjs` | **M9 房间清单 / 兼容性 / 准入拒绝**（`npm run smoke:m9`）：清单编解码 roundtrip + 体积上限 1 KiB + 缺字段/坏类型/未知版本 → `null`；**逐项相等**的兼容性矩阵与六档原因码 + 中文文案；端到端不兼容对端在 **pubsub message / sync 流 / awareness 流 / `acceptStream` 四处全被拒**（**60 断言**）。⚠️ 判定以「**数据通道封死**」为准，**不断言 TCP 连接消失** |
 | `tools/smoke/m10-resilience-smoke.mjs` | **M10 relay 故障转移 / 断线追平 / 僵尸清理**（`npm run smoke:m10`）：`RelayPool` 的 healthy/degraded/down 三档、连续失败阈值、冷却重试、`order()` 尝试顺序；断线追平（`catchUpRuns` 递增、`pendingLocalEdits` 归零）；僵尸判定 = **静默超时且主动探测失败**，**探测成功不清理**（`peerProbesRescued`），**只断连接不动数据**（**90 断言**）。演练步骤见 §14.3 |
 | `tools/smoke/m11-ops-smoke.mjs` | **M11 版本协商 / Prometheus 导出**（`npm run smoke:m11`）：core 纯函数（`parseVersion` / `compareVersions` / `negotiateProtocolVersion` 取最高共同版本）+ 线格式 `{"v":["1.0.0"]}\n` 编解码；Prometheus 文本格式纯函数（counter `_total`、**同名指标 HELP/TYPE 只声明一次**、label 转义、`provider_status` one-hot）；**真实节点**同版本协商 + 无共同版本拒绝 + 握手失败放行；真实节点 Prometheus 导出（**71 断言**） |
+| `tools/smoke/m12-ops-smoke.mjs` | **M12 可观测性与运维补口**（`npm run smoke:m12`）：12 层 —— 多语言文案（`core/i18n.ts`，缺键回落链不返回空串）+ base64url（**非法输入抛错**）+ 清单签名信封（**载荷版本仍是 1**，有密钥直接验签、无密钥且载荷一致才比签名；邀请链接 `m` 参数仍恰好 5 键）+ 状态历史环形缓冲（128）+ 拓扑时序与房间分裂检测（64）+ 慢节点识别（EWMA + 样本门槛，**只标记不处置**）+ 告警规则（11 条）+ 灰度流程（FNV-1a 确定性分桶 + 双闸门）+ 向后兼容演练（6 例）+ 顶栏状态条（三档 tone）+ 指标落盘/推送（追加写 + 体积轮转，**推送失败不抛**）+ **真实节点**联动（**235 断言**） |
 
-npm scripts：`npm run smoke` / `smoke:compiled` / `smoke:sync` / `smoke:gossip` / **`smoke:m1`** / **`smoke:m1b`** / **`smoke:m1c`** / **`smoke:m2`** / **`smoke:m2p`** / **`bench:render`** / **`build:browser`** / **`smoke:m3`** / **`smoke:m4`** / **`smoke:m4b`** / **`smoke:m5`** / **`smoke:m5b`** / **`smoke:m5c`** / **`smoke:m5c-e2e`** / **`smoke:m5d`** / **`build:app`** / **`smoke:m5d-e2e`** / **`smoke:m5e-e2e`** / **`smoke:m5f`** / **`smoke:m5f-latency`** / **`smoke:m5g-reconnect`** / **`smoke:m5g-catchup`** / **`smoke:m5g-malicious`** / **`smoke:m6-fuzz`** / **`smoke:relay-bw`** / **`smoke:hub-auth`** / **`smoke:webrtc`** / **`build:release`** / **`release:verify`** / **`release:serve`** / **`smoke:release`** / **`deploy:hub`** / `probe`。
+npm scripts：`npm run smoke` / `smoke:compiled` / `smoke:sync` / `smoke:gossip` / **`smoke:m1`** / **`smoke:m1b`** / **`smoke:m1c`** / **`smoke:m2`** / **`smoke:m2p`** / **`bench:render`** / **`build:browser`** / **`smoke:m3`** / **`smoke:m4`** / **`smoke:m4b`** / **`smoke:m5`** / **`smoke:m5b`** / **`smoke:m5c`** / **`smoke:m5c-e2e`** / **`smoke:m5d`** / **`build:app`** / **`smoke:m5d-e2e`** / **`smoke:m5e-e2e`** / **`smoke:m5f`** / **`smoke:m5f-latency`** / **`smoke:m5g-reconnect`** / **`smoke:m5g-catchup`** / **`smoke:m5g-malicious`** / **`smoke:m6-fuzz`** / **`smoke:relay-bw`** / **`smoke:hub-auth`** / **`smoke:webrtc`** / **`build:release`** / **`release:verify`** / **`release:serve`** / **`smoke:release`** / **`deploy:hub`** / **`smoke:m11`** / **`smoke:m12`** / `probe`。
 | `probe-peer-id.mjs` | 校验 `@libp2p/peer-id` 导出 `peerIdFromPublicKey` 等 |
 | `probe-framing.mjs` | 校验 lib0 `readVarUint` 在字节不足时的行为与 `dec.pos` 语义 |
 
@@ -5811,7 +6233,7 @@ M10：韧性（relay 故障转移 / 断线追平 / 僵尸清理）90 条断言
   PASS  negotiate-empty-remote  (reason=malformed-versions)
   PASS  negotiate-unparsable-remote  (reason=no-common-version)
   PASS  describe-no-common  (双方没有共同支持的协议版本，无法协作（请升级其中一端）)
-  PASS  describe-malformed  (对端上报的协议版本列表无法解析，无法协作)
+  PASS  describe-malformed  (对端没有上报可用的协议版本（列表为空或无法解析），按兼容处理)
   PASS  describe-handshake-failed  (协议版本握手未完成（对方可能是不支持版本协商的老节点），按兼容处理)
 
 [2/5] 版本线格式（编码 / 解码 / 非法载荷）
@@ -5843,9 +6265,17 @@ M10：韧性（relay 故障转移 / 断线追平 / 僵尸清理）90 条断言
 
 | 原因码 | 触发条件 | 是否拒绝对端数据 | 对应文案 |
 |---|---|---|---|
-| `no-common-version` | 双方版本列表**无交集** | **是** | 双方没有共同支持的协议版本，无法协作（请升级其中一端） |
-| `malformed-versions` | 对端列表**无法解析** | 否 | 对端上报的协议版本列表无法解析，无法协作 |
+| `no-common-version` | 双方版本列表**无交集**，**或**对端列表非空但一个版本都解析不出来 | **是** | 双方没有共同支持的协议版本，无法协作（请升级其中一端） |
+| `malformed-versions` | 对端**一个版本都没报**（列表为空 / 回的不是版本列表） | 否 | 对端没有上报可用的协议版本（列表为空或无法解析），按兼容处理 |
 | `handshake-failed` | 握手**超时 / 流错误 / 老节点不认这个协议** | 否 | 协议版本握手未完成（对方可能是不支持版本协商的老节点），按兼容处理 |
+
+> **v2.10 补记**：`malformed-versions` 的**判定口径与文案**在 v2.10 澄清过一次 ——
+> 判定逻辑**一个字没改**（M11 既有断言 `negotiate-unparsable-remote` 期望
+> `no-common-version`，仍然成立），改的只是①「列表为空」与「列表非空但全不可解析」
+> 在表里的分界说明，②中文文案（「对端上报的协议版本列表无法解析，无法协作」→
+> 「对端没有上报可用的协议版本（列表为空或无法解析），按兼容处理」——
+> 原文案说「无法协作」与「这一档放行」自相矛盾）。
+> 详见 §10.18.2 与附录 A.25.14。
 
 > **「协商失败」≠「不兼容」**：后两档只上报、**不断数据**（老节点必须还能连上）。
 > 只有 `no-common-version` 才进 `rejectedPeers` + `disconnectPeer`，
@@ -5968,10 +6398,484 @@ M11：运维与发布（Prometheus 导出 / 协议版本协商）71 条断言
 - **阈值一条没动**：带宽 20,480 B/s、延迟 10 条断言、追平 2000ms、人数上限 50 均保持原值；
 - **`smoke:m5f` 之前那轮 80/100 的失败已定位为脏 dist**，干净 build 下 **100/100**。
 
+> **v2.10 补记（对上面这张 v2.9 表的诚实说明）**：**那轮回归进行中曾经并发跑过一次 `npm run build`**
+> （同一台机器、同一批 libp2p 进程同时在跑）。这**可能**影响个别计时类断言的读数
+> （尤其是 `smoke:m5f-latency`），因此**这张表里的耗时数字只能当参考**；
+> 上面 v2.10 那张表（v212 轮）**全程没有并发 build**，只有 36 条命令串行单跑。
+
 > **未在本机实跑的部分**：`.github/workflows/ci.yml` **未在 GitHub Actions 上真跑过**
 > （本仓库无远程，只在本地按 CI 的命令序列跑通了同一批）；Prometheus **采集端**（Prometheus /
 > Grafana）**未实跑**，本轮只验证了**导出文本的格式合法性**；
 > 跨版本节点的**真实互通**（1.0.0 ↔ 0.9.0）未实测 —— 不兼容分支是用**注入不兼容版本列表**模拟的。
+
+
+### A.25 M12 实测输出（可观测性与运维补口，2026-12-31）
+
+M12 的全部实现由 **一个新烟测脚本** `tools/smoke/m12-ops-smoke.mjs`（npm script `smoke:m12`）覆盖，
+共 **12 层 / 235 条断言**，**235 PASS / FAIL 0**。脚本从**编译产物**导入
+（`@libp2p-whiteboard/core` / `net` / `app`），所以**必须先 `npm run build`**。
+
+#### A.25.1 分层总览
+
+| 层 | 覆盖 | 断言数 | 结果 |
+|---|---|---|---|
+| 1 | 多语言文案（`core/i18n.ts`） | 35 | PASS |
+| 2 | base64url 编解码（`core/protocol/base64url.ts`） | 8 | PASS |
+| 3 | 清单签名信封 + v1→v2 升级路径（`core/protocol/manifest.ts`） | 51 | PASS |
+| 4 | 状态历史环形缓冲（`net/status.ts`） | 17 | PASS |
+| 5 | 拓扑时序与房间分裂检测（`net/topology.ts`） | 20 | PASS |
+| 6 | 慢节点识别（`net/slow-peers.ts`） | 14 | PASS |
+| 7 | 告警规则（`net/alerts.ts`） | 16 | PASS |
+| 8 | 灰度流程（`net/rollout.ts`） | 17 | PASS |
+| 9 | 向后兼容演练（`net/compat-drill.ts`） | 5 | PASS |
+| 10 | 顶栏状态条（`app/statusbar.ts`） | 18 | PASS |
+| 11 | 指标落盘 / 推送（`net/metrics-store.ts`） | 11 | PASS |
+| 12 | 真实节点 · 状态历史 / 拓扑采样 / 清单信封 | 23 | PASS |
+| | **合计** | **235** | **PASS 235 / FAIL 0** |
+
+#### A.25.2 多语言文案（35 断言）
+
+要点：**缺键回落链是「英文 → 中文 → 键名」，任何情况下都不返回空串**；
+`resolveLocale` 接受 `zh-CN` / `zh-Hans` / `zh` / `en-US` / `en` / 裸串 / 未知值 / `null` / 空串。
+
+```
+[1] 多语言文案（core/i18n.ts）
+  PASS  locale-default-zh  (zh-CN)
+  PASS  locale-list  (zh-CN,en-US)
+  PASS  resolve-unknown-fallback
+  PASS  translator-has-keys  (抽样 8 键)
+  PASS  zh-known-key  (已连接)
+  PASS  en-known-key  (Connected)
+  PASS  missing-not-empty-zh  (no.such.key)
+  PASS  missing-equals-key
+  PASS  placeholder-zh  (已连接 · 3 人)
+  PASS  placeholder-en  (Connected · 3)
+  PASS  placeholder-missing-param-kept
+  PASS  duration-zh-hours  (1 小时 2 分 3 秒)
+  PASS  duration-en-hours  (1h 2m 3s)
+  PASS  duration-negative-clamped  (0 秒)
+```
+
+#### A.25.3 base64url（8 断言）
+
+**非法输入必须抛错**（与既有邀请链接行为一致），不做静默容错。
+
+```
+[2] base64url（core/protocol/base64url.ts）
+  PASS  encode-empty
+  PASS  encode-roundtrip
+  PASS  decode-invalid-throws
+  PASS  decode-equals
+  PASS  timing-safe-equal
+  PASS  timing-safe-equal-differs
+  PASS  timing-safe-equal-length-differs
+  PASS  encode-url-safe-charset
+```
+
+#### A.25.4 清单签名信封与升级路径（51 断言）
+
+**关键口径**：载荷版本仍是 **1**（`ROOM_MANIFEST_VERSION = 1` 不变），
+签名装在**信封**里（`{version: 2, manifest: <v1 载荷>, signature}`）。
+邀请链接的 `m` 参数**仍然只放 5 键 v1 载荷**（不含签名、不含 roomKey）。
+
+```
+[3] 房间清单签名信封（core/protocol/manifest.ts）
+  PASS  manifest-version-still-1  (version=1)
+  PASS  envelope-shape
+  PASS  envelope-issuedAt
+  PASS  envelope-parse
+  PASS  envelope-parse-payload-equal
+  PASS  envelope-parse-bare-v1
+  PASS  envelope-parse-invalid
+  PASS  v1-payload-keys  (maxElementCount,maxPathPoints,maxPeers,roomId,version)
+  PASS  v1-payload-no-signature
+  PASS  invite-manifest-keys-unchanged  (maxElementCount,maxPathPoints,maxPeers,roomId,version)
+  PASS  invite-manifest-has-no-signature
+  PASS  upgrade-version
+  PASS  upgrade-payload-lossless
+  PASS  upgrade-verifies
+  PASS  compat-both-signed-equal
+  PASS  compat-signature-mismatch  (signature-mismatch)
+  PASS  compat-one-sided-default-allow  (compatible)
+  PASS  compat-require-signature-rejects  (signature-missing)
+  PASS  compat-room-id-mismatch  (room-id-mismatch)
+  PASS  compat-signature-checked-first  (signature-mismatch)
+  PASS  compat-same-payload-different-signature  (signature-mismatch)
+  PASS  reject-text-zh-signature-mismatch  (对方房间清单的签名校验不通过，清单可能已被篡改，已拒绝接入)
+  PASS  reject-text-en-signature-mismatch  (The peer’s room manifest failed signature verification and may have been tampered with; access refused)
+  PASS  reject-text-zh-signature-missing  (本房间要求所有成员提供清单签名，对方未提供，已拒绝接入)
+  PASS  v1-parser-rejects-v2-payload
+```
+
+> **本轮修掉的真 bug ①**：初版「双方都有信封 → 签名必须相等」是**错的口径** ——
+> 签名是对**各自载荷**算的，载荷不同必然签名不同；于是「房间 id 不同」会被误报成「对方在篡改清单」。
+> 改为：**有 roomKey → 直接验签**（篡改与换密钥都归 `signature-mismatch`）；
+> **无密钥 → 只有载荷完全一致时**才用签名不等判 `signature-mismatch`，其余交回载荷逐项核对。
+
+#### A.25.5 状态历史环形缓冲（17 断言）
+
+容量默认 **128**，超限**丢最旧**；`coverage` 给出「样本总数 / connected 样本数 / connected 占比」。
+
+```
+[4] 状态历史环形缓冲（net/status.ts）
+  PASS  history-default-capacity-const
+  PASS  history-ring-capacity  (4)
+  PASS  history-drops-oldest  (connected)
+  PASS  coverage-total  (4)
+  PASS  coverage-connected  (2)
+  PASS  coverage-ratio  (0.5)
+  PASS  history-transitions  (3)
+  PASS  segments-count  (4)
+  PASS  segments-monotonic
+  PASS  clear-empties
+```
+
+#### A.25.6 拓扑时序与房间分裂检测（20 断言）
+
+`diffTopology` 区分 **joined / left / reconnected / linkChanged** 四类变化；
+`detectRoomSplit` 的判定是「**本节点与某些房内成员没有任何可用连接**」，
+空房间**不判分裂**（`split=false`，避免刚建房就报警）。
+
+```
+[5] 拓扑时序与房间分裂检测（net/topology.ts）
+  PASS  diff-joined-b  (b)
+  PASS  diff-joined-bc  (c)
+  PASS  diff-reconnected  (b)
+  PASS  diff-reconnected-not-linkchanged
+  PASS  diff-linkchanged  (a)
+  PASS  diff-left  (b)
+  PASS  split-detected
+  PASS  split-isolated  (b)
+  PASS  split-reachable
+  PASS  split-reason-zh  (有 1 个房内成员当前不可达（本节点与它们没有任何可用连接），房间可能被网络分区切开。)
+  PASS  split-not-triggered
+  PASS  split-empty-room-not-split  (split=false)
+  PASS  split-reason-en  (1 room member(s) are currently unreachable (this node has no usable link to them); the room may be partitioned by the network.)
+```
+
+#### A.25.7 慢节点识别（14 断言）
+
+EWMA（α=0.3）+ **样本数门槛**（默认 3）+ 阈值（默认 1500ms）；**只标记不处置**。
+
+```
+[6] 慢节点识别（net/slow-peers.ts）
+  PASS  slow-ewma-constant  (800)
+  PASS  slow-not-flagged-below-threshold
+  PASS  slow-flagged-at-threshold  ({"peerId":"p2","ewmaRttMs":1000,"samples":3,"slow":true,"lastAt":42})
+  PASS  ewma-step2  (200)
+  PASS  ewma-step3  (350)
+  PASS  slow-min-samples-gate
+  PASS  slow-min-samples-reached
+  PASS  slow-unknown-peer
+  PASS  slow-forget
+  PASS  slow-snapshot
+```
+
+#### A.25.8 告警规则（16 断言）
+
+默认 **11 条**规则；健康时**不产生任何告警**；文案走 i18n（zh-CN / en-US）。
+
+```
+[7] 告警规则（net/alerts.ts）
+  PASS  alert-rules-count  (11)
+  PASS  alert-healthy-quiet
+  PASS  alert-offline-zh  (节点已离线)
+  PASS  alert-failed
+  PASS  alert-reconnecting
+  PASS  alert-error-burst
+  PASS  alert-peer-limit
+  PASS  alert-slow-peers
+  PASS  alert-stale-peers
+  PASS  alert-version-incompatible
+  PASS  alert-relay-down
+  PASS  alert-room-split
+  PASS  alert-element-quota
+  PASS  alert-en-latin  (Node is offline)
+```
+
+#### A.25.9 灰度流程（17 断言）
+
+分桶用 **FNV-1a 32 位**哈希 → 0..99，**确定性**（同一 peerId 永远落同一桶）。
+闸门是**双闸门**：样本量下限 + 错误率上限，任一不满足则 `next: null`（**不推进**）。
+
+```
+[8] 灰度流程（net/rollout.ts）
+  PASS  bucket-range  (67)
+  PASS  bucket-deterministic
+  PASS  bucket-distribution-spread  (100 个桶至少命中 50 个)
+  PASS  progress-percentage
+  PASS  stage-full-covers-all
+  PASS  stage-canary-small-slice  (命中=13)
+  PASS  gate-pass  (闸门通过，可以推进到下一阶段)
+  PASS  gate-sample-too-small  (样本量不足（当前 2，要求至少 10），暂不推进)
+  PASS  gate-error-rate-too-high  (错误率过高（当前 0.5，上限 0.01），暂不推进)
+  PASS  gate-last-stage  (已经是最后一个阶段，没有下一阶段了)
+  PASS  gate-reason-en  (All gates passed; the next stage can start.)
+```
+
+#### A.25.10 向后兼容演练（5 断言）
+
+6 个用例覆盖「无共同版本 / 远端版本列表为空 / 全不可解析」等分支，
+**结论文本也走 i18n**。
+
+> ⚠️ v2.10 全量回归实测到：「全不可解析」一例在 M12 初版的期望值写成了「放行」，
+> 与 M11 既有断言（`negotiate-unparsable-remote` 期望 `no-common-version`）冲突，
+> **已改回「不兼容」**（改的是演练矩阵的期望值，判定逻辑一个字没动）。
+
+```
+[9] 向后兼容演练（net/compat-drill.ts）
+  PASS  drill-all-pass  (passed=6 failed=0)
+  PASS  drill-case-count  (6)
+  PASS  drill-has-no-common-case
+  PASS  drill-has-empty-remote-case
+  PASS  drill-cases-detail
+```
+
+#### A.25.11 顶栏状态条（18 断言）
+
+`StatusTone` 三档：`ok` / `warn` / `err`；`failed` 与 `offline` 都是 `err`，
+`connecting` / `reconnecting` / `idle` 都是 `warn`。
+
+```
+[10] 顶栏状态条（app/statusbar.ts）
+  PASS  tone-connected-ok
+  PASS  tone-offline-err
+  PASS  tone-failed-err
+  PASS  tone-reconnecting-warn
+  PASS  bar-connected-zh  (已连接 · 3 人)
+  PASS  bar-connected-en  (Connected · 3)
+  PASS  bar-reconnecting  (重连中（第 2 次）…)
+  PASS  bar-failed  (连接失败：签名对不上)
+  PASS  series-limit  (2)
+  PASS  series-keeps-latest  (reconnecting)
+  PASS  series-label-zh  (已连接)
+  PASS  series-label-en  (Connecting…)
+```
+
+#### A.25.12 指标落盘 / 推送（11 断言）
+
+`FileMetricsSink` **追加写** + 体积轮转；`HttpMetricsSink` 的失败**只记录不抛**
+（指标通道不该把业务打挂）；`MetricsPipeline` 把 scrape 文本扇出到多个 sink。
+
+```
+[11] 指标落盘 / 推送（net/metrics-store.ts）
+  PASS  file-sink-appends  ("whiteboard_test_total 1\nwhiteboard_test_total 2\n")
+  PASS  file-sink-rotates  (metrics.prom,metrics.prom.1)
+  PASS  file-sink-closed-ignores  (774 -> 774)
+  PASS  http-sink-failure-no-throw
+  PASS  http-sink-records-error  (fetch failed)
+  PASS  pipeline-flush-text  (whiteboard_scrape_total 1)
+  PASS  pipeline-sink-received  ("whiteboard_scrape_total 1\n")
+  PASS  pipeline-records-error  (boom)
+```
+
+#### A.25.13 真实节点联动（23 断言）
+
+起**两个真实 libp2p 节点**（127.0.0.x，mdns 关），验证 provider 上的
+状态历史 / 拓扑采样 / 清单信封 / health 字段 / 指标字段；
+并验证「**没有 roomKey 时仍然发 v1 裸载荷**」（不破坏 M9 既有 60 条断言）。
+
+```
+[12] 真实节点 · 状态历史 / 拓扑采样 / 清单信封
+  PASS  live-status-history-nonempty  (样本=3)
+  PASS  live-status-coverage-ratio-range
+  PASS  live-status-segments  (段=3)
+  PASS  live-topology-samples-array
+  PASS  live-room-split-reason-zh  (房内成员全部可达)
+  PASS  live-manifest-envelope-present
+  PASS  live-manifest-envelope-verifies
+  PASS  live-health-status  ({"samples":3,"transitions":2,"connectedRatio":0.6666666666666666})
+  PASS  live-health-slow-peers  ({"count":0,"ewmaRttMs":{"12D3KooWGqQzEzVoDCBU28Z57GTJ7MFuk6ThVkDmsSsnnS6e1ckV":3}})
+  PASS  live-health-timeline  ({"samples":1,"split":{"split":false,"isolated":[],"reachable":1,"total":1,"reason":"房内成员全部可达"}})
+  PASS  live-metrics-topology-samples
+  PASS  live-metrics-slow-peers
+  PASS  live-metrics-signature-failures
+  PASS  live-metrics-room-split
+  PASS  live-no-key-envelope-null
+  PASS  live-no-key-payload-is-v1  ("{\"version\":1,\"roomId\":\"room-m12-live\",\"maxPeers\":50,\"maxElementCount\":200000,\"maxPathPoints\":20000}")
+  PASS  live-no-key-payload-parses-v1
+```
+
+> **本轮修掉的真 bug ②**：i18n 漏键 —— `manifest.reject.signature-missing` 只写进了英文表，
+> 中文取文案时回落成**键名本身**（界面上会显示 `manifest.reject.signature-missing`）。
+> 已补中英文案。
+
+#### A.25.14 v2.10 全量回归（**36 条串行**，2026-12-31）
+
+**方法**：先 `npm run build`（EXIT=0），再把 **36 条 smoke / verify 命令**按顺序**串行单跑**
+（同机并发 libp2p 会互相拖慢到秒级，并会抬高 `smoke:m5f-latency` 的延迟指标造成假失败）。
+每条命令的退出码与耗时逐条记录。
+
+**结果：36 条里 35 条 exit=0、1 条失败**（`smoke:m5f`，详见下方「本轮唯一的失败项」）。
+相比 v2.9 的 35 条，新增 1 条为 `smoke:m12`。
+
+> ⚠️ **口径**：本表是 **2026-12-31 v212 轮**（`npm run build` EXIT=0 之后，36 条**串行单跑**）的实测数据，
+> **不是**「全绿」的结论。v211 轮同样是 35/36（当时失败的是 `smoke:m3` 的端口冲突），
+> 两轮**各有一条不同的失败**，详见下方两段补记。
+
+| # | 命令 | exit | 耗时 | 结果 |
+|---|---|---|---|---|
+| 1 | smoke | 0 | 8.3s | PASS（同步 / 大帧 / 增量 / awareness 共 9 项） |
+| 2 | smoke:compiled | 0 | 3.9s | PASS（编译产物 10 项） |
+| 3 | smoke:sync | 0 | 12.4s | PASS（四通道 7 项） |
+| 4 | probe | 0 | 2.8s | PASS（各包导出符号） |
+| 5 | smoke:m1 | 0 | 9.1s | PASS（断言 40 条） |
+| 6 | smoke:m1b | 0 | 23.6s | PASS（rate-limited=27、payload-too-large=1 均为预期拒收） |
+| 7 | smoke:m1c | 0 | 4.0s | PASS（断言 39 条） |
+| 8 | smoke:m2 | 0 | 1.0s | PASS（断言 30 条） |
+| 9 | smoke:m2p | 0 | 2.5s | PASS（doc build 门槛 5000ms） |
+| 10 | smoke:m3 | 0 | 11.3s | PASS 19/19 —— 本轮改用「relay 监听端口 0 + 从启动日志读回真实端口」，断言一条没动 |
+| 11 | smoke:m4 | 0 | 6.1s | PASS（断言 31 条） |
+| 12 | smoke:m4b | 0 | 8.8s | PASS（断言 22 条） |
+| 13 | smoke:m5 | 0 | 1.0s | PASS（断言 48 条） |
+| 14 | smoke:m5b | 0 | 71.4s | PASS（真 Chrome rAF 压测） |
+| 15 | smoke:m5c | 0 | 1.0s | PASS（断言 47 条） |
+| 16 | smoke:m5c-e2e | 0 | 4.7s | PASS（断言 19 条） |
+| 17 | smoke:m5d | 0 | 6.2s | PASS（断言 38 条） |
+| 18 | smoke:m5d-e2e | 0 | 12.0s | PASS（断言 36 条） |
+| 19 | smoke:m5e-e2e | 0 | 24.8s | PASS（断言 36 条） |
+| 20 | smoke:m5f | 1 | 255.6s | ❌ FAIL 18/19 —— `no-rejected-messages` 被限流桶触发（rejected=3,0,0,5,9）；**单独复跑 PASS 19/19**（rejected 全 0），属并发编辑下的偶发项，非 M12 回归 |
+| 21 | smoke:m5f-latency | 0 | 617.5s | PASS（P50/P95 延迟门槛未放宽） |
+| 22 | smoke:m5g-reconnect | 0 | 132.9s | PASS（断言 14 条） |
+| 23 | smoke:m5g-catchup | 0 | 6.8s | PASS（断言 15 条） |
+| 24 | smoke:m5g-malicious | 0 | 10.0s | PASS（断言 24 条） |
+| 25 | smoke:m6-fuzz | 0 | 9.8s | PASS（断言 46 条） |
+| 26 | smoke:relay-bw | 0 | 19.8s | PASS（稳态峰值低于 20,480 B/s 门槛） |
+| 27 | smoke:hub-auth | 0 | 23.3s | PASS（断言 5 条） |
+| 28 | smoke:webrtc | 0 | 25.4s | PASS（断言 54 条） |
+| 29 | release:verify | 0 | 1.1s | PASS |
+| 30 | smoke:release | 0 | 7.0s | PASS（断言 14 条） |
+| 31 | smoke:m7 | 0 | 11.5s | PASS（断言 30 条） |
+| 32 | smoke:m8 | 0 | 11.7s | PASS（断言 28 条） |
+| 33 | smoke:m9 | 0 | 29.1s | PASS（断言 60 条） |
+| 34 | smoke:m10 | 0 | 18.3s | PASS（断言 90 条） |
+| 35 | smoke:m11 | 0 | 26.6s | PASS（断言 71 条） |
+| 36 | smoke:m12 | 0 | 6.0s | PASS（M12 新增 235 条断言） |
+
+**与 v2.9 那轮（35 条）的差异**：
+
+- **新增 1 条**：`smoke:m12`（235 断言全绿）；
+- **总数 35 → 36**；
+- **阈值一条没动**：带宽 20,480 B/s、增量延迟 10 条断言、追平 2000ms、人数上限 50、收敛 5 轮、
+  晚加入 100 次、路径点数 2 万、元素数限额全部保持原值；
+- **失败项换了人**：v2.9 那一轮（以及 v211 轮）失败的是 `smoke:m3`；
+  v212 轮 `smoke:m3` 已经 exit=0，但 **`smoke:m5f` 栽在 `no-rejected-messages`**；
+- v2.9 那轮出现过的 flaky（`smoke:m5b` 亚毫秒计时）**本轮未复现**。
+
+> **v2.10 补记 ①（`smoke:m3` 的端口冲突已修）**：
+> v211 轮 `smoke:m3` 失败，根因是**本仓库之外**的另一个 libp2p 项目（corpus serve）占着 9101/9102，
+> 我们的浏览器节点连到了**对方的 relay**（`Payload peer id … does not match expected remote peer id …`）。
+> 第一版改法（`bind` 探测端口是否空闲 + 顺延）在 Windows 上**被骗**：
+> 对方绑的是 `127.0.0.1:P`，我们 `bind(0.0.0.0:P)` 照样成功，于是连接仍然落到对方 socket 上。
+> **最终改法**：`tools/browser/run-relay-e2e.mjs` 里的 relay / native 监听端口**一律传 0**（临时端口），
+> 再从 **relay 自己的启动日志**里解析出真实的 TCP / WS 端口再拼地址（`parseRelayPorts`）。
+> **断言一条没动**，v212 轮 `smoke:m3` exit=0（19/19）。
+> 该脚本仍是**只连本机 127.0.0.1** 的本机 e2e，**不代表跨机联调已经验证过**。
+
+
+> **v2.10 补记 ②（本轮唯一的失败项：`smoke:m5f` 的 `no-rejected-messages`）**：
+>
+> - **现象**：v212 轮 `smoke:m5f` exit=1，19 条断言里 **18 条 PASS、1 条 FAIL**；
+>   FAIL 的是 `no-rejected-messages`，5 个节点的守卫拒绝计数为 **`3,0,0,5,9`**（合计 17 条）；
+>   同轮的 `all-nodes-applied-updates` 为 `7997,8000,8000,7995,7991`（单独复跑时是 `8000×5`）。
+> - **根因**：`RoomGuard` 的令牌桶按 §9.4 的口径**按发布者计**（`capacity 50` / `refillPerSec 25`）。
+>   `smoke:m5f` 是 **5 节点 / 10,000 次随机并发编辑**，发布速率一旦超过 25 条/秒，
+>   接收侧就会把**合法消息**判成 `rate-limited` 拒收 —— 这是守卫的**设计行为**，不是丢数据
+>   （`round-*-converged` / `final-state-vectors-identical` / `late-join-state-vector-matches-room` 全 PASS，
+>   晚加入 100/100 一致，**最终状态向量逐节点全等**）。
+> - **复跑结论（单独跑，不与其它命令并发）**：`npm run smoke:m5f` → **PASS 19/19**，
+>   `no-rejected-messages` 的计数为 **`0,0,0,0,0`**，耗时 244.8s。
+>   → 结论：**这是「机器有其它负载时」的偶发项，不是 M12 引入的回归**。
+> - **口径处置**：**既没有放宽断言，也没有改限流阈值**（`50 / 25 per sec` 保持原值）。
+>   真正要根治得改守卫语义（例如「同房间成员之间的 CRDT 流量不计入限流」），那是**产品口径变更**，
+>   不在 v2.10 的范围内，**单列到这里等决策**，不在文档里偷偷改掉。
+> - **遗留**：v211 与 v212 两轮各有一条不同的失败项，说明本机回归存在**环境级脆弱点**；
+>   连续两轮全绿的复现条件（机器空闲、无其它 libp2p 进程）目前**没有做到**。
+
+> **未在本机实跑的部分**：`.github/workflows/ci.yml` **未在 GitHub Actions 上真跑过**
+> （本仓库无远程，只在本地按 CI 的命令序列跑通了同一批）；
+> 灰度流程**未在真实多版本生产环境**推进过（闸门逻辑用注入样本验证）；
+> 指标**推送端点**（Prometheus / 自建收集器）**未实跑**，本轮只验证了**导出文本的格式合法性**
+> 与「失败不抛」的容错口径。
+
+
+
+### A.26 双机跨机联调实测（零改动路线，2026-12-31）
+
+**方法**：在**两台真实机器**上各跑一个**真实 Chrome**，两个节点**之间没有直连**，
+只各自连到**同一台 relay 宿主**、经 `/p2p-circuit` 中继通信；用两台机器上的驱动脚本 + A 机进程内的
+**事件中枢**（HTTP）做**跨机事件对账**与**延迟采样**。
+
+| 角色 | 机器 | 地址 | 跑的东西 |
+|---|---|---|---|
+| A | Windows 本机 | 192.168.3.52 | relay 宿主（0.0.0.0:9001/9002）+ 页面服务（127.0.0.1:8788）+ 真 Chrome + 驱动 + 事件中枢（0.0.0.0:8790） |
+| B | mac13（macOS） | 192.168.3.9 | 页面服务（127.0.0.1:8080）+ 真 Chrome（`/Applications/Google Chrome.app`）+ 驱动 |
+
+**前置条件**：本机入站被 Windows 防火墙拦 → 用 UAC 提权建规则 `WB Relay Inbound 9002`
+（TCP 9001/9002，Profile Any）→ `netsh advfirewall firewall show rule name="WB Relay Inbound 9002"` 确认
+`Enabled: Yes / Action: Allow / Inbound: In`；随后 mac13 侧 `nc -z -G 3 -w 3 192.168.3.52 9002` 通过。
+LAN 拨号另用临时探针验证过：`DIAL_OK`，remotePeer 与 relay peerId 一致，**86ms**。
+
+**结果：A 侧 13/13、B 侧 13/13 全绿。**
+
+A 侧（`ok: true`）：
+
+| # | 断言 | 结果 |
+|---|---|---|
+| 1 | `app-page-ready` | ✅ |
+| 2 | `room-created` | ✅ 房间 `4t2mgsuxcdiow5um` |
+| 3 | `A-sees-2-members` | ✅ `members=2` |
+| 4 | `A-netstate-connected` | ✅ `netState=已连接` |
+| 5 | `latency-a2b-samples` | ✅ 样本 5/5，ms=`[27,62,107,53,96]` |
+| 6 | `latency-b2a-samples` | ✅ 样本 5/5，ms=`[100,109,115,118,102]` |
+| 7 | `A-drew-rect-by-mouse` | ✅ 真实鼠标拖拽出的矩形 |
+| 8 | `B-reported-draw` | ✅ |
+| 9 | `A-received-b1` | ✅ `b1` 已同步到 A |
+| 10 | `A-undo-removed-own-rect` | ✅ 真实 `Ctrl+Z` 撤销生效 |
+| 11 | `B-reported-undo` | ✅ |
+| 12 | `A-saw-b1-removed-by-B-undo` | ✅ `b1` 在 A 侧已被 B 撤销 |
+| 13 | `A-console-no-error` | ✅ 无 error |
+
+B 侧（`ok: true`）：`got-invite-from-A` / `B-app-ready` / `B-joined-room`（`members=1`）/
+`B-netstate-connected` / **`B-late-join-catchup`（追平 5 个元素耗时 192ms）** / `A-released-b-phase` /
+`B-saw-5-latA-elements`（5/5）/ `A-reported-draw` / `B-received-A-element` / `B-drew-b1` /
+**`B-saw-A-undo`（A 的矩形在 B 侧已消失）** / `B-undo-removed-b1` / `B-console-no-error` —— **13 条全绿**。
+
+**终态读数**（两侧 `netState` 均为「**已连接 · 2 人**」，成员栏各 2 人且互见名字）：
+
+| 侧 | `netState` | `memberCount` | `elemCount` | `undoDepth` |
+|---|---|---|---|---|
+| A | 已连接 · 2 人 | 2 | 0 | 0 |
+| B | 已连接 · 2 人 | 2 | 5 | 0 |
+
+> ⚠️ **终态元素数不作判据**：撤销/删除是**异步**同步到对端的，两侧各自撤销了自己写的元素，
+> 终态读数**不要求相等**。本轮断言不依赖它；收敛判据见 §10.10.1 的 stateVector 口径。
+
+**撤销语义专项核实（core 层探针，不靠联调反推）**：
+
+```
+本地写 local1（LOCAL_ORIGIN） + 远端 applyUpdate 写 remote1 → undo()
+→ {"before":["local1","remote1"],"depthBefore":1,"after":["remote1"],"remoteSurvived":true}
+```
+
+→ **origin 隔离成立**：本地撤销**不会**吃掉远端元素（远端更新用 `ORIGIN.GOSSIPSUB`/`SYNC`/`SNAPSHOT`，
+都不在 `Y.UndoManager` 的 `trackedOrigins={LOCAL_ORIGIN}` 里）。
+
+**本轮踩到的坑（都是驱动侧的问题，不是产品缺陷）**：
+
+| # | 现象 | 根因 | 处置 |
+|---|---|---|---|
+| 1 | 第 1 轮唯一 FAIL：顶栏状态断言 | 断言按**精确等值**判 `netState === '已连接'`，实际文案是「**已连接 · 2 人**」 | 断言改成 `startsWith('已连接')` |
+| 2 | 第 2 轮延迟样本配对失真 | 驱动的 `pushEvent(src, ev, data)` **参数顺序写反**（少传 `src`），事件无法按 `src='A'/'B'` 匹配 | 补上 `src` 参数，第 3 轮起全绿 |
+| 3 | mac13 上 `node` 找不到 | 非交互 shell 的 `PATH` 里没有 node | `export PATH="$HOME/.nvm/versions/node/v22.23.5/bin:$PATH"` |
+| 4 | 本机 Chrome 路径踩空 | 实际在 `C:\Program Files (x86)\Google\Chrome\Application\chrome.exe` | 用驱动里 `findChrome()` 的第 2 个候选，**未打补丁** |
+| 5 | 跨机时钟偏差风险 | 两机 `Date.now()` 不同源 | 延迟时间戳**统一取 A 机时钟**（事件中枢在 A 机进程内，以收包时刻为准） |
+
+**本轮没做的（明确留档）**：公网往返、≥1,000 次采样、1 万元素跨机追平、NAT 拓扑矩阵、
+多人矩阵、跨机验收脚本固化（属代码改动，待确认）、winlap 笔记本手工联调（下一步）。
+
+**回归关系**：本轮**未改动任何源码**，因此 **v2.10 全量回归 36 条的结论不受影响**（A.25.14 的
+「35 条 exit=0、1 条失败」依旧成立）；本节是**追加**的跨机验证，不是回归的一部分。
 
 
 ## 附录 B：引用来源

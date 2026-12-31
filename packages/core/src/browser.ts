@@ -25,3 +25,7 @@ export * from './spatial-index.js'
 export * from './undo.js'
 export * from './limits.js'
 export * from './validation.js'
+// M12：多语言文案与 base64url —— 纯 JS、无 Node 依赖，浏览器端直接可用。
+//   顶栏的状态文案走 i18n；邀请链接 / 清单签名走 base64url。
+export * from './i18n.js'
+export * from './protocol/base64url.js'

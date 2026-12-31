@@ -211,8 +211,33 @@ export class RelayMeter {
   private readonly startedAt = Date.now()
   private lastSampleAt = Date.now()
   private windowSec = 0
+  /** 采样间隔（毫秒）；后台定时器与最小窗口都用它 */
+  private readonly sampleIntervalMs: number
+  /**
+   * **最小采样窗口**（毫秒）。
+   *
+   * 距上次采样不足这个时长时，`sample()` **整次跳过**
+   * （不更新 `lastSampleAt`、不更新 `lastBytesIn`）。
+   *
+   * ⚠️ 为什么需要它（v2.10 全量回归实测出来的真 bug）：
+   * 采样有两个触发源 —— 后台定时器（每 `sampleIntervalMs` 一次）
+   * **和** `/stats` 监控端点每次 HTTP 请求时的 `meter.sample()`。
+   * 两个源交替触发时，速率窗口会被切成碎片（实测窗口最短只有几十毫秒），
+   * 而 gossipsub 的流量是**突发**的：一批字节在几十毫秒内穿过 relay，
+   * 于是 `delta / 极短窗口` 折算出**假尖峰**（实测 285500 B/s，
+   * 而同一时刻的真实吞吐只有 ~6 KB/s），把 DESIGN §11.2 的
+   * 「每活跃节点 < 20 KB/s」门槛冲成了假失败。
+   *
+   * 加上最小窗口后：**被接受的采样窗口恒 ≥ 一个采样间隔**，
+   * 速率 = 该窗口内的真实字节增量 / 窗口长度，突发被自然摊平，
+   * 门槛数字（20480 B/s）不需要动。
+   */
+  private readonly minWindowMs: number
 
-  constructor(private readonly sampleIntervalMs = 1000) {}
+  constructor(sampleIntervalMs = 1000, minWindowMs?: number) {
+    this.sampleIntervalMs = sampleIntervalMs
+    this.minWindowMs = minWindowMs ?? sampleIntervalMs
+  }
 
   /** 记录一条新连接（由 libp2p 的 `connection:open` 事件驱动） */
   track(conn: Connection): void {
@@ -292,10 +317,18 @@ export class RelayMeter {
     }
   }
 
-  /** 采样一次：刷新累计值并计算速率 */
+  /**
+   * 采样一次：刷新累计值并计算速率。
+   *
+   * ⚠️ **最小窗口守卫**：距上次采样不足 `minWindowMs` 时整次跳过。
+   * 这保证「被接受的采样窗口恒 ≥ 一个采样间隔」，速率不会被
+   * 碎片化的窗口放大成假尖峰（见构造函数的说明）。
+   */
   sample(): void {
     const now = Date.now()
-    const dtSec = (now - this.lastSampleAt) / 1000
+    const dtMs = now - this.lastSampleAt
+    if (dtMs < this.minWindowMs) return
+    const dtSec = dtMs / 1000
     this.windowSec = dtSec
     for (const entry of this.entries.values()) {
       // ⚠️ 逐连接求和：一个 peer 可能有多条连接（拨号 + 预留）

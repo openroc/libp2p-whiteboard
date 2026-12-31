@@ -16,6 +16,8 @@
  */
 export * from './members.js'
 export * from './editor.js'
+// M12：顶栏状态条（状态机 → 文案/色调 + 迷你曲线数据）
+export * from './statusbar.js'
 
 // 浏览器持久化（IndexedDB）—— 独立模块，**不含 node:sqlite**，
 // 所以可以被浏览器 bundle 直接引用（见 persistence-indexeddb.ts 顶部说明）。

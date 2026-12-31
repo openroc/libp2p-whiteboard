@@ -56,6 +56,11 @@ export function startStatsServer(options: StatsServerOptions): Promise<StatsServ
         return
       }
     }
+    // 这里**不产生新的采样窗口**：读快照前调一次 `sample()` 是为了让
+    // 「刚启动、后台定时器还没跑第一拍」时也能拿到首个快照；
+    // `RelayMeter` 有**最小采样窗口守卫**（见 meter.ts），
+    // 距上次采样不足一个间隔时这次调用会被整次跳过，
+    // 所以监控端点的读**不会把速率窗口切碎**（v2.10 回归实测出来的真 bug）。
     options.meter.sample()
     const body = JSON.stringify(options.meter.snapshot())
     res.writeHead(200, {

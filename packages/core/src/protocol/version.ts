@@ -27,6 +27,7 @@
  */
 
 import { SYNC_PROTOCOL, AWARE_PROTOCOL, MANIFEST_PROTOCOL } from './constants.js'
+import { createTranslator, type Locale, type MessageParams } from '../i18n.js'
 
 /** 版本协商协议（M11）：独立协议，握手快、失败要尽早暴露 */
 export const VERSION_PROTOCOL = '/whiteboard/version/1.0.0'
@@ -101,6 +102,16 @@ export function negotiateProtocolVersion(
   if (remoteClean.length === 0) {
     return { version: null, reason: 'malformed-versions', local, remote: remoteClean }
   }
+  // ⚠️ 口径（**M11 既有口径，M12 不改**）：
+  // 「远端给了非空但一个都解析不出来的版本列表」判 `no-common-version`（= 拒绝对端数据），
+  // 「远端版本列表为空」判 `malformed-versions`（= 谈崩了，放行）。
+  //
+  // 这条分界是 M11 烟测 `negotiate-unparsable-remote` 断言锁定的既有行为，
+  // 本轮（M12）曾尝试改成「全不可解析 → malformed-versions 放行」，
+  // 但那会**推翻 M11 的 71 条既有断言**，已回退。
+  // 语义上也可以解释通：对端报了版本却全都不是本实现认得的版本格式
+  //（例如 '2.0'、'v1'）→ 说明双方用的根本不是同一套版本方案 → 真不兼容；
+  // 而「列表为空」是对端**什么都没报**（协议没谈成）→ 按兼容处理。
   let best: string | null = null
   for (const lv of local) {
     if (!parseVersion(lv)) continue
@@ -116,16 +127,12 @@ export function negotiateProtocolVersion(
   return { version: best, reason: null, local, remote: remoteClean }
 }
 
-/** 不兼容原因码的中文说明（与 M9 的 `describeManifestRejection` 同一风格） */
-export function describeVersionRejection(code: VersionRejectionCode): string {
-  switch (code) {
-    case 'no-common-version':
-      return '双方没有共同支持的协议版本，无法协作（请升级其中一端）'
-    case 'malformed-versions':
-      return '对端上报的协议版本列表无法解析，无法协作'
-    case 'handshake-failed':
-      return '协议版本握手未完成（对方可能是不支持版本协商的老节点），按兼容处理'
-    default:
-      return '协议版本协商失败'
-  }
+/** 不兼容原因码的说明（M12 起支持多语言；默认中文） */
+export function describeVersionRejection(
+  code: VersionRejectionCode,
+  locale: Locale = 'zh-CN',
+  params?: MessageParams,
+): string {
+  const translator = createTranslator(locale)
+  return translator.raw(`version.reject.${code}`, params)
 }

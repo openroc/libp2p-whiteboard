@@ -58,6 +58,9 @@ jobs:
       - name: 烟测 · M11（Prometheus 导出 / 协议版本协商）
         run: npm run smoke:m11
 
+      - name: 烟测 · M12（多语言 / 清单签名 / 可观测性）
+        run: npm run smoke:m12
+
       - name: 烟测 · M5f（收敛 / 晚加入一致性）
         run: npm run smoke:m5f
 

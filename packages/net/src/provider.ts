@@ -46,10 +46,15 @@ import {
   describeVersionRejection,
   checkManifestCompatibility,
   parseRoomManifest,
+  parseRoomManifestEnvelope,
   serializeRoomManifest,
+  serializeSignedRoomManifest,
+  signRoomManifest,
   type ManifestCompatibility,
   type ManifestRejectionCode,
   type RoomManifest,
+  type SignedRoomManifest,
+  type Locale,
   type Origin,
 } from '@libp2p-whiteboard/core'
 import { RoomGuard, type GuardOptions, type GuardRejectReason } from './guard.js'
@@ -65,10 +70,20 @@ import {
   describeProviderError,
   type ConnectionState,
   type ConnectionStatus,
+  type StatusCoverage,
   type StatusListener,
+  type StatusSegment,
+  type StatusSample,
 } from './status.js'
-import { collectTopology } from './topology.js'
+import {
+  collectTopology,
+  detectRoomSplit,
+  TopologyTimeline,
+  type RoomSplitReport,
+  type TopologySample,
+} from './topology.js'
 import { ConnectionSweeper, RelayPool } from './resilience.js'
+import { SlowPeerTracker } from './slow-peers.js'
 import { VersionNegotiator } from './version.js'
 import { multiaddr } from '@multiformats/multiaddr'
 
@@ -148,6 +163,14 @@ export interface ProviderMetrics {
   versionNegotiations: number
   /** 协议版本不兼容（无共同版本）的次数（M11） */
   versionIncompatibilities: number
+  /** 当前被判定为慢节点的对端数（M12；只观测不处置） */
+  slowPeersDetected: number
+  /** 因清单签名校验失败而被拒绝的次数（M12） */
+  manifestSignatureFailures: number
+  /** 疑似房间分裂的检测次数（M12；只观测不断连） */
+  roomSplitDetected: number
+  /** 拓扑采样次数（M12） */
+  topologySamples: number
 }
 
 export interface ProviderOptions extends GuardOptions {
@@ -270,6 +293,26 @@ export interface ProviderOptions extends GuardOptions {
   protocolVersions?: readonly string[]
   /** 协议版本协商握手的超时（毫秒，M11；默认 3_000） */
   versionTimeoutMs?: number
+  /**
+   * 房间密钥（M12 · M9-a 落地）。
+   *
+   * 给了密钥 → 本节点的房间清单以**签名信封**（v2）发出，
+   * 并在核对对端清单时校验签名；
+   * 没给 → 仍按 v1 裸载荷走（M9 既有行为不变，向后兼容）。
+   */
+  roomKey?: Uint8Array
+  /**
+   * 是否**强制**要求对端清单带签名（M12；默认 false = 向后兼容放行）。
+   *
+   * 打开后：不会签名的老节点会被判为 `signature-missing` 而拒绝接入。
+   */
+  requireManifestSignature?: boolean
+  /** 面向用户的文案语言（M12；默认 zh-CN） */
+  locale?: Locale
+  /** 慢节点的往返时延阈值（毫秒，M12；默认 1500） */
+  slowPeerThresholdMs?: number
+  /** 判定慢节点所需的最少样本数（M12；默认 3） */
+  slowPeerMinSamples?: number
 }
 
 /** 一次主动同步（入房 / 重连）的结果 */
@@ -385,6 +428,29 @@ export interface ProviderHealth {
     /** 不兼容的 peerId 列表 */
     incompatiblePeers: string[]
   }
+  /** 连接状态历史（M12 · M7-a） */
+  status: {
+    /** 历史样本数（环形缓冲，默认容量 128） */
+    samples: number
+    /** 状态迁移次数 */
+    transitions: number
+    /** `connected` 样本占比（0..1） */
+    connectedRatio: number
+  }
+  /** 慢节点快照（M12 · M10-a；只观测不处置） */
+  slowPeers: {
+    /** 被判为慢节点的对端数 */
+    count: number
+    /** peerId → EWMA 往返时延（毫秒，四舍五入） */
+    ewmaRttMs: Record<string, number>
+  }
+  /** 拓扑时间序列与分裂检测（M12 · M8） */
+  timeline: {
+    /** 已记录的拓扑样本数 */
+    samples: number
+    /** 当前疑似分裂判定（只观测不断连） */
+    split: RoomSplitReport
+  }
 }
 
 type AnyStream = any
@@ -463,6 +529,10 @@ export class Libp2pYjsProvider {
     peerProbesRescued: 0,
     versionNegotiations: 0,
     versionIncompatibilities: 0,
+    slowPeersDetected: 0,
+    manifestSignatureFailures: 0,
+    roomSplitDetected: 0,
+    topologySamples: 0,
   }
 
   /** 房间守卫：鉴权 + 限流 + 体积上限 */
@@ -479,6 +549,35 @@ export class Libp2pYjsProvider {
    * - 确定性失败（鉴权/配额类致命错误）→ `failed`
    */
   readonly status = new ConnectionStatusTracker()
+
+  /**
+   * 拓扑时间序列（M12 · M8-a）。
+   *
+   * 每次成员变化都会记一条，容量固定（满了丢最老的）。
+   */
+  readonly topologyTimeline: TopologyTimeline
+  /**
+   * 慢节点跟踪器（M12 · M10-a）。
+   *
+   * ⚠️ **只观测不处置**：慢节点不踢、不降权、不影响数据流。
+   */
+  readonly slowPeers: SlowPeerTracker
+  /**
+   * 本端房间清单的签名信封（M12 · M9-a）。
+   *
+   * 有房间密钥时才有；为 null 表示「按 v1 裸载荷走」。
+   */
+  readonly manifestEnvelope: SignedRoomManifest | null
+  /** 房间密钥的副本（M12；签名的密钥） */
+  private readonly roomKeyBytes: Uint8Array | null
+  /** 是否强制要求对端清单带签名（M12；默认 false = 向后兼容放行） */
+  private readonly requireManifestSignature: boolean
+  /** 面向用户的文案语言（M12） */
+  private readonly locale: Locale
+  /** 当前被判为慢节点的对端（M12；用于计数与告警） */
+  private readonly slowPeerIds = new Set<string>()
+  /** 是否已经处于「疑似分裂」状态（M12；用于去重计数） */
+  private splitSuspected = false
 
   private readonly syncTimeoutMs: number
   private readonly antiEntropyIntervalMs: number
@@ -612,9 +711,18 @@ export class Libp2pYjsProvider {
     this.maxPeers = options.maxPeers ?? 0
     // M9：清单里的配额是**房间级契约**，优先级高于本地选项
     this.manifest = options.manifest ?? null
-    this.manifestPayload = this.manifest
-      ? new TextEncoder().encode(serializeRoomManifest(this.manifest))
-      : null
+    // M12：给了房间密钥 → 清单以**签名信封**（v2）发出；没有密钥仍按 v1 裸载荷，
+    // 这样 M9 的既有行为（不带密钥的房间）一个字节都不变。
+    this.roomKeyBytes = options.roomKey ? new Uint8Array(options.roomKey) : null
+    this.requireManifestSignature = options.requireManifestSignature ?? false
+    this.locale = options.locale ?? 'zh-CN'
+    this.manifestEnvelope =
+      this.manifest && this.roomKeyBytes ? signRoomManifest(this.manifest, this.roomKeyBytes) : null
+    this.manifestPayload = this.manifestEnvelope
+      ? new TextEncoder().encode(serializeSignedRoomManifest(this.manifestEnvelope))
+      : this.manifest
+        ? new TextEncoder().encode(serializeRoomManifest(this.manifest))
+        : null
     if (this.manifest) {
       this.maxElementCount = this.manifest.maxElementCount
       this.maxPathPoints = this.manifest.maxPathPoints
@@ -641,6 +749,14 @@ export class Libp2pYjsProvider {
       timeoutMs: options.versionTimeoutMs,
       ...(options.protocolVersions ? { supportedVersions: options.protocolVersions } : {}),
     })
+    // M12：拓扑时间序列 + 慢节点跟踪器（只观测不处置）
+    this.topologyTimeline = new TopologyTimeline()
+    this.slowPeers = new SlowPeerTracker({
+      ...(options.slowPeerThresholdMs !== undefined
+        ? { slowRttMs: options.slowPeerThresholdMs }
+        : {}),
+      ...(options.slowPeerMinSamples !== undefined ? { minSamples: options.slowPeerMinSamples } : {}),
+    })
   }
 
   /**
@@ -650,6 +766,60 @@ export class Libp2pYjsProvider {
    */
   statusSnapshot(): ConnectionStatus {
     return this.status.snapshot()
+  }
+
+  /**
+   * 状态历史样本（M12 · M7-a）。
+   *
+   * 环形缓冲（默认容量 128），按时间升序；满了丢最老的。
+   */
+  statusHistory(): StatusSample[] {
+    return this.status.history.samples()
+  }
+
+  /** 状态历史覆盖率（M12 · M7-a） */
+  statusCoverage(): StatusCoverage {
+    return this.status.history.coverage()
+  }
+
+  /** 状态历史曲线（阶梯区间；M12 · M7-a） */
+  statusSegments(): StatusSegment[] {
+    return this.status.history.segments()
+  }
+
+  /**
+   * 记录一次拓扑采样（M12 · M8-a）。
+   *
+   * 顺带做**房间分裂检测**：判定为疑似分裂时计一次数并上报
+   * （只观测，**不断连**）。
+   */
+  sampleTopology(): TopologySample {
+    const topo = collectTopology(this.node, this.topic)
+    this.metrics.topologySamples++
+    const sample = this.topologyTimeline.record(topo)
+    const split = detectRoomSplit(topo, this.locale)
+    if (split.split && !this.splitSuspected) {
+      this.splitSuspected = true
+      this.metrics.roomSplitDetected++
+      this.report('internal', 'room-split-suspected', split.reason, {})
+    } else if (!split.split && this.splitSuspected) {
+      this.splitSuspected = false
+    }
+    return sample
+  }
+
+  /** 拓扑时间序列快照（M12 · M8-a） */
+  topologySamples(): TopologySample[] {
+    return this.topologyTimeline.samples()
+  }
+
+  /**
+   * 房间分裂检测（M12 · M8-b）。
+   *
+   * ⚠️ 只观测不断连：判定为分裂不代表本节点会踢人。
+   */
+  roomSplit(): RoomSplitReport {
+    return detectRoomSplit(collectTopology(this.node, this.topic), this.locale)
   }
 
   /**
@@ -839,8 +1009,13 @@ export class Libp2pYjsProvider {
         for await (const chunk of stream) {
           reader.push(toBytes(chunk))
           for (const frame of reader.frames()) {
-            const remote = parseRoomManifest(new TextDecoder().decode(frame))
-            const verdict = this.negotiateManifest(peer, remote)
+            // M12：同时兼容裸 v1 载荷与 v2 签名信封
+            const envelope = parseRoomManifestEnvelope(new TextDecoder().decode(frame))
+            const verdict = this.negotiateManifest(
+              peer,
+              envelope?.manifest ?? null,
+              envelope?.signed ?? null,
+            )
             // 把本节点的清单回过去，让对端也能核对
             if (this.manifestPayload) {
               try {
@@ -1297,7 +1472,11 @@ export class Libp2pYjsProvider {
    * @param remote 对端清单（`null` = 对端没有清单 / 清单无法解析）
    * @returns 兼容性判定结果；不兼容时**已经**做了上报与状态迁移
    */
-  private negotiateManifest(peer: string, remote: RoomManifest | null): ManifestCompatibility {
+  private negotiateManifest(
+    peer: string,
+    remote: RoomManifest | null,
+    remoteEnvelope: SignedRoomManifest | null = null,
+  ): ManifestCompatibility {
     if (!this.manifest) {
       // 本节点没有清单：无法核对口径 → 明确拒绝（而不是「先同步着看」）
       const verdict: ManifestCompatibility = {
@@ -1311,9 +1490,17 @@ export class Libp2pYjsProvider {
       this.status.transition('failed', verdict.message)
       return verdict
     }
-    const verdict = checkManifestCompatibility(this.manifest, remote)
+    const verdict = checkManifestCompatibility(this.manifest, remote, {
+      localSignature: this.manifestEnvelope,
+      remoteSignature: remoteEnvelope,
+      requireSignature: this.requireManifestSignature,
+      ...(this.roomKeyBytes ? { roomKey: this.roomKeyBytes } : {}),
+    })
     if (!verdict.compatible) {
       this.metrics.manifestRejections++
+      if (verdict.code === 'signature-mismatch' || verdict.code === 'signature-missing') {
+        this.metrics.manifestSignatureFailures++
+      }
       this.rejectedPeers.add(peer)
       this.report('guard', 'manifest-incompatible', verdict.message, { peer })
       // 明确拒绝：状态机进入 failed，用户能直接看到「为什么没连上」
@@ -1381,11 +1568,15 @@ export class Libp2pYjsProvider {
         signal: AbortSignal.timeout(this.syncTimeoutMs),
       })
       const reader = new FrameReader()
-      const readFrame = (async (): Promise<RoomManifest | null> => {
+      // M12：同时兼容裸 v1 载荷与 v2 签名信封
+      const readFrame = (async (): Promise<{
+        manifest: RoomManifest | null
+        signed: SignedRoomManifest | null
+      } | null> => {
         for await (const chunk of stream) {
           reader.push(toBytes(chunk))
           for (const frame of reader.frames()) {
-            return parseRoomManifest(new TextDecoder().decode(frame))
+            return parseRoomManifestEnvelope(new TextDecoder().decode(frame))
           }
         }
         return null
@@ -1404,7 +1595,7 @@ export class Libp2pYjsProvider {
       } catch {
         // 忽略：关闭失败不影响结果
       }
-      const verdict = this.negotiateManifest(id, parsed)
+      const verdict = this.negotiateManifest(id, parsed?.manifest ?? null, parsed?.signed ?? null)
       if (!verdict.compatible) {
         await this.disconnectPeer(id)
         return false
@@ -1441,6 +1632,8 @@ export class Libp2pYjsProvider {
     if (!Array.isArray(subs)) return
     const peerId = detail?.peerId ? String(detail.peerId) : ''
     if (!peerId || peerId === String(this.node.peerId)) return
+    // M12：成员变化 → 记一条拓扑样本（拓扑时间序列的驱动力）
+    this.sampleTopology()
     // ⚠️ 同一个 topic 可能出现多条（一次事件里既有退订又有订阅），
     // 因此不能只看「第一条匹配」——只要**还有一条**是订阅状态，就认为对方还在房间里。
     const mine = subs.filter((s: any) => s?.topic === this.topic)
@@ -1452,6 +1645,11 @@ export class Libp2pYjsProvider {
       // **断线期间攒下的编辑就永远补不过去**。
       this.syncedPeers.delete(peerId)
       this.sweeper.forget(peerId)
+      // M12：对端离开了 → 忘掉它的慢节点判定（不留陈旧样本）
+      this.slowPeers.forget(peerId)
+      if (this.slowPeerIds.delete(peerId)) {
+        this.metrics.slowPeersDetected = Math.max(0, this.metrics.slowPeersDetected - 1)
+      }
       return
     }
     if (this.syncedPeers.has(peerId)) return
@@ -1949,6 +2147,22 @@ export class Libp2pYjsProvider {
           incompatiblePeers: [...snap.incompatiblePeers],
         }
       })(),
+      // M12：状态历史曲线 / 慢节点 / 拓扑时间序列
+      status: {
+        samples: this.status.history.size,
+        transitions: this.status.history.transitions(),
+        connectedRatio: this.status.history.connectedRatio(),
+      },
+      slowPeers: {
+        count: this.slowPeers.slowPeers().length,
+        ewmaRttMs: Object.fromEntries(
+          this.slowPeers.snapshot().map((i) => [i.peerId, Math.round(i.ewmaRttMs)]),
+        ),
+      },
+      timeline: {
+        samples: this.topologyTimeline.size,
+        split: this.roomSplit(),
+      },
     }
   }
 
@@ -2295,6 +2509,29 @@ export class Libp2pYjsProvider {
   }
 
   /**
+   * 记一次往返时延采样（M12 · M10-a）。
+   *
+   * ⚠️ 慢节点**只标记不处置**：不踢、不降权、不影响数据流。
+   * 远端写入一律不丢弃（M9/M10 的既有口径）。
+   */
+  private notePeerRtt(peerId: string, rttMs: number): void {
+    const info = this.slowPeers.record(peerId, rttMs)
+    if (info.slow && !this.slowPeerIds.has(info.peerId)) {
+      this.slowPeerIds.add(info.peerId)
+      this.metrics.slowPeersDetected++
+      this.report(
+        'internal',
+        'slow-peer-detected',
+        `对端往返时延偏高（EWMA ${Math.round(info.ewmaRttMs)}ms），已标记为慢节点（只提示，不处置）`,
+        { peer: info.peerId },
+      )
+    } else if (!info.slow && this.slowPeerIds.has(info.peerId)) {
+      this.slowPeerIds.delete(info.peerId)
+      this.metrics.slowPeersDetected = Math.max(0, this.metrics.slowPeersDetected - 1)
+    }
+  }
+
+  /**
    * 晚加入 / 重连：与 peer **双向**交换差量。
    * 完成条件有两个：收到对方 step2（拉到对方增量）且已回送自己的 step2
    * （对方才能拉到自己的增量）。收到第一个 step2 就 break 会丢掉反向数据。
@@ -2309,6 +2546,8 @@ export class Libp2pYjsProvider {
   }> {
     const stream = await this.node.dialProtocol(peerId, SYNC_PROTOCOL)
     stream.send(encodeFrame(encodeStep1(this.doc)))
+    // M12：慢节点识别的时延采样起点（发出 step1 → 收到对端首帧 ≈ 一次往返）
+    const rttStartedAt = Date.now()
 
     const reader = new FrameReader()
     const iterator = stream[Symbol.asyncIterator]() // 迭代器只建一次，否则会丢缓冲
@@ -2318,6 +2557,7 @@ export class Libp2pYjsProvider {
     let sentOurStep2 = false
     let theirStateVector: Uint8Array | null = null
     let ourDiffBytes = 0
+    let firstFrameSeen = false
     const deadline = Date.now() + timeoutMs
 
     while (!(gotTheirStep2 && sentOurStep2) && Date.now() < deadline) {
@@ -2337,6 +2577,11 @@ export class Libp2pYjsProvider {
       }
       reader.push(toBytes(chunk))
       for (const rawFrame of reader.frames()) {
+        // M12：收到对端首帧 = 一次往返完成 → 记一次时延样本（慢节点识别的输入）
+        if (!firstFrameSeen) {
+          firstFrameSeen = true
+          this.notePeerRtt(String(peerId), Date.now() - rttStartedAt)
+        }
         // bulk 分片：重组完成前先攒着
         let frame = rawFrame
         if (isBulkFrame(frame)) {

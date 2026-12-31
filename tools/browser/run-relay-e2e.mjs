@@ -27,16 +27,57 @@ const repoRoot = path.resolve(here, '..', '..')
 
 const argv = process.argv.slice(2)
 const argOf = (name, fallback) => {
+  const inline = argv.find((a) => a.startsWith(`${name}=`))
+  if (inline) return inline.slice(name.length + 1)
   const i = argv.indexOf(name)
   return i >= 0 && argv[i + 1] ? argv[i + 1] : fallback
 }
 const headless = argv.includes('--headless') || !argv.includes('--headed')
 const timeoutMs = Number(argOf('--timeout', '180')) * 1000
 
-const RELAY_TCP_PORT = Number(argOf('--relay-tcp', '9101'))
-const RELAY_WS_PORT = Number(argOf('--relay-ws', '9102'))
-const NATIVE_TCP_PORT = Number(argOf('--native-tcp', '9103'))
+/** 是否**显式**指定了某个 flag（同时兼容 `--flag value` 与 `--flag=value` 两种写法）。 */
+const hasFlag = (name) => argv.includes(name) || argv.some((a) => a.startsWith(`${name}=`))
+
+/**
+ * 端口策略：**默认全走临时端口（0）**，真实端口从 relay 启动日志里读回来。
+ *
+ * ⚠️ 为什么不用「固定端口 + 冲突就顺延」（v2.10 踩过坑）：
+ * 先前那版用 `bind(0.0.0.0:P)` 探测端口是否空闲，在本机（Windows）**被骗了** ——
+ * 另一个项目正占着 9101（它绑的是 127.0.0.1:P），我们这边 `bind(0.0.0.0:9101)`
+ * 却照样成功，于是 relay "以为"自己独占 9101，浏览器/原生节点实际连到了**别人的 relay**，
+ * 报错形态是
+ *   `Payload peer id <别人的> does not match expected remote peer id <我们的>`
+ * —— 看着像产品 bug，其实纯粹是端口冲突 + Windows 上 0.0.0.0/127.0.0.1 各自可绑。
+ *
+ * 改成「端口 0 = 由内核分配空闲端口」之后，这一类冲突**根本不会发生**：
+ * relay 自己打印出实际监听的 multiaddr，脚本按打印结果拼地址。
+ * 显式传 `--relay-tcp` / `--relay-ws` / `--native-tcp` 时照用指定端口（占用就照旧失败，
+ * 显式指定就该由使用者负责）。
+ */
+const RELAY_TCP_PORT_ARG = hasFlag('--relay-tcp') ? Number(argOf('--relay-tcp', '0')) : 0
+const RELAY_WS_PORT_ARG = hasFlag('--relay-ws') ? Number(argOf('--relay-ws', '0')) : 0
+const NATIVE_TCP_PORT_ARG = hasFlag('--native-tcp') ? Number(argOf('--native-tcp', '0')) : 0
 const TOPIC = argOf('--topic', '/wb/test/m3')
+
+/**
+ * 从 relay 打印的 multiaddr 里解析真实端口。
+ *
+ * relay 启动后逐行打印自己的监听地址，形如：
+ *   /ip4/0.0.0.0/tcp/54321/p2p/<peerId>
+ *   /ip4/0.0.0.0/tcp/54322/ws/p2p/<peerId>
+ * TCP 与 WS 是**两个独立监听**（共用一个端口会 EADDRINUSE），
+ * 所以这里按「带 /ws / 不带 /ws」分开取。
+ */
+function parseRelayPorts(addrs) {
+  const tcpLine = addrs.find((a) => a.includes('/p2p/') && !a.includes('/ws/'))
+  const wsLine = addrs.find((a) => a.includes('/p2p/') && a.includes('/ws/'))
+  const tcpPort = Number(tcpLine?.match(/\/tcp\/(\d+)/)?.[1])
+  const wsPort = Number(wsLine?.match(/\/tcp\/(\d+)/)?.[1])
+  if (!tcpPort || !wsPort) {
+    throw new Error(`无法从 relay 打印的地址里解析端口：\n${addrs.join('\n')}`)
+  }
+  return { tcpPort, wsPort }
+}
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
@@ -90,9 +131,9 @@ async function main() {
   console.log('启动 relay…')
   const relay = spawnLines('relay', process.execPath, ['packages/relay/dist/index.js'], {
     env: {
-      WB_RELAY_TCP_PORT: String(RELAY_TCP_PORT),
+      WB_RELAY_TCP_PORT: String(RELAY_TCP_PORT_ARG),
       WB_RELAY_STATS_PORT: '0',
-      WB_RELAY_WS_PORT: String(RELAY_WS_PORT),
+      WB_RELAY_WS_PORT: String(RELAY_WS_PORT_ARG),
     },
   })
   const relayAddrs = await waitFor(() => {
@@ -104,8 +145,10 @@ async function main() {
     .map((a) => a.match(/\/p2p\/([^/\s]+)/)?.[1])
     .find(Boolean)
   if (!relayPeerId) throw new Error('relay multiaddr 里没有 peerId：' + relayAddrs.join(' '))
-  const relayTcpAddr = `/ip4/127.0.0.1/tcp/${RELAY_TCP_PORT}/p2p/${relayPeerId}`
-  const relayWsAddr = `/ip4/127.0.0.1/tcp/${RELAY_WS_PORT}/ws/p2p/${relayPeerId}`
+  // 端口以 relay **实际打印**的为准（端口 0 时是内核分配的临时端口）
+  const { tcpPort: relayTcpPort, wsPort: relayWsPort } = parseRelayPorts(relayAddrs)
+  const relayTcpAddr = `/ip4/127.0.0.1/tcp/${relayTcpPort}/p2p/${relayPeerId}`
+  const relayWsAddr = `/ip4/127.0.0.1/tcp/${relayWsPort}/ws/p2p/${relayPeerId}`
   console.log(`relay peerId=${relayPeerId}`)
   console.log(`relay tcp=${relayTcpAddr}`)
   console.log(`relay ws =${relayWsAddr}`)
@@ -127,7 +170,9 @@ async function main() {
 
   const nativeNode = await createNode({
     role: 'node',
-    listen: [`/ip4/127.0.0.1/tcp/${NATIVE_TCP_PORT}`],
+    // 端口 0 = 内核分配临时端口（原生节点的直连地址不参与本次断言，
+    // 浏览器是通过 relay 的 /p2p-circuit 拨到它的）
+    listen: [`/ip4/127.0.0.1/tcp/${NATIVE_TCP_PORT_ARG}`],
   })
   await nativeNode.start()
   const nativePeerId = nativeNode.peerId.toString()

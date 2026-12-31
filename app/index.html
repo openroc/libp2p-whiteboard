@@ -82,6 +82,12 @@
       #netState.ok { color: var(--ok); }
       #netState.warn { color: var(--warn); }
       #netState.err { color: var(--err); }
+      /* M12：状态历史迷你曲线（provider 的状态历史 → 顶栏小柱子） */
+      #netHistory { display: inline-flex; align-items: flex-end; gap: 1px; height: 14px; }
+      #netHistory i { display: block; width: 3px; height: 100%; border-radius: 1px; background: var(--dim); }
+      #netHistory i.ok { background: var(--ok); }
+      #netHistory i.warn { background: var(--warn); }
+      #netHistory i.err { background: var(--err); }
       #hint {
         position: absolute; left: 10px; bottom: 10px; padding: 5px 9px;
         background: rgba(16,19,23,.86); border: 1px solid var(--line); border-radius: 6px;
@@ -107,6 +113,7 @@
       <span class="stat">元素 <b id="elemCount">0</b></span>
       <span class="stat">·</span>
       <span id="netState" class="stat warn">未连接</span>
+      <span id="netHistory" title="状态历史"></span>
       <span class="grow"></span>
       <button id="btnNew" class="primary">新建房间</button>
       <button id="btnCopy">复制邀请链接</button>
@@ -172,6 +179,7 @@
         createBrowserNode, Libp2pYjsProvider, Awareness, multiaddr,
         parseInviteLink, buildInviteLink, deriveRoomMaterial, generateRoomKey,
         readMembers, setLocalMember, applyElementPatches, openIndexedDbPersistence,
+        formatStatusBar, statusHistorySeries,
         createCamera, panCamera, zoomCameraAt, screenToWorld,
         buildScene, createEditorState, pointerDown, pointerMove, pointerUp, resizeHandles,
         WhiteboardRenderer,
@@ -438,9 +446,12 @@
           topic,
           onError: (err) => log(`[${err.category}/${err.code}] ${err.message ?? ''}`),
         })
+        // M12：状态机接到顶栏（重连 / 离线 / 失败时给出明确提示）
+        provider.onStatus((s) => applyStatus(s))
         await provider.start()
         log(`已入房 topic=${topic}`)
         setNetState('ok', '已连接')
+        renderNetHistory()
 
         // 邀请链接里的 peer 地址也试着拨一下（经 relay 的中转地址）
         for (const addr of addrs.peers ?? []) {
@@ -459,6 +470,33 @@
         el.textContent = text
       }
 
+      // ── M12：状态机 → 顶栏（文案/色调 + 状态历史迷你曲线）─────────────
+      //
+      // 文案与色调由 app 层的纯函数算（packages/app/src/statusbar.ts），
+      // 页面只负责把它画出来 —— 这样英文版只要换一张表，不用改页面。
+      function memberCount() {
+        return awareness ? readMembers(awareness).length : 0
+      }
+
+      function applyStatus(status) {
+        const view = formatStatusBar(status, memberCount())
+        setNetState(view.tone, view.text)
+        if (view.title) $('netState').title = view.title
+        renderNetHistory()
+      }
+
+      function renderNetHistory() {
+        const el = $('netHistory')
+        if (!provider) { el.innerHTML = ''; return }
+        const bars = statusHistorySeries(provider.statusHistory(), { limit: 24 })
+        el.innerHTML = bars
+          .map((b) => `<i class="${b.tone}" title="${escapeHtml(b.label)}"></i>`)
+          .join('')
+        el.title = bars.length
+          ? bars.map((b) => b.label).join(' → ')
+          : '暂无状态记录'
+      }
+
       function renderMembers() {
         if (!awareness) return
         const members = readMembers(awareness)
@@ -466,6 +504,10 @@
         $('members').innerHTML = members
           .map((m) => `<div class="m" style="background:${m.color}">${escapeHtml(m.name)}${m.isLocal ? '（我）' : ''}</div>`)
           .join('')
+        // M12：人数变化时同步顶栏的「N 人」
+        if (provider && provider.statusSnapshot().state === 'connected') {
+          applyStatus(provider.statusSnapshot())
+        }
       }
 
       function escapeHtml(s) {

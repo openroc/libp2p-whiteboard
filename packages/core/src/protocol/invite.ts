@@ -24,57 +24,11 @@ import {
   serializeRoomManifest,
   type RoomManifest,
 } from './manifest.js'
+// M12：base64url 下沉到独立模块（manifest 的签名信封也要用，避免循环依赖）
+import { base64UrlDecode, base64UrlEncode } from './base64url.js'
 
-/** base64url 字母表（RFC 4648 §5，无 padding） */
-const BASE64URL_ALPHABET =
-  'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'
-
-/**
- * base64url 编码（无 padding）。
- *
- * 不用 `btoa`：btoa 只接受 latin1 字符串，任意二进制需要先转换，
- * 反而更啰嗦；这里直接按位拼装。
- */
-export function base64UrlEncode(bytes: Uint8Array): string {
-  let out = ''
-  for (let i = 0; i < bytes.length; i += 3) {
-    const b0 = bytes[i]!
-    const b1 = i + 1 < bytes.length ? bytes[i + 1]! : undefined
-    const b2 = i + 2 < bytes.length ? bytes[i + 2]! : undefined
-    out += BASE64URL_ALPHABET[b0 >> 2]
-    out += BASE64URL_ALPHABET[((b0 & 0x03) << 4) | ((b1 ?? 0) >> 4)]
-    if (b1 === undefined) break
-    out += BASE64URL_ALPHABET[((b1 & 0x0f) << 2) | ((b2 ?? 0) >> 6)]
-    if (b2 === undefined) break
-    out += BASE64URL_ALPHABET[b2 & 0x3f]
-  }
-  return out
-}
-
-/**
- * base64url 解码（容忍缺失的 padding）。
- * @throws 输入含非法字符时抛错
- */
-export function base64UrlDecode(text: string): Uint8Array {
-  const s = text.replace(/=+$/, '')
-  const out = new Uint8Array(Math.floor((s.length * 3) / 4))
-  let o = 0
-  for (let i = 0; i < s.length; i += 4) {
-    const c0 = BASE64URL_ALPHABET.indexOf(s[i]!)
-    const c1 = BASE64URL_ALPHABET.indexOf(s[i + 1] ?? '')
-    if (c0 < 0 || c1 < 0) throw new Error('invalid base64url input')
-    out[o++] = ((c0 << 2) | (c1 >> 4)) & 0xff
-    if (i + 2 >= s.length) break
-    const c2 = BASE64URL_ALPHABET.indexOf(s[i + 2]!)
-    if (c2 < 0) throw new Error('invalid base64url input')
-    out[o++] = (((c1 & 0x0f) << 4) | (c2 >> 2)) & 0xff
-    if (i + 3 >= s.length) break
-    const c3 = BASE64URL_ALPHABET.indexOf(s[i + 3]!)
-    if (c3 < 0) throw new Error('invalid base64url input')
-    out[o++] = (((c2 & 0x03) << 6) | c3) & 0xff
-  }
-  return out.subarray(0, o)
-}
+// 公共 API 不变：从这里导入的调用方（app / net / 烟测）无需改动。
+export { base64UrlEncode, base64UrlDecode }
 
 /** 构造邀请链接所需的材料 */
 export interface InviteLinkInput {

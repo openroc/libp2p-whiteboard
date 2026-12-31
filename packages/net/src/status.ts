@@ -38,8 +38,23 @@
  * ⚠️ `failed` 与 `offline` 的区别是**是否可自愈**：
  * 瞬态故障（网络抖、relay 挂了）走 `reconnecting` → `offline`；
  * 确定性失败（被白名单拒绝、协议版本不兼容）直接 `failed`，重试没有意义。
+ *
+ * ## M12 的扩展：状态历史曲线（§10.20）
+ *
+ * 状态机此前只保留**当前**状态，用户看到的是「现在是好的 / 坏的」，
+ * 但运营真正想知道的是「**刚才那 10 分钟抖了几次**」。
+ * 于是本模块补了一份**环形缓冲**的历史：
+ *
+ * - `StatusHistory`：固定容量的样本缓冲（默认 128 条），不增长、不漏；
+ * - `StatusSegment`：把连续同状态的样本**合并成区间**，
+ *   直接就是一条「时间 → 状态」的阶梯曲线。
+ *
+ * 同时把 `transition()` 里**硬编码的 `Date.now()`** 换成构造器注入的
+ * `now`：不这么做的话，历史曲线没法在烟测里逐值断言
+ * （时间戳每次跑都不一样）。
  */
 import type { ProviderErrorCategory, ProviderErrorEvent } from './errors.js'
+import { createTranslator, type Locale, type MessageParams } from '@libp2p-whiteboard/core'
 
 /** 连接状态 */
 export type ConnectionState =
@@ -99,11 +114,27 @@ export class ConnectionStatusTracker {
   private readonly listeners = new Set<StatusListener>()
   /** 状态变化回调自身的异常不能影响状态机 */
   private readonly onListenerError?: (err: unknown) => void
+  /** 时钟（可注入，便于逐值断言） */
+  private readonly now: () => number
+  /** 状态历史环形缓冲（M12） */
+  readonly history: StatusHistory
 
-  constructor(options: { now?: () => number; onListenerError?: (err: unknown) => void } = {}) {
+  constructor(
+    options: {
+      now?: () => number
+      onListenerError?: (err: unknown) => void
+      /** 历史容量（M12；默认 128） */
+      historyCapacity?: number
+    } = {},
+  ) {
     const now = options.now ?? (() => Date.now())
+    this.now = now
     this.onListenerError = options.onListenerError
     this.current = { state: 'idle', since: now(), at: now(), attempt: 0 }
+    this.history = new StatusHistory({
+      capacity: options.historyCapacity ?? DEFAULT_STATUS_HISTORY_CAPACITY,
+      now,
+    })
   }
 
   /** 当前状态快照（深拷贝） */
@@ -125,7 +156,7 @@ export class ConnectionStatusTracker {
    * @returns 状态**确实变了**返回 true；否则 false（不通知订阅者）
    */
   transition(state: ConnectionState, detail?: string, attempt?: number): boolean {
-    const now = Date.now()
+    const now = this.now()
     const next: ConnectionStatus = {
       state,
       since: now,
@@ -137,6 +168,8 @@ export class ConnectionStatusTracker {
     const probe: ConnectionStatus = { ...next, since: this.current.since }
     if (!isMeaningfulChange(this.current, probe)) return false
     this.current = next
+    // M12：历史曲线记录「每次有意义的迁移」
+    this.history.record(state, detail, next.attempt, now)
     for (const cb of this.listeners) {
       try {
         cb({ ...next })
@@ -158,6 +191,168 @@ export class ConnectionStatusTracker {
     return () => {
       this.listeners.delete(cb)
     }
+  }
+}
+
+// =====================================================================
+// M12：状态历史曲线
+// =====================================================================
+
+/** 历史环形缓冲的默认容量 */
+export const DEFAULT_STATUS_HISTORY_CAPACITY = 128
+
+/** 一条状态样本 */
+export interface StatusSample {
+  /** 发生时刻（毫秒时间戳） */
+  at: number
+  /** 状态 */
+  state: ConnectionState
+  /** 补充说明 */
+  detail?: string
+  /** 重连尝试次数 */
+  attempt: number
+}
+
+/** 一段「持续处于某状态」的区间 */
+export interface StatusSegment {
+  /** 状态 */
+  state: ConnectionState
+  /** 补充说明 */
+  detail?: string
+  /** 区间起点（毫秒时间戳） */
+  from: number
+  /** 区间终点（毫秒时间戳；最后一段是「到当前」） */
+  to: number
+  /** 区间时长（毫秒） */
+  durationMs: number
+}
+
+/** 历史覆盖率 */
+export interface StatusCoverage {
+  /** 样本总数 */
+  total: number
+  /** 各状态的样本数 */
+  byState: Record<ConnectionState, number>
+  /** `connected` 样本占全部样本的比例（0..1；无样本时为 0） */
+  connectedRatio: number
+}
+
+/**
+ * 状态历史环形缓冲。
+ *
+ * 容量固定：满了就丢最老的。**不增长、不漏**——
+ * 状态机在高频抖动时（比如 relay 反复切换），
+ * 无界数组会变成内存泄漏。
+ */
+export class StatusHistory {
+  private readonly capacity: number
+  private readonly now: () => number
+  private readonly buffer: StatusSample[] = []
+
+  constructor(options: { capacity?: number; now?: () => number } = {}) {
+    this.capacity = Math.max(1, Math.floor(options.capacity ?? DEFAULT_STATUS_HISTORY_CAPACITY))
+    this.now = options.now ?? (() => Date.now())
+  }
+
+  /** 缓冲区容量 */
+  get size(): number {
+    return this.buffer.length
+  }
+
+  /** 压入一条样本（超出容量时丢最老的） */
+  push(sample: StatusSample): void {
+    this.buffer.push(sample)
+    while (this.buffer.length > this.capacity) this.buffer.shift()
+  }
+
+  /**
+   * 记录一次状态迁移。
+   *
+   * @param at 发生时刻（不传用注入的时钟）
+   */
+  record(
+    state: ConnectionState,
+    detail?: string,
+    attempt = 0,
+    at?: number,
+  ): StatusSample {
+    const sample: StatusSample = {
+      at: at ?? this.now(),
+      state,
+      attempt,
+      ...(detail !== undefined ? { detail } : {}),
+    }
+    this.push(sample)
+    return sample
+  }
+
+  /** 全部样本（按时间升序；深拷贝） */
+  samples(): StatusSample[] {
+    return this.buffer.map((s) => ({ ...s }))
+  }
+
+  /** 最近一条样本（没有样本时为 null） */
+  latest(): StatusSample | null {
+    const s = this.buffer[this.buffer.length - 1]
+    return s ? { ...s } : null
+  }
+
+  /**
+   * 把连续同状态的样本合并成区间（阶梯曲线）。
+   *
+   * 最后一段的终点是「现在」（注入的时钟）——
+   * 因为当前状态还在持续中。
+   */
+  segments(): StatusSegment[] {
+    const out: StatusSegment[] = []
+    const samples = this.buffer
+    for (let i = 0; i < samples.length; i++) {
+      const s = samples[i]!
+      const next = samples[i + 1]
+      const to = next ? next.at : this.now()
+      out.push({
+        state: s.state,
+        ...(s.detail !== undefined ? { detail: s.detail } : {}),
+        from: s.at,
+        to: Math.max(s.at, to),
+        durationMs: Math.max(0, to - s.at),
+      })
+    }
+    return out
+  }
+
+  /** 覆盖率统计 */
+  coverage(): StatusCoverage {
+    const byState: Record<ConnectionState, number> = {
+      idle: 0,
+      connecting: 0,
+      connected: 0,
+      reconnecting: 0,
+      offline: 0,
+      failed: 0,
+    }
+    for (const s of this.buffer) byState[s.state]++
+    const total = this.buffer.length
+    return {
+      total,
+      byState,
+      connectedRatio: total === 0 ? 0 : byState.connected / total,
+    }
+  }
+
+  /** `connected` 样本占比（0..1） */
+  connectedRatio(): number {
+    return this.coverage().connectedRatio
+  }
+
+  /** 状态迁移次数（样本数 − 1；不足两个样本时为 0） */
+  transitions(): number {
+    return Math.max(0, this.buffer.length - 1)
+  }
+
+  /** 清空 */
+  clear(): void {
+    this.buffer.length = 0
   }
 }
 
@@ -219,104 +414,73 @@ export interface ProviderErrorDescription {
  * 映射表按 `category` 为主、`code` 为辅：
  * `code` 是**可扩展**的（provider 会不断增加细分错误码），
  * 因此未知 code 必须有**兜底文案**，不能落到 `undefined`。
+ *
+ * ⚠️ M12 起文案来自 core 的 i18n 表（`zh-CN` / `en-US`），
+ * 这里只做「分类 → 键名」的映射。
  */
-export function describeProviderError(event: ProviderErrorEvent): ProviderErrorDescription {
+export function describeProviderError(
+  event: ProviderErrorEvent,
+  locale: Locale = 'zh-CN',
+  params?: MessageParams,
+): ProviderErrorDescription {
+  const translator = createTranslator(locale)
   const category = event.category as ProviderErrorCategory
+  const fatal = guardFatal(event.code)
   switch (category) {
     case 'publish':
-      return {
-        message: '广播失败，内容暂时没能发出去。',
-        hint: '内容已保存在本地，恢复连接后会自动补发。',
-        fatal: false,
-        suggestedState: 'reconnecting',
-      }
     case 'stream':
-      return {
-        message: '与对端的连接中断了。',
-        hint: '正在按退避节奏重连，已编辑的内容不会丢。',
-        fatal: false,
-        suggestedState: 'reconnecting',
-      }
     case 'sync':
-      return {
-        message: '与部分节点的同步没成功。',
-        hint: '稍后会重试；如果一直失败，多半是对方已经离开房间。',
-        fatal: false,
-        suggestedState: 'reconnecting',
-      }
     case 'awareness':
-      return {
-        message: '光标与选区没能同步给对方。',
-        hint: '不影响绘图内容本身。',
-        fatal: false,
-        suggestedState: 'reconnecting',
-      }
     case 'bulk':
-      return {
-        message: '有一批较大的数据没能完整传过去。',
-        hint: '可以稍后等兜底同步补齐，或减少一次改动的内容量。',
-        fatal: false,
-        suggestedState: 'reconnecting',
-      }
-    case 'guard':
-      return {
-        message: guardMessage(event.code),
-        hint: guardHint(event.code),
-        fatal: guardFatal(event.code),
-        suggestedState: guardFatal(event.code) ? 'failed' : 'reconnecting',
-      }
     case 'limit':
-      return {
-        message: '房间内容已经超过配额。',
-        hint: '远端内容按 CRDT 语义不会被丢弃，但本地新增会被拒绝。',
-        fatal: false,
-        suggestedState: 'reconnecting',
-      }
     case 'internal':
-    default:
+    default: {
+      const key = `error.${category}.message`
+      const message = translator.raw(key, params)
+      const hint = translator.tryRaw(`error.${category}.hint`, params)
       return {
-        message: '发生了一个内部错误。',
-        hint: '已记录到错误通道，协同本身不一定受影响。',
+        message,
+        ...(hint ? { hint } : {}),
         fatal: false,
         suggestedState: 'reconnecting',
       }
+    }
+    case 'guard': {
+      const sub = guardKey(event.code)
+      const message = translator.raw(`error.guard.${sub}.message`, params)
+      const hint = translator.tryRaw(`error.guard.${sub}.hint`, params)
+      return {
+        message,
+        ...(hint ? { hint } : {}),
+        fatal,
+        suggestedState: fatal ? 'failed' : 'reconnecting',
+      }
+    }
   }
 }
 
-/** 守卫类错误的具体文案 */
-function guardMessage(code: string): string {
+/**
+ * 守卫错误码 → i18n 子键。
+ *
+ * 三个签名类错误（缺密钥 / 缺签名 / 密钥不匹配）共用一句文案：
+ * 对用户来说都是「对方和这个房间对不上号」。
+ */
+function guardKey(code: string): string {
   switch (code) {
     case 'missing-key':
     case 'missing-signature':
     case 'key-mismatch':
-      return '有一条消息的签名与房间密钥对不上，已被拒收。'
+      return 'signature'
     case 'not-in-allowlist':
-      return '有个节点不在这个房间的成员名单里，已被拒收。'
+      return 'allowlist'
     case 'rate-limited':
-      return '发送得太快了，部分消息被限流挡下。'
+      return 'rate-limited'
     case 'payload-too-large':
-      return '有一条消息超出了体积上限，已被拒收。'
+      return 'payload-too-large'
     case 'payload-empty':
-      return '收到了一条空消息，已忽略。'
+      return 'payload-empty'
     default:
-      return '有一条消息被安全策略拒收了。'
-  }
-}
-
-/** 守卫类错误的下一步提示 */
-function guardHint(code: string): string | undefined {
-  switch (code) {
-    case 'missing-key':
-    case 'missing-signature':
-    case 'key-mismatch':
-    case 'not-in-allowlist':
-      return '请确认双方使用的是同一条邀请链接；如果你是被管理员移出房间的，那属于预期行为。'
-    case 'rate-limited':
-      return '不用做任何事，等一下就会继续同步。'
-    case 'payload-too-large':
-      return '试试把内容分几次改动，或删掉一些大块内容后再同步。'
-    default:
-      return undefined
+      return 'default'
   }
 }
 

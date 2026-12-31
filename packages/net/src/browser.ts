@@ -27,6 +27,17 @@ export { Awareness } from 'y-protocols/awareness.js'
 // 浏览器页面没有解析裸说明符的能力，这里一并转出。
 export { multiaddr } from '@multiformats/multiaddr'
 
+// 连接状态机（M7）与状态历史曲线（M12）——
+// app 层的顶栏状态条要读这些类型（`packages/app/src/statusbar.ts`）。
+export type {
+  ConnectionState,
+  ConnectionStatus,
+  StatusCoverage,
+  StatusListener,
+  StatusSample,
+  StatusSegment,
+} from './status.js'
+
 // peerIdFromString：libp2p 3.x 的 dialProtocol / dial 要的是 **PeerId 对象**，
 // 传字符串会在 getPeerAddress 里炸 "multiaddrs[0].getComponents is not a function"。
 export { peerIdFromString } from '@libp2p/peer-id'

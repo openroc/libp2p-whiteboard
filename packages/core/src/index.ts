@@ -4,6 +4,7 @@
  * 分层原则（DESIGN.md §5）：core 不依赖 net / render；net 不依赖 render；app 负责编排。
  */
 export * from './protocol/auth.js'
+export * from './protocol/base64url.js'
 export * from './protocol/bulk.js'
 export * from './protocol/constants.js'
 export * from './protocol/framing.js'
@@ -20,3 +21,4 @@ export * from './element-index.js'
 export * from './spatial-index.js'
 export * from './snapshot.js'
 export * from './undo.js'
+export * from './i18n.js'

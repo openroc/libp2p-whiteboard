@@ -2,7 +2,7 @@
 
 面向**开发者与维护者**。软件功能与使用方法见仓库根目录的 **[README.md](../README.md)**（英文）
 或 **[README.zh-CN.md](../README.zh-CN.md)**（中文）；
-技术方案正文与逐条实测输出见 **[DESIGN.md](DESIGN.md)**（v2.12）。
+技术方案正文与逐条实测输出见 **[DESIGN.md](DESIGN.md)**（v2.13）。
 
 本文汇总：**目录结构 · 构建与命令 · 里程碑与实测数字 · 回归记录 · 已知缺口 · 口径提醒**。
 
@@ -12,7 +12,19 @@
 
 **M0–M14 全部落地**（M5 六轮、M6 两轮、M7–M12 六个里程碑于 2026-12-31 一次性交付；M13 交互与渲染修复、M14 相机对齐修复于 2026-12-31 收尾）。
 
-最新提交 `4a38bdf`（v2.10 的 docs + README 回填）。**工作区包含 M13 与 M14 的全部改动（代码 + DESIGN v2.12 + README + 本文件），尚未提交**。
+最新提交 `24d94df`（feat: M13 交互与渲染修复、M14 相机对齐修复、M15 文档改版），
+**已推送到 GitHub**：https://github.com/openroc/libp2p-whiteboard （public，18 commits）。
+工作区干净（DESIGN 已升 **v2.13**，A.29 记录了 CI 首跑与 `smoke:m5f` 投放降速）。
+
+**GitHub CI 首跑（2026-12-31，run `52916983507`）**：`npm ci` + `npm run build` + 11 个烟测串行
+—— **`smoke:m1 / m7 / m8 / m9 / m10 / m11 / m12` 全绿**；**`smoke:m5f` FAIL 18/19**
+（`no-rejected-messages` = `4949×5`，`applied 3051 + rejected 4949 = 8000`，消息未丢、被限流拒收后由
+anti-entropy 补回）。根因：原投放是 `sleep(0)` 不限速，runner 82s 跑完 10,000 次编辑 → 单发布者 ~63/s，
+超过守卫按发布者的 25/s。**处置按「投放降到真实 UI 速率」**（用户拍板）：`m5f` 投放改为
+**按发布者 10/s** 绝对时钟节流（真实 UI 落盘口径 = 一次手势一次写入，上限 ≈10/s）；
+**产品守卫 `50/25` 与 `no-rejected-messages` 阈值（全 0）一条没改**。改后本机 `smoke:m5f`
+**PASS 19/19**（`rejected=0×5`、`applied=8000×5`、晚加入 100/100）、`npm run build` exit 0。
+详见 DESIGN.md 的 **v2.13 变更** 与 **A.29**。
 
 **M14 全量回归（2026-12-31，串行单跑）**：`npm run build` exit 0、`npm run build:app` 成功；新增 `smoke:m14` **14/14**、
 `smoke:m14-e2e` **9/9**（真 Chrome 159 像素级验收）；既有回归 `probe` / `smoke:compiled` /
@@ -27,7 +39,8 @@
 **性能 / 带宽门槛一律未放宽**。
 
 **（v2.9 时期）全量回归 36 条命令串行跑**（v2.9 的 35 条 + 新增 `smoke:m12` 1 条）：
-**35 条 exit=0、1 条失败**（`smoke:m5f` 的 `no-rejected-messages`，限流桶在 10,000 次并发编辑下偶发触发），
+**35 条 exit=0、1 条失败**（`smoke:m5f` 的 `no-rejected-messages`，限流桶在 10,000 次并发编辑下偶发触发；
+**已在 v2.13 定为压测构造问题并修掉脚本投放速率**，断言与守卫阈值未动），
 逐条结果见 DESIGN.md 的 **A.25.14**。
 
 ---

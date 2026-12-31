@@ -6,7 +6,7 @@
 
 > [English](README.md) | **中文**
 >
-> 技术方案、协议细节、逐条实测输出见 **[docs/DESIGN.md](docs/DESIGN.md)**（v2.12）；
+> 技术方案、协议细节、逐条实测输出见 **[docs/DESIGN.md](docs/DESIGN.md)**（v2.13）；
 > 开发、构建、验证与回归口径见 **[docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)**。
 
 ---

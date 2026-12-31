@@ -299,6 +299,27 @@ const TOTAL_EDITS = ROUNDS * EDITS_PER_ROUND
 /** 每批投放的编辑数（批间让出事件循环，让网络上的更新真正交错） */
 const BATCH_SIZE = 100
 const CONVERGE_TIMEOUT_MS = 180_000
+/**
+ * **每个发布者**每秒最多投放几次编辑（= 真实 UI 的落盘速率上限）。
+ *
+ * ⚠️ 口径来自源码实测（不是拍脑袋的数字）：
+ *   页面里**一次手势 = 一次落盘** —— 拖动/画框过程中 `pointerMove` 只改本地预览
+ *   （interaction.ts「移动：只更新本地预览，不写文档」），`pointerup` 才
+ *   `applyElementPatches`/`writeElement` 落一次盘；颜色/线宽 `input` 只改本地变量不写文档。
+ *   真实用户连点/短拖的极限 ≈ **10 次/秒**，这里就按 10/s 投放。
+ *
+ * 为什么必须限速：守卫令牌桶按**发布者**计量（DESIGN.md §9.4：capacity 50 / refillPerSec 25）。
+ * 本压测轮转 5 个节点（= 模拟 5 个并发用户），每节点 10/s ⇒ 全局 50/s、
+ * 单发布者 10/s < 25/s —— 恒不触发 `rate-limited`。
+ * 以前不节流时，快机器上单发布者能跑到 ~63/s，超过 25/s 的部分全被判
+ * `rate-limited` 拒收（GitHub CI 上实测 3051/8000 放行、4949 拒收），
+ * 测到的就是限流器而不是收敛性。
+ *
+ * 10,000 次编辑 / 50/s ≈ 200s 投放，与原本的总时长同量级。
+ */
+const PUBLISH_PER_PEER = Number(process.env.M5F_PUBLISH_PER_PEER ?? 10)
+/** 同一发布者两次写入的最小间隔（毫秒） */
+const PUBLISH_INTERVAL_MS = 1000 / PUBLISH_PER_PEER
 
 {
   const topic = '/whiteboard/v1/m5f-converge'
@@ -325,11 +346,26 @@ const CONVERGE_TIMEOUT_MS = 180_000
         `  收敛轮 ${round + 1}/${ROUNDS} 开始（每轮 ${EDITS_PER_ROUND} 次编辑 / ${batches} 批）`,
       )
 
+      /**
+       * 每个发布者的「下一次允许写入」时刻（绝对时钟）。
+       * 按**发布者**分桶计时，与守卫令牌桶的计量口径（按发布者）对齐。
+       */
+      const nextAt = new Array(NODE_COUNT).fill(0)
+
       for (let b = 0; b < batches; b++) {
         const inBatch = Math.min(BATCH_SIZE, EDITS_PER_ROUND - b * BATCH_SIZE)
         for (let k = 0; k < inBatch; k++) {
           // **轮转节点** —— 每次写落到不同节点上，避免单节点自嗨
-          const c = cluster[(round * BATCH_SIZE + b * inBatch + k) % NODE_COUNT]
+          const peerIdx = (round * BATCH_SIZE + b * inBatch + k) % NODE_COUNT
+          const c = cluster[peerIdx]
+          // 按发布者节流到真实 UI 落盘速率（10/s，见 PUBLISH_PER_PEER 注释）：
+          // 不节流时快机器上单发布者能跑到 ~60/s，超出守卫 25/s 的部分会被
+          // rate-limited 拒收（CI 实测 4949/8000），压测测到的就是限流器。
+          const waitMs = nextAt[peerIdx] - Date.now()
+          if (waitMs > 0) await sleep(waitMs)
+          // 用「现在 + 间隔」而不是「上一次 + 间隔」：某次写入被事件循环拖慢时
+          // 不把延迟滚雪球式累加到后面（宁可整体略慢于 10/s，也不突发超速）。
+          nextAt[peerIdx] = Date.now() + PUBLISH_INTERVAL_MS
           const op = pickOp(rng)
           opCount[op]++
 

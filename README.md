@@ -6,7 +6,7 @@ node) and the shared content is merged automatically by the **Yjs CRDT**, so con
 
 > **English** | [中文](README.zh-CN.md)
 >
-> Technical design, protocol details, per-assertion measured output: **[docs/DESIGN.md](docs/DESIGN.md)** (v2.12)
+> Technical design, protocol details, per-assertion measured output: **[docs/DESIGN.md](docs/DESIGN.md)** (v2.13)
 > Development, build, verification and regression conventions: **[docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)**
 
 ---

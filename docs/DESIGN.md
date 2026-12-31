@@ -1,6 +1,6 @@
 # 去中心化无限画布白板：基于 libp2p + CRDT 的可行性修正与实现方案
 
-> 文档版本：v2.12
+> 文档版本：v2.13
 > 编写日期：2026-12-28（M1 落地于 2026-12-29；M1 加固轮于 2026-12-29 收尾；真实浏览器 IndexedDB 实测于 2026-12-29 完成；M1 收尾轮于 2026-12-29 完成；M2 渲染层于 2026-12-29 落地并完成真机压测；M3 基础设施于 2026-12-30 落地并完成真 Chrome 经 relay 双向同步实测；M4 房间发现于 2026-12-30 落地，S1/S2/S4 三策略各跑通一条完整加入流程；M5 第一轮于 2026-12-30 落地，离屏缓存 / 增量渲染 / 抗锯齿 / 命中测试四项落地并完成真 Chrome 压测；M5 第二轮于 2026-12-30 落地，撤销/重做 / 在线成员栏 / 元素编辑交互三项落地并完成真 Chrome 端到端实测；M5 第三轮于 2026-12-30 落地，撤销/重做与成员栏完成**真多节点**联调：Node 侧双节点烟测 + 真 Chrome（浏览器节点 ↔ 原生节点）端到端；M5 第四轮于 2026-12-30 落地，**多浏览器并发同房**（relay + 原生节点 + 两个独立真 Chrome，三方互见与并发写收敛实测）+ **路径平滑默认开**；M5 第五轮于 2026-12-30 落地，**§11 的三项本机可测硬指标**全部压出实测值：收敛性（5 节点 / 10,000 次随机并发编辑 / 5 轮全收敛）、晚加入一致性（100/100 次 stateVector 与房内逐字相等）、增量同步延迟（10,000 次采样 × 4 对端 = 40,000 个样本）；**M5 第六轮于 2026-12-30 落地**，**§11 的另外三项本机可测硬指标**全部压出实测值：**断线重连**（离线 60s 编辑后重连，两个场景 stateVector 逐字相等、逐元素几何一致、零丢失）、**1 万元素晚加入追平**（759–911ms，门槛 2s）、**恶意输入**（超大 update / 非法坐标 / NaN 坐标 → 不崩溃、不进索引、不被渲染））**；M7–M11 五个里程碑于 2026-12-31 一次性落地**（连接状态机与退避重连 / 拓扑分类与规模配额 / 房间清单准入 / 韧性 / 运维与发布）
 > 全部依赖版本、API 形态与协议行为均在编写当天于 npm 实查 + 本地烟测验证，验证脚本见附录 A。
 > v1.1 变更：§7.4 组帧实现回填为实测通过形态（`writeUint8Array`）；§7.2 补齐 `safePublish`/超时/异常兜底；§7.2.1 补齐 `isMember`/`guardAccept`/`metrics` 定义；§14.1 修正 bootstrap 配置位置；附录 A 增补 `provider-smoke.mjs` 实测输出与**覆盖边界**。
@@ -243,6 +243,43 @@
 > - **既有断言一条没推翻**：M9 **60/60**、M11 **71/71**、M12 **235/235**、M5 **48**、M5c **47**、
 >   M13 **16/16** 全绿，M14 新增 **14** + **9** 条全绿（见 A.28）。**阈值一律未放宽**。
 >
+> **v2.13 变更（smoke:m5f 投放降到真实 UI 速率：压测构造问题，产品守卫一字未改）**：
+> - **背景**：仓库首次推上 GitHub（`github.com/openroc/libp2p-whiteboard`，public，18 commits，`24d94df`）
+>   后，CI 首跑在 `smoke:m5f` 挂掉 —— **18/19 PASS、`no-rejected-messages` FAIL**，
+>   5 节点拒绝计数 `4948,4949,4949,4949,4949`，同轮 `appliedUpdates=3051,3051,…`。
+>   **`3051 + 4949 = 8000` 恰好等于本机全绿轮的 `8000×5`** → 消息一条没丢，只是大半被判 `rate-limited` 拒收。
+> - **根因（已定量验证，非产品缺陷）**：`RoomGuard` 令牌桶按**发布者**计量（§9.4：`capacity 50` / `refillPerSec 25`）。
+>   `m5f` 原来的投放是「批间只 `await sleep(0)`」，**不设速率上限** —— 快机器上单发布者能跑到 **~63 次/秒**
+>   （本机 `sleep(0)` 下更慢，所以本机偶发全绿；GitHub runner 2 核 82 秒跑完 5 轮 → **稳定复现**）。
+>   超过 25/s 的部分被 `rate-limited` 拒收：放行率 3051/8000 = **38%**，与 25/63 ≈ 40% 吻合。
+>   **机制复现探针**（临时脚本，用完即删）：2 节点连发 500 次编辑 → 接收侧 `rate-limited: 443`，
+>   其余六类拒绝原因**全 0**（`missing-key` / `missing-signature` / `key-mismatch` / `not-in-allowlist` /
+>   `payload-empty` / `payload-too-large`）→ 证明被拒的**只有**限流，不是验签/白名单/体积。
+> - **「真实 UI 速率」的口径来源（源码实证，不是拍脑袋）**：
+>   ① 页面里**一次手势 = 一次落盘** —— 拖动/画框过程中 `pointerMove` 只改**本地预览**不写文档
+>   （`packages/render/src/interaction.ts`「移动：只更新本地预览，不写文档」），
+>   `pointerup` 才 `applyElementPatches` / `writeElement` 落一次盘（`app/index.html`）；
+>   ② 颜色 / 线宽 `input` 事件**只改本地变量**不写文档（`$('color')/$('width')` 的 input 监听）；
+>   ③ 光标 `pointermove` 写的是 **awareness**（独立令牌桶），且 `m5f` 不发 awareness。
+>   ⇒ 单用户落盘速率 = 手势完成频率，人手连点/短拖极限 ≈ **10 次/秒**。
+> - **改法（只改压测脚本 `tools/smoke/m5f-convergence-smoke.mjs`）**：投放循环改为**按发布者绝对时钟节流** ——
+>   `PUBLISH_PER_PEER` 默认 **10/s**（`M5F_PUBLISH_PER_PEER` 环境变量可覆盖），
+>   每个发布者两次写入至少间隔 `1000/10` ms；间隔基准取**「上一次 + 间隔」**的前一拍绝对时刻
+>   （写入被事件循环拖慢时不滚雪球累加延迟，宁可整体略慢于 10/s 也不突发超速）。
+>   5 节点轮转 ⇒ 单发布者 10/s **< 25/s**（守卫按发布者计，留 2.5 倍余量）、全局 50/s。
+>   10,000 次编辑 ÷ 50/s ≈ 200s 投放，与原总时长同量级。
+> - **判定为「压测构造问题」而非产品缺陷的依据（与 v2.10 补记 ② 同一处置口径，但这次改了脚本）**：
+>   被拒的是**合法消息**且 25/s 是 §9.4 设计值 → 改产品 = 改守卫语义，是产品口径变更；
+>   而压测**测的是收敛性**，投得比真人快一个数量级就测到的是限流器 → **按用户拍板「投放降到真实 UI 速率」**处置。
+>   **产品侧 `capacity 50 / refillPerSec 25` 一个字没改，`no-rejected-messages` 断言阈值（全 0）一条没放宽**。
+> - **实测（本机串行单跑，2026-12-31）**：`npm run smoke:m5f` → **PASS 19/19**，
+>   `no-rejected-messages = 0,0,0,0,0`、`all-nodes-applied-updates = 8000,8000,8000,8000,8000`、
+>   晚加入 **100/100**、`no-publish-errors = 0,0,0,0,0`；`npm run build` exit 0。
+>   之前本机不节流轮次也全绿，说明**节流让绿是必然而非碰运气**（速率恒低于门槛）。
+> - 记下一个**会重复踩的坑**：`gh run rerun` / `gh repo create` 用本会话的 fine-grained PAT **做不了**
+>   （`Resource not accessible by personal access token` —— PAT 没有 `contents:write` 以外的 actions 与 repo 创建权限）；
+>   建仓走**浏览器里用户自己的 GitHub 登录态**、推送走 **SSH**（`ssh -T git@github.com` → `Hi openroc!`）。
+
 
 ---
 
@@ -3217,7 +3254,7 @@ const hasDirect = node.getConnections().some(c => c.limits == null)
 | 项 | 内容 |
 |---|---|
 | **Node 版本** | **24.22.1**（对齐 `engines.node`；低于此版本会被引擎门槛拦下） |
-| **流程** | `npm ci` → `npm run build` → **串行**跑 `smoke:m1` / `smoke:m7` / `smoke:m8` / `smoke:m9` / `smoke:m10` / `smoke:m11` / **`smoke:m12`** / `smoke:m5f` / `smoke:m5g-reconnect` / `smoke:m5g-catchup` / `smoke:m5g-malicious` |
+| **流程** | `npm ci` → `npm run build` → **串行**跑 `smoke:m1` / `smoke:m7` / `smoke:m8` / `smoke:m9` / `smoke:m10` / `smoke:m11` / **`smoke:m12`** / `smoke:m5f` / `smoke:m5g-reconnect` / `smoke:m5g-catchup` / `smoke:m5g-malicious` ；**GitHub 首跑红在 `smoke:m5f`** → 按「投放降到真实 UI 速率」修压测脚本（产品守卫与断言阈值未动），见 v2.13 / A.29 |
 | **为什么串行** | 同机并发 libp2p 脚本会互相拖慢到**秒级** → 时间敏感断言会挂 → **假失败**。这是排期口径，**不是实现缺陷** |
 | **失败怎么办** | **不得放宽阈值**、不得删断言。先判定是「产品缺陷 / 断言口径错 / 环境偶发 / 计时 flaky」四类，再分别处置（分类口径见 A.22.7） |
 
@@ -3354,7 +3391,7 @@ const prov = new Libp2pYjsProvider(node, doc, aware, {
 | `tools/browser/m5d-multinode.html` | **M5 第三轮浏览器侧多节点页**（`serve.mjs` 的 `/m5dmulti` 路由）：从 fragment 取 `k`（房间密钥 base64url）/ `relay` / `peer` → `deriveRoomMaterial` 派生 topic → 建浏览器节点 → 先拨 relay 再经 `/p2p-circuit` 拨原生节点 → `provider.start()` → 建撤销控制器 → 广播本地成员；**只提供 `window.__WBAPI__`（snapshot / writeLocal / moveLocal / undo / redo / clearUndo / setMember）**，动作由 Node 驱动下发（两侧时序必须交错） |
 | `tools/browser/run-m5d-e2e.mjs` | **M5 第三轮真 Chrome 多节点端到端编排器**（`npm run smoke:m5d-e2e`）：起 relay（tcp 9311 / ws 9312）+ 原生节点（tcp 9313）+ 静态服务器 → 原生节点在 relay 上建立预留 → 拉真 Chrome 打开多节点页 → 按剧本交错下发 13 步动作（远端写入→看栈深度、本地写入→撤销→重做、原生编辑→撤销、补丁通道、awareness 互见）→ 汇总断言 → 有 FAIL 则退出码 1（**36 断言**） |
 | `tools/browser/run-m5e-concurrent-e2e.mjs` | **M5 第四轮真 Chrome「多浏览器并发同房」编排器**（`npm run smoke:m5e-e2e`）：起 relay（tcp 9314 / ws 9315）+ 原生节点（tcp 9316）+ 静态服务器 → 拉**两个独立 Chrome 进程**（各自独立 profile、独立 yjs 实例）用 fragment 的 `name` 参数区分 browser-a / browser-b → 13 段剧本（并发写、同元素并发写、跨浏览器 origin 隔离、双向撤销互不越界、三方成员互见、provider 指标）→ 汇总断言 → 有 FAIL 则退出码 1（**36 断言**） |
-| `tools/smoke/m5f-convergence-smoke.mjs` | **M5 第五轮 收敛性 + 晚加入一致性**（`npm run smoke:m5f`）：**5 个真实 libp2p 节点**（TCP + Noise + Yamux + GossipSub + 真实 Provider，mDNS 关闭）连成同一 mesh → ① **收敛性**：R=5 轮 × 每轮 2,000 次随机并发编辑（create/move/resize/style/delete 五条写路径随机抽取，编辑轮转落到 5 个节点上，每 100 次一批、批间让出事件循环），判定 = 5 节点 `Y.encodeStateVector` **逐字全等且连续 3 轮稳定** + **逐元素全字段几何快照**比对；② **晚加入一致性**：分 10 批、每批 10 个新节点（**只**「建节点 → 拨号 → `provider.start()`」，不手工调 `syncWith`），判定 = 新节点 stateVector 与房内逐字相等；③ 断言 `publishErrors` / `rejected` 全 0（**19 断言**）。⚠️ 拨号必须**错峰 300ms**（libp2p 入站连接按 host IP 限流，见 A.5 第 98 条） |
+| `tools/smoke/m5f-convergence-smoke.mjs` | **M5 第五轮 收敛性 + 晚加入一致性**（`npm run smoke:m5f`）：**5 个真实 libp2p 节点**（TCP + Noise + Yamux + GossipSub + 真实 Provider，mDNS 关闭）连成同一 mesh → ① **收敛性**：R=5 轮 × 每轮 2,000 次随机并发编辑（create/move/resize/style/delete 五条写路径随机抽取，编辑轮转落到 5 个节点上，每 100 次一批、批间让出事件循环，**且按发布者绝对时钟节流到 10 次/秒**（`M5F_PUBLISH_PER_PEER`，对齐真实 UI 落盘速率，见 v2.13 / A.29）），判定 = 5 节点 `Y.encodeStateVector` **逐字全等且连续 3 轮稳定** + **逐元素全字段几何快照**比对；② **晚加入一致性**：分 10 批、每批 10 个新节点（**只**「建节点 → 拨号 → `provider.start()`」，不手工调 `syncWith`），判定 = 新节点 stateVector 与房内逐字相等；③ 断言 `publishErrors` / `rejected` 全 0（**19 断言**）。⚠️ 拨号必须**错峰 300ms**（libp2p 入站连接按 host IP 限流，见 A.5 第 98 条） |
 | `tools/smoke/m5f-latency-smoke.mjs` | **M5 第五轮 增量同步延迟**（`npm run smoke:m5f-latency`）：5 节点同 mesh → 逐次**只改一个探针元素的 x**（单调递增的采样序号）→ 对端读到 x===n 才记延迟，**串行采样**（等所有对端收到第 n 次再采第 n+1 次）；量 P50/P95/P99/min/max/mean + 每次采样的**增量消息体大小** + 超时数；断言 `P50 < 100ms` / `P95 < 300ms` / **消息体 < 1KB** / `rate-limited` 拒收数 = 0（**10 断言**）。⚠️ 发布速率必须 ≤ **20 次/秒**（守卫令牌桶按发布者 25/s 匀速补充，见 A.5 第 99 条） |
 | `tools/smoke/m5g-reconnect-smoke.mjs` | **M5 第六轮 断线重连**（`npm run smoke:m5g-reconnect`）：3 个真实 libp2p 节点同房 → 场景 A **应用层重连**（`provider.stop()` → 离线 60s → `provider.start()`）+ 场景 B **网络层重连**（**先摘 keep-alive 标签再关连接** → 离线 60s → 显式重拨触发 `peer:connect`）；离线期间 C 持续编辑 12 批；断言：离线期间对端 stateVector **确实不变**、离线期间房内收敛、重连后三节点 SV **逐字相等** + 逐元素几何一致 + **零丢失** + `peerSyncs` 增量 > 0（证明走主动重同步而非 anti-entropy 兜底）（**14 断言**）。⚠️ **anti-entropy 必须关掉**，否则兜底会把「重连后靠兜底补齐」伪装成「重连成功」 |
 | `tools/smoke/m5g-catchup-smoke.mjs` | **M5 第六轮 1 万元素晚加入追平**（`npm run smoke:m5g-catchup`）：造 1 万元素文档（**全量差量 2,558,189 B = 2.44 MiB**，> 单帧 1 MiB 上限 **2.44 倍**）→ 房内节点先收敛 → **3 轮**全新节点晚加入；计时从 **`node.dial()` 之前**起算到 stateVector **逐字相等**（比 §11.2 原文的「从 dialProtocol」更保守）；断言追平 < **2000ms**、逐元素几何一致、无数据丢失、**bulk 通道确实用上**（实测 56 片 / 4 次传输）；**anti-entropy 关掉**（**15 断言**） |
@@ -7009,6 +7046,7 @@ EWMA（α=0.3）+ **样本数门槛**（默认 3）+ 阈值（默认 1500ms）�
 > - **口径处置**：**既没有放宽断言，也没有改限流阈值**（`50 / 25 per sec` 保持原值）。
 >   真正要根治得改守卫语义（例如「同房间成员之间的 CRDT 流量不计入限流」），那是**产品口径变更**，
 >   不在 v2.10 的范围内，**单列到这里等决策**，不在文档里偷偷改掉。
+>   → **决策已落（v2.13）**：用户拍板「投放降到真实 UI 速率」，`smoke:m5f` 改为按发布者 **10 次/秒** 节流，`no-rejected-messages` 阈值与产品守卫 50/25 均未动（见 v2.13 变更与 A.29）。
 > - **遗留**：v211 与 v212 两轮各有一条不同的失败项，说明本机回归存在**环境级脆弱点**；
 >   连续两轮全绿的复现条件（机器空闲、无其它 libp2p 进程）目前**没有做到**。
 
@@ -7286,6 +7324,86 @@ B 侧（`ok: true`）：`got-invite-from-A` / `B-app-ready` / `B-joined-room`（
 
 **既有断言未被推翻**：M9 的 60 条、M11 的 71 条、M12 的 235 条、M5 的 48 条、M5c 的 47 条、
 M13 的 16 条全部保持原数与全绿。**阈值一律未放宽**。
+
+### A.29 GitHub CI 首跑 + `smoke:m5f` 投放降速实测（2026-12-31）
+
+#### A.29.1 仓库与 CI 首跑
+
+- 仓库：`https://github.com/openroc/libp2p-whiteboard`（**public**、MIT、默认分支 `main`，
+  建库时已含 M0–M15 全部提交，共 **18** 个 commit，HEAD `24d94df`）。
+- 建仓/推送路径：浏览器里用户自己的 GitHub 登录态建仓（fine-grained PAT 无建仓权限）
+  → **SSH 推送**（`ssh -T git@github.com` → `Hi openroc!`）。
+- CI：`.github/workflows/ci.yml`，Node 24.22.1，`npm ci` → `npm run build` → **串行**跑 11 个烟测。
+- **首跑结论：8 绿 1 红**（`smoke:m1 / m7 / m8 / m9 / m10 / m11 / m12` PASS；
+  **`smoke:m5f` FAIL 18/19**；后续 `m5g-*` 被连带 skip）。
+
+首跑失败断言（run `52916983507`，head `24d94df`）：
+
+```text
+smoke:m5f  →  RESULT: FAIL (1/19)
+no-rejected-messages   ok=false   detail=4948,4949,4949,4949,4949
+all-nodes-applied-updates ok=true detail=3051,3051,3051,3051,3051
+no-publish-errors      ok=true    detail=0,0,0,0,0
+late-join-state-vector-matches-room ok=true detail=ok=100/100 fail=0
+```
+
+关键读数：`applied 3051 + rejected 4949 = 8000`，**恰等于本机全绿轮的 `8000×5`**
+—— 一条消息都没少，只是大半被判 `rate-limited` 拒收后由 anti-entropy 补回，
+所以收敛类断言全绿（**丢的是「直发」，不是数据**）。
+
+#### A.29.2 速率差异（为什么本机绿、CI 红）
+
+| | 本机（不节流，改前） | GitHub runner（改前） |
+|---|---|---|
+| 结果 | PASS 19/19 | FAIL 18/19 |
+| `appliedUpdates` | 8000 ×5 | 3051 ×5 |
+| `rejected` | **0** ×5 | 4949 ×5 |
+| 放行率 | 100% | **38%**（3051/8000） |
+| M5f 步骤耗时 | ~244s | **82s** |
+
+放行率 38% 与 25/s ÷ ~63/s ≈ 40% 吻合（runner 2 核、82s 跑完 5 轮 10,000 次编辑 → 单发布者 ~63 次/秒，
+守卫 `refillPerSec 25` 按发布者计）。本机慢、投得少，恰好压在门槛下 → **偶发绿**；runner 快 → **必现红**。
+
+#### A.29.3 拒绝原因机制探针（临时脚本，用完即删）
+
+2 节点、A 端连发 500 次编辑（不节流），读接收侧 `metricsSnapshot().rejected`：
+
+```json
+{
+  "publishMs": 194,
+  "publishPerSec": 2577,
+  "applied": 57,
+  "rejected": {
+    "missing-key": 0, "missing-signature": 0, "key-mismatch": 0,
+    "not-in-allowlist": 0, "rate-limited": 443,
+    "payload-empty": 0, "payload-too-large": 0
+  }
+}
+```
+
+**443/500 全部是 `rate-limited`，其余六类原因全 0** → CI 上被拒的只可能是限流。
+
+#### A.29.4 改后实测（投放 10/s，本机串行单跑）
+
+`npm run smoke:m5f`（改 `tools/smoke/m5f-convergence-smoke.mjs` 投放节流后）：
+
+```text
+no-publish-errors              ok=true  detail=0,0,0,0,0
+all-nodes-applied-updates      ok=true  detail=8000,8000,8000,8000,8000
+no-rejected-messages           ok=true  detail=0,0,0,0,0
+late-join-state-vector-matches-room ok=true detail=ok=100/100 fail=0
+RESULT: PASS (19 断言)
+```
+
+`npm run build` → **exit 0**。**19 条断言与阈值一条没动**；
+产品侧守卫参数 `capacity 50 / refillPerSec 25` **一字未改**。
+
+#### A.29.5 口径备忘
+
+- CI 门禁（§14.3.4）流程本身未改：仍是 11 个烟测串行。
+- `M5F_PUBLISH_PER_PEER` 是**压测自己的**投放速率旋钮（默认 10），不是产品配置；
+  真实 UI 落盘口径见 §10 与 v2.13 变更块（一次手势 = 一次落盘）。
+- 若要在 CI 上复跑红灯轮次：`gh run rerun` 需要 actions 写权限（PAT 无）→ 走浏览器重跑。
 
 ## 附录 B：引用来源
 

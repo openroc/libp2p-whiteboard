@@ -12,9 +12,10 @@
 
 **M0–M14 全部落地**（M5 六轮、M6 两轮、M7–M12 六个里程碑于 2026-12-31 一次性交付；M13 交互与渲染修复、M14 相机对齐修复于 2026-12-31 收尾）。
 
-最新提交 `24d94df`（feat: M13 交互与渲染修复、M14 相机对齐修复、M15 文档改版），
-**已推送到 GitHub**：https://github.com/openroc/libp2p-whiteboard （public，18 commits）。
-工作区干净（DESIGN 已升 **v2.13**，A.29 记录了 CI 首跑与 `smoke:m5f` 投放降速）。
+最新提交 **`b66704b`**（fix(smoke): m5f 投放降到真实 UI 速率，修 CI 上 rate-limited 必现），
+其前 `24d94df`（feat: M13 交互与渲染修复、M14 相机对齐修复、M15 文档改版）；
+**均已推送到 GitHub**：https://github.com/openroc/libp2p-whiteboard （public，20 commits）。
+（`b66704b` 之后 DESIGN v2.13 的 CI 复验补记与本文件更新**尚未提交**。）
 
 **GitHub CI 首跑（2026-12-31，run `52916983507`）**：`npm ci` + `npm run build` + 11 个烟测串行
 —— **`smoke:m1 / m7 / m8 / m9 / m10 / m11 / m12` 全绿**；**`smoke:m5f` FAIL 18/19**
@@ -23,7 +24,9 @@ anti-entropy 补回）。根因：原投放是 `sleep(0)` 不限速，runner 82s
 超过守卫按发布者的 25/s。**处置按「投放降到真实 UI 速率」**（用户拍板）：`m5f` 投放改为
 **按发布者 10/s** 绝对时钟节流（真实 UI 落盘口径 = 一次手势一次写入，上限 ≈10/s）；
 **产品守卫 `50/25` 与 `no-rejected-messages` 阈值（全 0）一条没改**。改后本机 `smoke:m5f`
-**PASS 19/19**（`rejected=0×5`、`applied=8000×5`、晚加入 100/100）、`npm run build` exit 0。
+**PASS 19/19**（`rejected=0×5`、`applied=8000×5`、晚加入 100/100）、`npm run build` exit 0；
+**CI 复验（run `52956909090`，head `b66704b`）conclusion=success，11 个烟测全绿**，
+runner 上 `m5f` 读数 `no-rejected-messages=0×5` / `applied=8000×5` / 晚加入 100/100。
 详见 DESIGN.md 的 **v2.13 变更** 与 **A.29**。
 
 **M14 全量回归（2026-12-31，串行单跑）**：`npm run build` exit 0、`npm run build:app` 成功；新增 `smoke:m14` **14/14**、

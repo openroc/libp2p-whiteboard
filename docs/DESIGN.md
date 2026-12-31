@@ -7395,7 +7395,14 @@ late-join-state-vector-matches-room ok=true detail=ok=100/100 fail=0
 RESULT: PASS (19 断言)
 ```
 
-`npm run build` → **exit 0**。**19 条断言与阈值一条没动**；
+`npm run build` → **exit 0**。
+
+**CI 复验（GitHub runner，run `52956909090`，head `b66704b`，conclusion=success）**：11 个烟测**全部 PASS**，其中
+`smoke:m5f` 在**比本机更快的 runner 上**也拿到干净读数 —— `no-rejected-messages = 0,0,0,0,0`、
+`all-nodes-applied-updates = 8000,8000,8000,8000,8000`、晚加入 **100/100** → **首跑的必现红已消除**
+（首跑红的读数见 A.29.1：`4949×5` 拒收 / `3051×5` 放行）。
+
+**19 条断言与阈值一条没动**；
 产品侧守卫参数 `capacity 50 / refillPerSec 25` **一字未改**。
 
 #### A.29.5 口径备忘

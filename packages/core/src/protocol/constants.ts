@@ -12,6 +12,14 @@ export const SYNC_PROTOCOL = '/whiteboard/sync/1.0.0'
 /** Awareness 流协议：光标 / 选区等瞬态数据的点对点低延迟通道 */
 export const AWARE_PROTOCOL = '/whiteboard/awareness/1.0.0'
 
+/**
+ * 房间清单交换协议（M9 落地）。
+ *
+ * 独立的协议而不是复用 sync：清单必须在**任何数据交换之前**完成核对，
+ * 不兼容的话一个字节的 CRDT 数据都不该进来。
+ */
+export const MANIFEST_PROTOCOL = '/whiteboard/manifest/1.0.0'
+
 /** GossipSub topic 前缀；实际 topic = PREFIX + 房间密钥派生串 */
 export const TOPIC_PREFIX = '/whiteboard/v1/'
 

@@ -1,0 +1,277 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>浏览器 WebRTC 路径（direct / relay-signaled）</title>
+<style>
+  body { font: 13px/1.6 ui-monospace, Consolas, monospace; margin: 16px; background: #111; color: #ddd; }
+  h1 { font-size: 15px; }
+  li { list-style: none; }
+  .ok { color: #6f6; } .fail { color: #f66; }
+  pre { white-space: pre-wrap; word-break: break-all; }
+</style>
+</head>
+<body>
+<h1>浏览器 WebRTC 路径</h1>
+<ul id="out"></ul>
+<pre id="detail"></pre>
+<script type="module">
+import {
+  createBrowserNode,
+  Libp2pYjsProvider,
+  createDoc,
+  elementsMap,
+  writeElement,
+  Awareness,
+  multiaddr,
+  base64UrlDecode,
+  deriveRoomMaterial,
+} from '/tools/browser/dist/wb-browser.js'
+
+const results = []
+const log = (name, ok, detail) => {
+  results.push({ name, ok: !!ok, detail: detail ?? '' })
+  const li = document.createElement('li')
+  li.className = ok ? 'ok' : 'fail'
+  li.textContent = `[${ok ? ' ok ' : 'FAIL'}] ${name}${detail ? '  — ' + detail : ''}`
+  document.getElementById('out').appendChild(li)
+  document.getElementById('detail').textContent = JSON.stringify({ results }, null, 2)
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+
+async function waitFor(fn, timeoutMs, intervalMs = 300) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    let v
+    try { v = await fn() } catch { v = false }
+    if (v) return v
+    await sleep(intervalMs)
+  }
+  return false
+}
+
+// ⚠️ 所有参数都放在 **fragment** 里（不是 query）：
+//    query 会随 HTTP 请求行发给静态服务器，房间密钥绝不能走这条路
+//    （与 M4 邀请链接的安全口径一致，见 tools/browser/serve.mjs 的 REQ 日志）。
+const frag = new URLSearchParams(location.hash.replace(/^#/, ''))
+const mode = frag.get('mode') || 'direct'          // direct | signaled
+const role = frag.get('role') || 'dialer'          // dialer | listener
+const relayAddr = frag.get('relay') || ''
+const target = frag.get('target') || ''
+const roomKeyB64 = frag.get('k') || ''
+const tag = frag.get('tag') || 'b1'                // 本页写入的元素前缀
+const peerElement = frag.get('peer-element') || 'from-peer'
+const peerLiveElement = frag.get('peer-live-element') || 'from-peer-live'
+
+const connInfo = { remoteAddr: '', direct: null, relayConnected: false, reserved: false }
+
+/** 从 multiaddr 字符串里取末尾的 peerId */
+function peerIdFromMa(ma) {
+  const m = ma.match(/\/p2p\/([^/\s]+)/g)
+  return m ? m[m.length - 1].replace('/p2p/', '') : ''
+}
+
+async function main() {
+  const roomKey = base64UrlDecode(roomKeyB64)
+  const material = deriveRoomMaterial(roomKey)
+  log('room-key-parsed', roomKey.length === 32, `keyBytes=${roomKey.length} topic=${material.topic}`)
+
+  // ---- 建浏览器节点 ----
+  // iceServers: [] → 只要 host candidate，不去连公网 STUN（本机自测要确定性）。
+  const node = await createBrowserNode({
+    webRTC: true,
+    webRTCDirect: mode === 'direct',
+    listenWebRTC: mode === 'signaled' && role === 'listener',
+    rtcConfiguration: { iceServers: [] },
+    allowInsecureDial: true,
+    discovery: { pubsubPeerDiscovery: false },
+  })
+  await node.start()
+  log('browser-node-started', true, `peerId=${node.peerId.toString()}`)
+
+  // ---- 连 relay（signaled 模式必须；direct 模式不需要）----
+  if (relayAddr) {
+    try {
+      const conn = await node.dial(multiaddr(relayAddr))
+      connInfo.relayConnected = true
+      log('relay-connected', true, `${relayAddr} → ${String(conn.remotePeer)}`)
+    } catch (err) {
+      log('relay-connected', false, String(err?.message ?? err))
+    }
+    // 在 relay 上建预留：没有预留，别人经 /p2p-circuit 拨不到我们，
+    // /webrtc 监听地址也就派生不出来。
+    try {
+      await node.components.transportManager.listen([multiaddr(`${relayAddr}/p2p-circuit`)])
+      connInfo.reserved = true
+      log('relay-reserved', true, `预留地址 ${relayAddr}/p2p-circuit/p2p/${node.peerId.toString()}`)
+    } catch (err) {
+      log('relay-reserved', false, String(err?.message ?? err))
+    }
+  }
+
+  // ---- 监听方：把「别人该怎么拨我」的地址交给编排器 ----
+  if (mode === 'signaled' && role === 'listener') {
+    // ⚠️ 地址格式必须与 @libp2p/webrtc 的拨号规则一致（见 private-to-private/transport.js
+    //    的注释与 multiaddr-matcher 的 WebRTC 匹配式）：
+    //      <relay>/p2p/<relayId>/p2p-circuit/webrtc/p2p/<目标 peerId>
+    //    `/webrtc` 在 `/p2p/<目标>` **之前**；写成 `/p2p/<id>/webrtc` 匹配不上。
+    //    libp2p 3.x 的电路监听地址尾部带自己的 peerId（`.../p2p-circuit/p2p/<self>`），
+    //    所以不能用 endsWith('/p2p-circuit') 过滤。
+    const selfId = node.peerId.toString()
+    const webrtcAddr = await waitFor(() => {
+      const all = node.getMultiaddrs().map((a) => a.toString())
+      const hits = all.filter((s) => s.includes(`/p2p-circuit/webrtc/p2p/${selfId}`))
+      if (hits.length === 0) return false
+      // 本机自测优先用回环地址（127.0.0.1），没有再退回其它网卡地址
+      return hits.find((s) => s.startsWith('/ip4/127.0.0.1')) ?? hits[0]
+    }, 20000, 400)
+    if (!webrtcAddr) {
+      log('webrtc-listen-addr', false, `没拿到 /p2p-circuit/webrtc 地址：${node.getMultiaddrs().map(a => a.toString()).join(' ')}`)
+    } else {
+      window.__WEBRTC_TARGET__ = webrtcAddr
+      log('webrtc-listen-addr', true, webrtcAddr)
+    }
+  }
+
+  // ---- 拨号 ----
+  if (target) {
+    try {
+      const conn = await node.dial(multiaddr(target))
+      connInfo.remoteAddr = String(conn.remoteAddr ?? '')
+      connInfo.direct = conn.direct
+      const isWebRTC = connInfo.remoteAddr.includes('webrtc')
+      log('webrtc-dialed', isWebRTC, `remoteAddr=${connInfo.remoteAddr} direct=${conn.direct}`)
+      log('connection-is-direct', conn.direct === true, `direct=${conn.direct}`)
+    } catch (err) {
+      log('webrtc-dialed', false, String(err?.message ?? err))
+    }
+  }
+
+  // ---- 进房，跑白板数据 ----
+  const doc = createDoc()
+  const awareness = new Awareness(doc)
+  awareness.setLocalStateField('user', { name: `browser-${tag}`, color: '#4af' })
+  const provider = new Libp2pYjsProvider(node, doc, awareness, { topic: material.topic })
+  await provider.start()
+  log('provider-started', true, `topic=${material.topic}`)
+  // 调试钩子：编排器在失败时用它读节点状态（地址列表、连接等）
+  window.__WB_DEBUG__ = { node, provider, doc }
+
+  // ---- 先等对端进入 topic，再写元素 ----
+  // ⚠️ 顺序很关键：GossipSub 的 topic mesh 是**订阅之后**由 heartbeat 撮合出来的
+  //    （heartbeat 1s）。在对端还没进 mesh 之前广播，publish 会以
+  //    NoPeersSubscribedToTopic 失败（publishErrors+1），数据只能靠差量同步兜底 ——
+  //    那样就测不出「广播是否真的走了 WebRTC 直连」了。
+  const pubsub = node.services.pubsub
+  const peer = await waitFor(() => {
+    const subs = pubsub.getSubscribers?.(material.topic) ?? []
+    const self = String(node.peerId)
+    return subs.find((p) => String(p) !== self) ?? false
+  }, 30000, 400)
+  log('room-peer-subscribed', !!peer, peer ? String(peer) : '超时未发现订阅者')
+  if (!peer) {
+    window.__RESULTS__ = {
+      results,
+      summary: `断言 ${results.length} 条：PASS ${results.filter((r) => r.ok).length} / FAIL ${results.filter((r) => !r.ok).length}`,
+      metrics: { browserPeerId: node.peerId.toString(), topic: material.topic, connInfo },
+    }
+    return
+  }
+
+  // 等 mesh 成形（>1 个 heartbeat）
+  await sleep(2500)
+
+  /**
+   * 写一个元素并确认**广播成功**（publishErrors 不增长）。
+   * 失败时改写同一元素（x 位移）再触发一次 update 重试。
+   */
+  async function publishElement(id, attempts = 3) {
+    const before = provider.metrics.publishErrors
+    for (let i = 0; i < attempts; i++) {
+      writeElement(doc, {
+        id,
+        type: 'rect',
+        x: 10 + i * 7, y: 20, w: 100, h: 60,
+        rotation: 0, z: 1, styleId: 's1', version: 1 + i,
+        createdAt: Date.now(), updatedAt: Date.now(),
+      })
+      await sleep(1200)
+      if (provider.metrics.publishErrors === before) {
+        return { ok: true, attempts: i + 1 }
+      }
+    }
+    return { ok: false, attempts }
+  }
+
+  const myElement = `from-${tag}`
+  const pub1 = await publishElement(myElement)
+  log('browser-element-written', pub1.ok,
+    `id=${myElement} 广播${pub1.ok ? `成功（第 ${pub1.attempts} 次尝试）` : `失败（publishErrors=${provider.metrics.publishErrors}）`}`)
+
+  // 主动差量同步（把对端在广播之前的写入拉回来）
+  let gotPeer = false
+  let syncDetail = ''
+  for (let i = 0; i < 10 && !gotPeer; i++) {
+    try {
+      const res = await provider.syncWith(peer, 15000)
+      syncDetail = `attempt=${i + 1} gotTheirStep2=${res.gotTheirStep2} sentOurStep2=${res.sentOurStep2}`
+    } catch (err) {
+      syncDetail = `attempt=${i + 1} 失败：${String(err?.message ?? err)}`
+    }
+    gotPeer = elementsMap(doc).has(peerElement)
+    if (!gotPeer) await sleep(1000)
+  }
+  log('received-peer-element', gotPeer, gotPeer ? `id=${peerElement}（差量同步）` : `超时未收到 ${syncDetail}`)
+
+  const sawPeer = await waitFor(() => {
+    for (const [id, st] of awareness.getStates()) {
+      if (id !== doc.clientID && st?.user?.name) return true
+    }
+    return false
+  }, 20000, 400)
+  log('received-peer-awareness', sawPeer, sawPeer ? '看到对端 awareness' : '超时未看到')
+
+  // ---- 实时广播回路：双方各写一个 live 元素，验证 gossipsub 通道（不经差量同步）----
+  const myLiveElement = `from-${tag}-live`
+  const pub2 = await publishElement(myLiveElement)
+  log('browser-live-element-written', pub2.ok,
+    `id=${myLiveElement} 广播${pub2.ok ? `成功（第 ${pub2.attempts} 次尝试）` : `失败`}`)
+
+  const gotPeerLive = await waitFor(() => elementsMap(doc).has(peerLiveElement), 30000, 300)
+  log('received-peer-live-element', gotPeerLive,
+    gotPeerLive ? `id=${peerLiveElement}（实时广播）` : `超时未收到 ${peerLiveElement}`)
+
+  log('browser-no-publish-errors', provider.metrics.publishErrors === 0,
+    `publishErrors=${provider.metrics.publishErrors}`)
+
+  window.__RESULTS__ = {
+    results,
+    summary: `断言 ${results.length} 条：PASS ${results.filter((r) => r.ok).length} / FAIL ${results.filter((r) => !r.ok).length}`,
+    metrics: {
+      browserPeerId: node.peerId.toString(),
+      topic: material.topic,
+      myElement,
+      myLiveElement,
+      peerElement,
+      peerLiveElement,
+      connInfo,
+      appliedUpdates: provider.metrics.appliedUpdates,
+      peerSyncs: provider.metrics.peerSyncs,
+      publishErrors: provider.metrics.publishErrors,
+      rejected: provider.metrics.rejected,
+    },
+  }
+}
+
+main().catch((err) => {
+  log('uncaught-error', false, String(err?.stack ?? err))
+  window.__RESULTS__ = {
+    results,
+    summary: `断言 ${results.length} 条：PASS ${results.filter((r) => r.ok).length} / FAIL ${results.filter((r) => !r.ok).length}`,
+    metrics: { error: String(err?.message ?? err) },
+  }
+})
+</script>
+</body>
+</html>

@@ -105,6 +105,7 @@ async function main() {
   const relay = spawnLines('relay', process.execPath, ['packages/relay/dist/index.js'], {
     env: {
       WB_RELAY_TCP_PORT: String(RELAY_TCP_PORT),
+      WB_RELAY_STATS_PORT: '0',
       WB_RELAY_WS_PORT: String(RELAY_WS_PORT),
     },
   })

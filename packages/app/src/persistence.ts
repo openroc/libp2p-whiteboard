@@ -32,6 +32,21 @@
  *     （不必等满 500 条就能立刻压缩），而不是替它兜底。
  */
 import * as Y from 'yjs'
+import {
+  DEFAULT_COMPACT_EVERY_UPDATES,
+  COMPACT_DEBOUNCE_MS,
+} from './persistence-indexeddb.js'
+
+// ⚠️ 浏览器后端（y-indexeddb）拆在独立文件里 —— 见 persistence-indexeddb.ts 顶部说明：
+//    它必须能被浏览器 bundle 单独引用而不带上 `node:sqlite`。
+//    这里 re-export，对外 API 与之前完全一致。
+export {
+  DEFAULT_COMPACT_EVERY_UPDATES,
+  COMPACT_DEBOUNCE_MS,
+  IndexedDbPersistenceAdapter,
+  openIndexedDbPersistence,
+} from './persistence-indexeddb.js'
+
 
 /** 持久化后端的种类 */
 export type PersistenceKind = 'indexeddb' | 'sqlite' | 'memory'
@@ -41,10 +56,10 @@ export type PersistenceKind = 'indexeddb' | 'sqlite' | 'memory'
  * 取 500 是为了与 DESIGN §6.4「每 500 个 update 压缩一次」以及
  * y-indexeddb 的 `PREFERRED_TRIM_SIZE = 500` 保持一致。
  */
-export const DEFAULT_COMPACT_EVERY_UPDATES = 500
-
-/** 压缩 debounce（毫秒）：把一串密集更新合并成一次压缩 */
-const COMPACT_DEBOUNCE_MS = 200
+/**
+ * 默认压缩阈值与 debounce 常量已挪到 persistence-indexeddb.ts
+ * （浏览器安全模块），此处从那里引入 —— 避免同一份常量出现两个副本。
+ */
 
 export interface PersistenceStats {
   /** 存储层当前的增量条数 */
@@ -284,88 +299,8 @@ export class SqlitePersistence implements RoomPersistence {
 }
 
 /**
- * 浏览器 IndexedDB 后端（y-indexeddb）。
- *
- * y-indexeddb 自己监听 doc 更新并持久化，所以这里：
- *   - restore = 等 whenSynced（它会自动把历史 apply 到 doc）；
- *   - attach  = 统计增量条数，超过阈值时调一次 compact()。
- *
- * 压缩走 y-indexeddb **官方导出**的 `storeState(persistence, forceStore)`：
- * 它写一条完整状态并删掉旧增量（y-indexeddb 自己在 500 条时也会做同样的事，
- * 见 PREFERRED_TRIM_SIZE）。我们额外提供的是「立刻强制压缩」的能力。
+ * 打开 Node 侧 SQLite 后端（动态 import node:sqlite）
  */
-export class IndexedDbPersistenceAdapter implements RoomPersistence {
-  readonly kind = 'indexeddb' as const
-  private readonly persistence: any
-  private readonly storeState?: (p: unknown, forceStore: boolean) => Promise<unknown>
-  private readonly compactEveryUpdates: number
-  private compactions = 0
-  private observedUpdates = 0
-  private observedBytes = 0
-  private timer: ReturnType<typeof setTimeout> | null = null
-  private destroyed = false
-
-  constructor(
-    persistence: { whenSynced: Promise<unknown>; destroy(): Promise<void> },
-    options: {
-      storeState?: (p: unknown, forceStore: boolean) => Promise<unknown>
-      compactEveryUpdates?: number
-    } = {},
-  ) {
-    this.persistence = persistence
-    this.storeState = options.storeState
-    this.compactEveryUpdates = options.compactEveryUpdates ?? DEFAULT_COMPACT_EVERY_UPDATES
-  }
-
-  async restore(_doc: Y.Doc): Promise<void> {
-    await this.persistence.whenSynced
-  }
-
-  attach(doc: Y.Doc): void {
-    doc.on('update', (update: Uint8Array) => {
-      if (this.destroyed) return
-      this.observedUpdates += 1
-      this.observedBytes += update.byteLength
-      if (this.compactEveryUpdates <= 0) return
-      if (this.observedUpdates < this.compactEveryUpdates) return
-      if (this.timer !== null) return
-      this.timer = setTimeout(() => {
-        this.timer = null
-        void this.compact()
-      }, COMPACT_DEBOUNCE_MS)
-    })
-  }
-
-  async compact(): Promise<void> {
-    if (this.destroyed) return
-    if (!this.storeState) return
-    await this.storeState(this.persistence, true)
-    this.compactions += 1
-  }
-
-  stats(): PersistenceStats {
-    // ⚠️ 这是「我们交给 y-indexeddb 的增量」统计，不是 IndexedDB 里实际的行数
-    // （真实行数要读 IndexedDB 的 updates 表，见 tools/browser 的实测页）。
-    return {
-      updates: this.observedUpdates,
-      bytes: this.observedBytes,
-      compactions: this.compactions,
-    }
-  }
-
-  async flush(): Promise<void> {}
-
-  async destroy(): Promise<void> {
-    this.destroyed = true
-    if (this.timer !== null) {
-      clearTimeout(this.timer)
-      this.timer = null
-    }
-    await this.persistence.destroy()
-  }
-}
-
-/** 打开 Node 侧 SQLite 后端（动态 import node:sqlite） */
 export async function openSqlitePersistence(
   file: string,
   options: { compactEveryUpdates?: number } = {},
@@ -374,21 +309,4 @@ export async function openSqlitePersistence(
     DatabaseSync: new (path: string) => any
   }
   return new SqlitePersistence(file, sqlite, options)
-}
-
-/** 打开浏览器 IndexedDB 后端（动态 import y-indexeddb） */
-export async function openIndexedDbPersistence(
-  name: string,
-  doc: Y.Doc,
-  options: { compactEveryUpdates?: number } = {},
-): Promise<IndexedDbPersistenceAdapter> {
-  const mod = (await import('y-indexeddb')) as unknown as {
-    IndexeddbPersistence: new (name: string, doc: Y.Doc) => any
-    storeState?: (p: unknown, forceStore: boolean) => Promise<unknown>
-  }
-  const persistence = new mod.IndexeddbPersistence(name, doc)
-  return new IndexedDbPersistenceAdapter(persistence, {
-    storeState: mod.storeState,
-    compactEveryUpdates: options.compactEveryUpdates,
-  })
 }

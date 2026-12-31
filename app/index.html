@@ -1,0 +1,783 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <!--
+      ⚠️ wb-base：打包产物（wb-app.js）所在的**站点根路径**。
+      邀请链接的形态是 /wb/<roomId>（DESIGN §8），页面在深层路径下打开时，
+      相对的 './wb-app.js' 会解析成 /wb/wb-app.js → 404 → 模块脚本根本不执行，
+      页面看着加载了其实是个空壳。所以这里显式给基准路径：
+      部署在子路径（如 GitHub Pages 的 /repo/）时把它改成 "/repo/"。
+    -->
+    <meta name="wb-base" content="/" />
+    <title>去中心化协作白板</title>
+    <style>
+      :root {
+        --bg: #101317;
+        --panel: #171b21;
+        --line: #2a3038;
+        --fg: #e6e9ee;
+        --dim: #98a2b3;
+        --accent: #4c8dff;
+        --ok: #3ecf8e;
+        --warn: #f5a524;
+        --err: #f0616d;
+      }
+      * { box-sizing: border-box; }
+      html, body { height: 100%; margin: 0; }
+      body {
+        display: flex;
+        flex-direction: column;
+        font: 13px/1.5 system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+        color: var(--fg);
+        background: var(--bg);
+        overflow: hidden;
+      }
+      #topbar {
+        display: flex; align-items: center; gap: 8px;
+        padding: 6px 10px; background: var(--panel);
+        border-bottom: 1px solid var(--line); flex: 0 0 auto;
+      }
+      #topbar .brand { font-weight: 700; letter-spacing: .5px; }
+      #topbar .sep { width: 1px; height: 20px; background: var(--line); }
+      #topbar .grow { flex: 1 1 auto; }
+      button, select, input, textarea {
+        font: inherit; color: var(--fg); background: #1f242b;
+        border: 1px solid var(--line); border-radius: 5px; padding: 4px 8px;
+      }
+      button { cursor: pointer; }
+      button:hover:not(:disabled) { border-color: #3d4652; background: #262d36; }
+      button:disabled { opacity: .45; cursor: default; }
+      button.primary { background: #1d4ed8; border-color: #2563eb; }
+      button.primary:hover:not(:disabled) { background: #2563eb; }
+      button.on { border-color: var(--accent); color: #cfe0ff; }
+      #main { flex: 1 1 auto; display: flex; min-height: 0; }
+      #side {
+        width: 248px; flex: 0 0 auto; overflow-y: auto; padding: 10px;
+        background: var(--panel); border-right: 1px solid var(--line);
+      }
+      #side h3 {
+        font-size: 11px; text-transform: uppercase; letter-spacing: .08em;
+        color: var(--dim); margin: 14px 0 6px;
+      }
+      #side h3:first-child { margin-top: 0; }
+      #stageWrap { flex: 1 1 auto; position: relative; min-width: 0; background: #0c0f13; }
+      #stage { display: block; width: 100%; height: 100%; touch-action: none; cursor: crosshair; }
+      #tools { display: flex; flex-wrap: wrap; gap: 4px; }
+      .row { display: flex; gap: 6px; align-items: center; margin-bottom: 6px; }
+      .row > * { min-width: 0; }
+      #invite { width: 100%; font-family: ui-monospace, Consolas, monospace; font-size: 11px; }
+      #relay { width: 100%; font-family: ui-monospace, Consolas, monospace; font-size: 11px; }
+      #members { display: flex; flex-direction: column; gap: 3px; }
+      .m { padding: 3px 7px; border-radius: 4px; color: #fff; font-size: 12px; }
+      #log {
+        margin: 0; padding: 6px; background: #0c0f13; border: 1px solid var(--line);
+        border-radius: 5px; max-height: 160px; overflow-y: auto;
+        font: 11px/1.5 ui-monospace, Consolas, monospace; color: var(--dim);
+        white-space: pre-wrap; word-break: break-all;
+      }
+      .stat { color: var(--dim); font-size: 12px; }
+      .stat b { color: var(--fg); font-weight: 600; }
+      #netState.ok { color: var(--ok); }
+      #netState.warn { color: var(--warn); }
+      #netState.err { color: var(--err); }
+      #hint {
+        position: absolute; left: 10px; bottom: 10px; padding: 5px 9px;
+        background: rgba(16,19,23,.86); border: 1px solid var(--line); border-radius: 6px;
+        color: var(--dim); font-size: 11px; pointer-events: none;
+      }
+      #toast {
+        position: absolute; left: 50%; top: 14px; transform: translateX(-50%);
+        padding: 6px 12px; border-radius: 6px; background: #20262e;
+        border: 1px solid var(--line); font-size: 12px; opacity: 0;
+        transition: opacity .18s; pointer-events: none;
+      }
+      #toast.show { opacity: 1; }
+    </style>
+  </head>
+  <body>
+    <div id="topbar">
+      <span class="brand">协作白板</span>
+      <span class="sep"></span>
+      <span class="stat">房间 <b id="roomId">—</b></span>
+      <span class="stat">·</span>
+      <span class="stat">成员 <b id="memberCount">0</b></span>
+      <span class="stat">·</span>
+      <span class="stat">元素 <b id="elemCount">0</b></span>
+      <span class="stat">·</span>
+      <span id="netState" class="stat warn">未连接</span>
+      <span class="grow"></span>
+      <button id="btnNew" class="primary">新建房间</button>
+      <button id="btnCopy">复制邀请链接</button>
+      <span class="sep"></span>
+      <button id="btnUndo" disabled>撤销</button>
+      <button id="btnRedo" disabled>重做</button>
+      <button id="btnFit">复位视图</button>
+    </div>
+
+    <div id="main">
+      <aside id="side">
+        <h3>工具</h3>
+        <div id="tools">
+          <button data-tool="select" class="on">选择</button>
+          <button data-tool="rect">矩形</button>
+          <button data-tool="ellipse">椭圆</button>
+          <button data-tool="path">画笔</button>
+          <button data-tool="text">文字</button>
+        </div>
+        <div class="row" style="margin-top:6px">
+          <input type="color" id="color" value="#4c8dff" title="描边颜色" />
+          <input type="range" id="width" min="1" max="12" value="2" style="flex:1" title="线宽" />
+        </div>
+
+        <h3>房间</h3>
+        <div class="row">
+          <input id="relay" placeholder="relay multiaddr（可留空）" />
+        </div>
+        <div class="row">
+          <textarea id="invite" rows="3" placeholder="粘贴邀请链接后点「加入房间」"></textarea>
+        </div>
+        <div class="row">
+          <button id="btnJoin" class="primary">加入房间</button>
+          <button id="btnPersist" title="切换本地 IndexedDB 持久化">持久化：开</button>
+        </div>
+
+        <h3>成员</h3>
+        <div id="members"></div>
+
+        <h3>日志</h3>
+        <pre id="log"></pre>
+      </aside>
+
+      <div id="stageWrap">
+        <canvas id="stage"></canvas>
+        <div id="hint">滚轮缩放 · 空格/中键拖动平移 · 选择工具下拖动图形可移动</div>
+        <div id="toast"></div>
+      </div>
+    </div>
+
+    <script type="module">
+      // ⚠️ 内测包以**单文件 bundle** 的方式发布（wb-app.js），
+      //    页面只从它一个入口取符号 —— 保证全页只有一份 yjs 实例。
+      //
+      //    入口地址按 <meta name="wb-base"> 解析（见文件头说明）：
+      //    邀请链接是 /wb/<roomId> 这种深层路径，相对路径会解析错。
+      const wbBase = document.querySelector('meta[name="wb-base"]')?.getAttribute('content') || '/'
+      const WB = await import(new URL('wb-app.js', new URL(wbBase, location.origin)).href)
+
+      const {
+        createDoc, stylesMap, writeElement, writeStyle, readElement, elementsMap,
+        createUndoController, LOCAL_ORIGIN,
+        createBrowserNode, Libp2pYjsProvider, Awareness, multiaddr,
+        parseInviteLink, buildInviteLink, deriveRoomMaterial, generateRoomKey,
+        readMembers, setLocalMember, applyElementPatches, openIndexedDbPersistence,
+        createCamera, panCamera, zoomCameraAt, screenToWorld,
+        buildScene, createEditorState, pointerDown, pointerMove, pointerUp, resizeHandles,
+        WhiteboardRenderer,
+      } = WB
+
+      const $ = (id) => document.getElementById(id)
+      const canvas = $('stage')
+      const stageWrap = $('stageWrap')
+      const ctx = canvas.getContext('2d')
+      const renderer = new WhiteboardRenderer(ctx)
+
+      // ── 状态 ────────────────────────────────────────────────────────
+      let camera = createCamera(0, 0, 1)
+      let doc = null
+      let awareness = null
+      let provider = null
+      let node = null
+      let undo = null
+      let persistence = null
+      const editor = createEditorState()
+      let tool = 'select'
+      let color = '#4c8dff'
+      let strokeWidth = 2
+      let persistEnabled = true
+      let roomKey = null
+      let roomId = ''
+      let topic = ''
+      let seq = 0
+      /** 自己经 relay 的中转地址（<relay>/p2p-circuit/p2p/<自己>），
+       *  写进邀请链接的 p= 参数，对端才能经 relay 拨到我们 */
+      let selfPeerAddrs = []
+
+      // 画图过程中的临时状态
+      let drawStart = null      // 矩形/椭圆的起点（世界坐标）
+      let drawNow = null
+      let pathPts = null        // 画笔的点（扁平数组）
+
+      const logEl = $('log')
+      function log(msg) {
+        const line = `[${new Date().toLocaleTimeString()}] ${msg}`
+        logEl.textContent = (logEl.textContent + '\n' + line).slice(-4000)
+        logEl.scrollTop = logEl.scrollHeight
+      }
+      function toast(msg, ms = 2200) {
+        const t = $('toast')
+        t.textContent = msg
+        t.classList.add('show')
+        clearTimeout(toast._t)
+        toast._t = setTimeout(() => t.classList.remove('show'), ms)
+      }
+
+      // ── 画布尺寸（跟随容器，按 devicePixelRatio 渲染）───────────────
+      let dpr = 1
+      let cssW = 800
+      let cssH = 600
+      function resize() {
+        const rect = stageWrap.getBoundingClientRect()
+        cssW = Math.max(1, Math.floor(rect.width))
+        cssH = Math.max(1, Math.floor(rect.height))
+        dpr = Math.min(2, window.devicePixelRatio || 1)
+        canvas.width = Math.floor(cssW * dpr)
+        canvas.height = Math.floor(cssH * dpr)
+      }
+      new ResizeObserver(resize).observe(stageWrap)
+      resize()
+
+      // ── 样式表 ──────────────────────────────────────────────────────
+      // 样式是**共享资源**：元素只引用 styleId，样式本体放在 styles 表里，
+      // 这样改一次颜色不用重发所有元素（core 的 writeStyle，M6 第二轮补上）。
+      let styleId = ''
+      function ensureStyle(doc) {
+        styleId = 's-' + color.replace('#', '') + '-' + strokeWidth
+        const ok = writeStyle(doc, {
+          id: styleId,
+          stroke: color,
+          fill: 'transparent',
+          strokeWidth,
+          opacity: 1,
+        }, LOCAL_ORIGIN)
+        if (!ok) styleId = ''
+        return styleId
+      }
+
+      // ── 场景与绘制 ─────────────────────────────────────────────────
+      function scene() {
+        if (!doc) return null
+        return buildScene(doc, null, camera, cssW, cssH)
+      }
+
+      function draw() {
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+        const s = scene()
+        if (!s) {
+          ctx.clearRect(0, 0, cssW, cssH)
+          ctx.fillStyle = '#0c0f13'
+          ctx.fillRect(0, 0, cssW, cssH)
+          return
+        }
+        // 本地预览（拖拽/缩放/绘制过程中）
+        for (const el of s.elements) {
+          const p = editor.preview.get(el.id)
+          if (!p) continue
+          el.x = p.x; el.y = p.y; el.w = p.w; el.h = p.h
+        }
+        renderer.render(s, { background: '#0c0f13', canvasWidth: cssW, canvasHeight: cssH })
+
+        // 正在画的矩形/椭圆
+        if (drawStart && drawNow) {
+          const x = Math.min(drawStart.x, drawNow.x)
+          const y = Math.min(drawStart.y, drawNow.y)
+          const w = Math.abs(drawNow.x - drawStart.x)
+          const h = Math.abs(drawNow.y - drawStart.y)
+          ctx.save()
+          ctx.strokeStyle = color
+          ctx.lineWidth = strokeWidth
+          ctx.setLineDash([5, 4])
+          ctx.beginPath()
+          if (tool === 'ellipse') ctx.ellipse(x + w / 2, y + h / 2, w / 2, h / 2, 0, 0, Math.PI * 2)
+          else ctx.rect(x, y, w, h)
+          ctx.stroke()
+          ctx.restore()
+        }
+        // 正在画的画笔轨迹
+        if (pathPts && pathPts.length >= 4) {
+          ctx.save()
+          ctx.strokeStyle = color
+          ctx.lineWidth = strokeWidth
+          ctx.lineJoin = 'round'
+          ctx.lineCap = 'round'
+          ctx.beginPath()
+          ctx.moveTo(pathPts[0], pathPts[1])
+          for (let i = 2; i + 1 < pathPts.length; i += 2) ctx.lineTo(pathPts[i], pathPts[i + 1])
+          ctx.stroke()
+          ctx.restore()
+        }
+
+        // 选中元素的手柄
+        const sel = editor.selection[editor.selection.length - 1]
+        if (sel) {
+          const el = s.elements.find((e) => e.id === sel)
+          if (el) {
+            ctx.save()
+            ctx.fillStyle = '#ffffff'
+            ctx.strokeStyle = '#4c8dff'
+            ctx.lineWidth = 1
+            for (const h of resizeHandles(el)) {
+              ctx.fillRect(h.x - 4, h.y - 4, 8, 8)
+              ctx.strokeRect(h.x - 4, h.y - 4, 8, 8)
+            }
+            ctx.restore()
+          }
+        }
+      }
+
+      function loop() {
+        draw()
+        requestAnimationFrame(loop)
+      }
+      loop()
+
+      // ── 房间 / 网络 ────────────────────────────────────────────────
+      async function stopNetwork() {
+        try { await provider?.stop() } catch { /* 忽略 */ }
+        try { provider = null } catch { /* 忽略 */ }
+        try { await node?.stop() } catch { /* 忽略 */ }
+        node = null
+        try { awareness?.destroy() } catch { /* 忽略 */ }
+        awareness = null
+        try { await persistence?.destroy() } catch { /* 忽略 */ }
+        persistence = null
+        selfPeerAddrs = []
+      }
+
+      function currentRoomIdFromUrl() {
+        const segs = location.pathname.split('/').filter(Boolean)
+        const last = segs[segs.length - 1]
+        if (last && /^[A-Za-z0-9_-]{4,64}$/.test(last) && !last.endsWith('.html')) return last
+        return new URLSearchParams(location.search).get('room') || ''
+      }
+
+      function inviteHref(material, addrs) {
+        return buildInviteLink(location.origin + location.pathname.replace(/\/[^/]*$/, '/'), {
+          roomId: material.roomId,
+          roomKey: material.roomKey,
+          relays: addrs.relays,
+          peers: addrs.peers,
+        })
+      }
+
+      function relayAddrs() {
+        const raw = $('relay').value.trim()
+        if (!raw) return []
+        return raw.split(/[\s,]+/).filter(Boolean)
+      }
+
+      async function joinRoom(material, addrs) {
+        await stopNetwork()
+        roomKey = material.roomKey
+        roomId = material.roomId
+        topic = material.topic
+        $('roomId').textContent = roomId
+
+        doc = createDoc()
+        undo = createUndoController(doc)
+        undo.onChange(updateUndoButtons)
+
+        awareness = new Awareness(doc)
+        setLocalMember(awareness, { name: '用户-' + Math.random().toString(36).slice(2, 6) })
+        awareness.on('change', renderMembers)
+
+        // 本地持久化（IndexedDB）
+        if (persistEnabled) {
+          try {
+            persistence = await openIndexedDbPersistence('wb-room-' + roomId, doc)
+            await persistence.restore(doc)
+            log(`IndexedDB 已恢复：${roomId}`)
+          } catch (e) {
+            log('IndexedDB 不可用：' + String(e?.message ?? e))
+            persistence = null
+          }
+        }
+
+        node = await createBrowserNode({
+          webRTC: true,
+          allowInsecureDial: true,
+          discovery: { pubsubPeerDiscovery: true },
+        })
+        await node.start()
+        log(`节点已启动 peerId=${node.peerId.toString()}`)
+
+        // 先连 relay，再让 provider 开始收发
+        const targets = [...new Set([...(addrs.relays ?? []), ...relayAddrs()])]
+        const connected = []
+        for (const addr of targets) {
+          try {
+            await node.dial(multiaddr(addr))
+            connected.push(addr)
+            log(`已连接 ${addr}`)
+          } catch (e) {
+            log(`连接失败 ${addr}：${String(e?.message ?? e)}`)
+          }
+        }
+
+        // ⚠️ 在 relay 上**建立预留**（reservation）—— 没有预留，别人经
+        //    /p2p-circuit 拨不到我们，两个浏览器就永远只是「各自连着 relay」，
+        //    彼此不通（gossipsub 也就形不成 mesh，白板增量不流动）。
+        //    确定性入口：transportManager.listen([<relayAddr>/p2p-circuit])。
+        //    预留成功后，我们自己的中转地址是
+        //    <relayAddr>/p2p-circuit/p2p/<自己的 peerId>，写进邀请链接的 p=
+        //    参数里，对端就能经 relay 拨到我们（DESIGN §8 / §14.1）。
+        selfPeerAddrs = []
+        for (const addr of connected) {
+          try {
+            await node.components.transportManager.listen([multiaddr(`${addr}/p2p-circuit`)])
+            const circuit = `${addr}/p2p-circuit/p2p/${node.peerId.toString()}`
+            selfPeerAddrs.push(circuit)
+            log(`已在 relay 建立预留：${circuit}`)
+          } catch (e) {
+            log(`预留失败 ${addr}：${String(e?.message ?? e)}`)
+          }
+        }
+
+        provider = new Libp2pYjsProvider(node, doc, awareness, {
+          topic,
+          onError: (err) => log(`[${err.category}/${err.code}] ${err.message ?? ''}`),
+        })
+        await provider.start()
+        log(`已入房 topic=${topic}`)
+        setNetState('ok', '已连接')
+
+        // 邀请链接里的 peer 地址也试着拨一下（经 relay 的中转地址）
+        for (const addr of addrs.peers ?? []) {
+          try {
+            await node.dial(multiaddr(addr))
+            log(`已直连 ${addr}`)
+          } catch (e) {
+            log(`直连失败 ${addr}：${String(e?.message ?? e)}`)
+          }
+        }
+      }
+
+      function setNetState(cls, text) {
+        const el = $('netState')
+        el.className = 'stat ' + cls
+        el.textContent = text
+      }
+
+      function renderMembers() {
+        if (!awareness) return
+        const members = readMembers(awareness)
+        $('memberCount').textContent = String(members.length)
+        $('members').innerHTML = members
+          .map((m) => `<div class="m" style="background:${m.color}">${escapeHtml(m.name)}${m.isLocal ? '（我）' : ''}</div>`)
+          .join('')
+      }
+
+      function escapeHtml(s) {
+        return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]))
+      }
+
+      function updateUndoButtons() {
+        if (!undo) return
+        $('btnUndo').disabled = !undo.canUndo()
+        $('btnRedo').disabled = !undo.canRedo()
+      }
+
+      // ── 新建 / 加入 ────────────────────────────────────────────────
+      async function newRoom() {
+        const material = deriveRoomMaterial(generateRoomKey())
+        const addrs = { relays: relayAddrs(), peers: [] }
+        await joinRoom(material, addrs)
+        // 邀请链接里带上**自己**的中转地址：对端据此经 relay 拨到我
+        const href = inviteHref(material, { relays: addrs.relays, peers: selfPeerAddrs })
+        $('invite').value = href
+        history.replaceState(null, '', `/wb/${material.roomId}#${href.split('#')[1] ?? ''}`)
+        toast('房间已创建，邀请链接已生成')
+        log('房间已创建：' + material.roomId)
+      }
+
+      async function joinFromInput() {
+        const raw = $('invite').value.trim()
+        if (!raw) { toast('请先粘贴邀请链接'); return }
+        const parsed = parseInviteLink(raw)
+        if (!parsed) { toast('邀请链接无法解析'); log('邀请链接解析失败'); return }
+        const material = deriveRoomMaterial(parsed.roomKey)
+        await joinRoom(material, { relays: parsed.relays, peers: parsed.peers })
+        history.replaceState(null, '', `/wb/${material.roomId}#${raw.split('#')[1] ?? ''}`)
+        toast('已加入房间 ' + material.roomId)
+      }
+
+      // ── 指针交互 ────────────────────────────────────────────────────
+      function toWorld(ev) {
+        const rect = canvas.getBoundingClientRect()
+        const sx = ev.clientX - rect.left
+        const sy = ev.clientY - rect.top
+        return screenToWorld(camera, { x: sx, y: sy })
+      }
+
+      let dragging = false
+      let panning = false
+      let panLast = null
+      let spaceDown = false
+
+      canvas.addEventListener('pointerdown', (ev) => {
+        ev.preventDefault()
+        canvas.setPointerCapture?.(ev.pointerId)
+        const w = toWorld(ev)
+        if (ev.button === 1 || spaceDown || (ev.button === 0 && tool === 'select' && ev.altKey)) {
+          panning = true
+          panLast = { x: ev.clientX, y: ev.clientY }
+          return
+        }
+        if (tool === 'select') {
+          dragging = true
+          pointerDown(editor, scene(), w, { additive: ev.shiftKey })
+          draw()
+          return
+        }
+        if (tool === 'rect' || tool === 'ellipse') {
+          drawStart = w
+          drawNow = w
+          draw()
+          return
+        }
+        if (tool === 'path') {
+          pathPts = [w.x, w.y]
+          draw()
+          return
+        }
+        if (tool === 'text') {
+          const text = window.prompt('输入文字：')
+          if (text && text.trim()) {
+            addElement({
+              id: 'e' + Date.now().toString(36) + (seq++).toString(36),
+              type: 'text',
+              x: w.x, y: w.y, w: 10, h: 24,
+              text: text.trim(),
+            })
+          }
+        }
+      })
+
+      canvas.addEventListener('pointermove', (ev) => {
+        if (panning && panLast) {
+          camera = panCamera(camera, ev.clientX - panLast.x, ev.clientY - panLast.y)
+          panLast = { x: ev.clientX, y: ev.clientY }
+          draw()
+          return
+        }
+        if (awareness) {
+          const w = toWorld(ev)
+          awareness.setLocalStateField('cursor', { x: w.x, y: w.y })
+        }
+        if (dragging) {
+          pointerMove(editor, scene(), toWorld(ev))
+          draw()
+          return
+        }
+        if (drawStart) {
+          drawNow = toWorld(ev)
+          draw()
+          return
+        }
+        if (pathPts) {
+          const w = toWorld(ev)
+          pathPts.push(w.x, w.y)
+          draw()
+        }
+      })
+
+      canvas.addEventListener('pointerup', (ev) => {
+        canvas.releasePointerCapture?.(ev.pointerId)
+        if (panning) {
+          panning = false
+          panLast = null
+          return
+        }
+        if (dragging) {
+          dragging = false
+          const patches = pointerUp(editor, scene())
+          if (patches.length) {
+            applyElementPatches(doc, patches)
+            undo.stopCapturing()
+          }
+          draw()
+          return
+        }
+        if (drawStart) {
+          const x = Math.min(drawStart.x, drawNow.x)
+          const y = Math.min(drawStart.y, drawNow.y)
+          const w = Math.abs(drawNow.x - drawStart.x)
+          const h = Math.abs(drawNow.y - drawStart.y)
+          const type = tool === 'ellipse' ? 'ellipse' : 'rect'
+          drawStart = null
+          drawNow = null
+          if (w > 2 && h > 2) {
+            addElement({
+              id: 'e' + Date.now().toString(36) + (seq++).toString(36),
+              type, x, y, w, h,
+            })
+          }
+          draw()
+          return
+        }
+        if (pathPts) {
+          const pts = pathPts
+          pathPts = null
+          if (pts.length >= 4) {
+            let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity
+            for (let i = 0; i + 1 < pts.length; i += 2) {
+              minX = Math.min(minX, pts[i]); maxX = Math.max(maxX, pts[i])
+              minY = Math.min(minY, pts[i + 1]); maxY = Math.max(maxY, pts[i + 1])
+            }
+            addElement({
+              id: 'e' + Date.now().toString(36) + (seq++).toString(36),
+              type: 'path', x: minX, y: minY, w: maxX - minX, h: maxY - minY,
+              points: pts,
+            })
+          }
+          draw()
+        }
+      })
+
+      canvas.addEventListener('wheel', (ev) => {
+        ev.preventDefault()
+        const rect = canvas.getBoundingClientRect()
+        camera = zoomCameraAt(camera, { x: ev.clientX - rect.left, y: ev.clientY - rect.top }, ev.deltaY < 0 ? 1.1 : 1 / 1.1)
+        draw()
+      }, { passive: false })
+
+      window.addEventListener('keydown', (ev) => {
+        if (ev.code === 'Space') { spaceDown = true; ev.preventDefault() }
+        if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'z') {
+          ev.preventDefault()
+          if (ev.shiftKey) undo?.redo(); else undo?.undo()
+          draw()
+        }
+      })
+      window.addEventListener('keyup', (ev) => {
+        if (ev.code === 'Space') spaceDown = false
+      })
+
+      // ── 元素写入 ────────────────────────────────────────────────────
+      function addElement(partial) {
+        const now = Date.now()
+        const sid = ensureStyle(doc)
+        const el = {
+          id: partial.id,
+          type: partial.type,
+          x: partial.x, y: partial.y, w: partial.w, h: partial.h,
+          rotation: 0,
+          z: (Date.now() % 100000) / 100000,
+          styleId: sid,
+          version: 1,
+          createdAt: now,
+          updatedAt: now,
+          ...(partial.text !== undefined ? { text: partial.text } : {}),
+          ...(partial.points !== undefined ? { points: partial.points } : {}),
+        }
+        const ok = writeElement(doc, el, LOCAL_ORIGIN)
+        if (!ok) {
+          log('写入被拒绝（非法或超配额）')
+          toast('写入被拒绝：元素非法或超出配额')
+          return false
+        }
+        undo?.stopCapturing()
+        return true
+      }
+
+      // ── UI 绑定 ─────────────────────────────────────────────────────
+      $('tools').addEventListener('click', (ev) => {
+        const btn = ev.target.closest('button[data-tool]')
+        if (!btn) return
+        tool = btn.dataset.tool
+        for (const b of $('tools').querySelectorAll('button')) b.classList.toggle('on', b === btn)
+      })
+      $('color').addEventListener('input', (ev) => { color = ev.target.value })
+      $('width').addEventListener('input', (ev) => { strokeWidth = Number(ev.target.value) })
+      $('btnNew').addEventListener('click', () => { newRoom().catch((e) => log('建房失败：' + String(e?.message ?? e))) })
+      $('btnJoin').addEventListener('click', () => { joinFromInput().catch((e) => log('加入失败：' + String(e?.message ?? e))) })
+      $('btnUndo').addEventListener('click', () => { undo?.undo(); draw() })
+      $('btnRedo').addEventListener('click', () => { undo?.redo(); draw() })
+      $('btnFit').addEventListener('click', () => { camera = createCamera(0, 0, 1); draw() })
+      $('btnPersist').addEventListener('click', () => {
+        persistEnabled = !persistEnabled
+        $('btnPersist').textContent = '持久化：' + (persistEnabled ? '开' : '关')
+        $('btnPersist').classList.toggle('on', persistEnabled)
+      })
+      $('btnCopy').addEventListener('click', async () => {
+        const href = $('invite').value.trim()
+        if (!href) { toast('还没有邀请链接'); return }
+        try {
+          await navigator.clipboard.writeText(href)
+          toast('邀请链接已复制')
+        } catch {
+          $('invite').select()
+          toast('请手动复制（Ctrl+C）')
+        }
+      })
+
+      // 元素数统计
+      setInterval(() => {
+        if (!doc) return
+        $('elemCount').textContent = String(elementsMap(doc).size)
+      }, 500)
+
+      // ── 启动：URL 里带房间就自动加入 ───────────────────────────────
+      async function boot() {
+        $('btnPersist').classList.add('on')
+        const urlRoomId = currentRoomIdFromUrl()
+        const hash = location.hash
+        if (hash.includes('k=')) {
+          // 链接形如 /wb/<roomId>#k=...&r=...
+          const href = location.origin + '/wb/' + (urlRoomId || 'room') + hash
+          const parsed = parseInviteLink(href)
+          if (parsed) {
+            $('invite').value = href
+            log('检测到邀请链接，正在加入…')
+            try {
+              await joinRoom(deriveRoomMaterial(parsed.roomKey), { relays: parsed.relays, peers: parsed.peers })
+              setNetState('ok', '已连接')
+              toast('已加入房间 ' + parsed.roomId)
+            } catch (e) {
+              log('自动加入失败：' + String(e?.message ?? e))
+              setNetState('err', '加入失败')
+            }
+          }
+        } else if (urlRoomId) {
+          log('房间号 ' + urlRoomId + '（缺少密钥，无法入房）')
+        }
+        window.__WB_READY__ = true
+      }
+      boot().catch((e) => log('启动失败：' + String(e?.message ?? e)))
+
+      // ── 测试接口（供 e2e 驱动）─────────────────────────────────────
+      window.__WB__ = {
+        get doc() { return doc },
+        get provider() { return provider },
+        get camera() { return camera },
+        roomId: () => roomId,
+        topic: () => topic,
+        tool: () => tool,
+        setTool: (t) => {
+          tool = t
+          for (const b of $('tools').querySelectorAll('button')) b.classList.toggle('on', b.dataset.tool === t)
+        },
+        elementCount: () => (doc ? elementsMap(doc).size : 0),
+        elementIds: () => (doc ? [...elementsMap(doc).keys()] : []),
+        geometry: (id) => {
+          if (!doc) return null
+          const ymap = elementsMap(doc).get(id)
+          if (!ymap) return null
+          const el = readElement(ymap)
+          return el ? { x: el.x, y: el.y, w: el.w, h: el.h, type: el.type, version: el.version } : null
+        },
+        addElement,
+        undoDepth: () => undo?.undoDepth() ?? 0,
+        redoDepth: () => undo?.redoDepth() ?? 0,
+        undo: () => { undo?.undo(); draw(); return true },
+        redo: () => { undo?.redo(); draw(); return true },
+        members: () => (awareness ? readMembers(awareness) : []),
+        selfPeerAddrs: () => selfPeerAddrs.slice(),
+        netState: () => $('netState').textContent,
+        screenSize: () => ({ w: cssW, h: cssH }),
+        draw,
+      }
+    </script>
+  </body>
+</html>

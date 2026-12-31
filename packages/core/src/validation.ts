@@ -52,6 +52,7 @@ export type ElementInvalidReason =
   | 'not-number'
   | 'out-of-range'
   | 'bad-type'
+  | 'bad-points'
 
 export interface ElementValidation {
   ok: boolean
@@ -111,6 +112,37 @@ export function validateGeometry(geometry: {
 }
 
 /**
+ * 校验路径的点数组（`points`）。
+ *
+ * ⚠️ **v2.8 更正**：v2.7 的文档曾写「路径点数过多 → 元素判非法」，
+ * 但实现里**从来没有这条校验**（点数超限属于「配额」，不属于「合法性」，
+ * 两者分开判定，见 `limits.ts` 的 `evaluatePathBudget`）。
+ *
+ * 这里校验的是**形状**（不是配额）：
+ *   - 必须是数组（`Y.Array<number>` 或 `number[]`）；
+ *   - 长度必须是**偶数**（每个点两个坐标：x,y）；
+ *   - 每个数值必须**有限**（NaN / ±Infinity 会让路径渲染与命中测试全乱）。
+ *
+ * @param points 待校验的点数组
+ */
+export function validatePathPoints(points: unknown): ElementValidation {
+  if (points === undefined || points === null) return OK
+  if (typeof points === 'string') return { ok: false, reason: 'bad-points' }
+  const len = (points as { length?: unknown }).length
+  if (typeof len !== 'number' || !Number.isFinite(len)) return { ok: false, reason: 'bad-points' }
+  // 长度必须是偶数：坐标成对
+  if (len % 2 !== 0) return { ok: false, reason: 'bad-points' }
+  // 逐个检查有限性（只对普通数组逐项检查；Y.Array 逐项读是 O(n)，但路径点数
+  // 本身有配额上限，代价可接受，且这里只在**写入**路径上跑）
+  if (Array.isArray(points)) {
+    for (const v of points) {
+      if (typeof v !== 'number' || !Number.isFinite(v)) return { ok: false, reason: 'bad-points' }
+    }
+  }
+  return OK
+}
+
+/**
  * 校验一个完整元素（id + 几何 + 类型字段）。
  *
  * 用于 `writeElement()` 的写入前检查。
@@ -128,6 +160,7 @@ export function validateElement(element: {
   version?: unknown
   createdAt?: unknown
   updatedAt?: unknown
+  points?: unknown
 }): ElementValidation {
   if (typeof element.id !== 'string') return { ok: false, reason: 'id-not-string' }
   if (element.id.length === 0) return { ok: false, reason: 'id-missing' }
@@ -145,6 +178,8 @@ export function validateElement(element: {
     if (value === undefined) continue
     if (!isFiniteNumber(value)) return { ok: false, reason: 'not-finite' }
   }
+  const points = validatePathPoints(element.points)
+  if (!points.ok) return points
   return OK
 }
 

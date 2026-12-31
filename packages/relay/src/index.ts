@@ -8,6 +8,22 @@
  * - 建议开 ≥2 个公网 relay；客户端地址列表写死 + 可通过 DHT/配置更新；
  * - Relay 只做转发：限制每连接流数、限制预留数；
  * - 监控：连接数、预留数、转发字节数。
+ *
+ * 本轮（M6 第三轮）新增的三块能力：
+ * 1. **字节计量**（`meter.ts`）：relay 侧统计每个对端的收发字节与速率，
+ *    用于实测 DESIGN §11.2 的「Relay 中转带宽（每活跃节点 < 20 KB/s）」。
+ * 2. **监控端点**（`stats-server.ts`）：`GET /stats` 输出计量快照，`GET /healthz` 存活探针。
+ * 3. **接入鉴权**（`auth.ts`）：pnet 共享密钥（对称，浏览器可用）+ peerId 白名单（非对称）。
+ *
+ * 环境变量：
+ * - `WB_RELAY_TCP_PORT`（默认 9001）/ `WB_RELAY_WS_PORT`（默认 9002）
+ * - `WB_RELAY_MAX_RESERVATIONS`（默认 128）/ `WB_RELAY_APPLY_DEFAULT_LIMIT`（默认关）
+ * - `WB_BOOTSTRAP_PEERS`（逗号分隔）
+ * - `WB_RELAY_STATS_PORT`（默认 9201；`0` / `off` 关闭监控端点）
+ * - `WB_RELAY_STATS_HOST`（默认 `127.0.0.1`；对公网开放需同时设 token）
+ * - `WB_RELAY_STATS_TOKEN`（访问令牌，走 `x-wb-token` 头或 `?token=`）
+ * - `WB_RELAY_ALLOWED_PEERS`（逗号分隔的 peerId 白名单；空 = 不启用）
+ * - `WB_RELAY_PNET_KEY`（pnet 共享密钥文件路径；空 = 不启用）
  */
 import { createLibp2p } from 'libp2p'
 import { identify } from '@libp2p/identify'
@@ -17,6 +33,10 @@ import { yamux } from '@libp2p/yamux'
 import { webSockets } from '@libp2p/websockets'
 import { circuitRelayServer } from '@libp2p/circuit-relay-v2'
 import { bootstrap } from '@libp2p/bootstrap'
+import { preSharedKey } from '@libp2p/pnet'
+import { RelayMeter } from './meter.js'
+import { startStatsServer } from './stats-server.js'
+import { createPeerAllowlistGater, parseAllowedPeers, readSwarmKeyFile } from './auth.js'
 
 const TCP_PORT = Number(process.env.WB_RELAY_TCP_PORT ?? 9001)
 /** WebSocket 监听端口必须与 TCP 端口不同：两个监听器不能共用同一个端口，
@@ -47,6 +67,17 @@ const bootstrapPeers = (process.env.WB_BOOTSTRAP_PEERS ?? '')
   .map((s) => s.trim())
   .filter((s) => s.length > 0)
 
+// ---------- 鉴权 ----------
+const allowedPeers = parseAllowedPeers(process.env.WB_RELAY_ALLOWED_PEERS)
+const peerAllowlistGater = createPeerAllowlistGater(allowedPeers)
+const pnetKeyPath = (process.env.WB_RELAY_PNET_KEY ?? '').trim()
+const connectionProtector =
+  pnetKeyPath.length > 0 ? preSharedKey({ psk: readSwarmKeyFile(pnetKeyPath) }) : undefined
+
+// ---------- 计量 ----------
+const meter = new RelayMeter(Number(process.env.WB_RELAY_METER_INTERVAL_MS ?? 1000))
+meter.start()
+
 const node = await createLibp2p({
   addresses: {
     listen: [`/ip4/0.0.0.0/tcp/${TCP_PORT}`, `/ip4/0.0.0.0/tcp/${WS_PORT}/ws`],
@@ -58,6 +89,8 @@ const node = await createLibp2p({
   // ⚠️ bootstrap({ list: [] }) 构造期即抛 "Bootstrap requires a list of peer addresses"，
   // 所以只有拿到非空地址列表时才启用它。
   peerDiscovery: bootstrapPeers.length > 0 ? [bootstrap({ list: bootstrapPeers })] : [],
+  ...(connectionProtector != null ? { connectionProtector } : {}),
+  ...(peerAllowlistGater != null ? { connectionGater: peerAllowlistGater } : {}),
   services: {
     identify: identify(),
     // 实查 @libp2p/circuit-relay-v2 的 CircuitRelayServerInit：
@@ -76,6 +109,26 @@ const node = await createLibp2p({
   },
 })
 
+// 每条连接都登记到计量器。
+// ⚠️ 事件名必须是 **'connection:open'**：实查 `@libp2p/interface` 的事件表
+// （`node_modules/@libp2p/interface/dist/src/index.d.ts:341`）里只有
+// `connection:open` / `connection:close`（detail = Connection），
+// **没有** 'connection' 这个事件（那是 libp2p 0.x/1.x 时代的写法）。
+// 曾经误用 'connection'，结果计量器一条连接都没登记到，
+// `/stats` 永远返回 peers: []、bytesTotal: 0 —— 而节点之间的数据其实一直在跑。
+const relayNode = node as unknown as {
+  addEventListener: (
+    type: string,
+    cb: (evt: { detail: import('@libp2p/interface').Connection }) => void,
+  ) => void
+}
+relayNode.addEventListener('connection:open', (evt) => {
+  meter.track(evt.detail)
+})
+relayNode.addEventListener('connection:close', (evt) => {
+  meter.untrack(evt.detail)
+})
+
 await node.start()
 
 console.log('whiteboard relay started')
@@ -83,8 +136,56 @@ console.log('multiaddrs:')
 for (const addr of node.getMultiaddrs()) {
   console.log('  ', addr.toString())
 }
+console.log(
+  `auth: pnet=${connectionProtector != null ? `on(${pnetKeyPath})` : 'off'} allowlist=${
+    peerAllowlistGater != null ? `on(${allowedPeers.size} peers)` : 'off'
+  }`,
+)
+
+// ---------- 监控端点 ----------
+const statsPortRaw = (process.env.WB_RELAY_STATS_PORT ?? '9201').trim().toLowerCase()
+const statsEnabled = statsPortRaw !== '0' && statsPortRaw !== 'off' && statsPortRaw !== 'none'
+/**
+ * ⚠️ **监控端口不能与 TCP / WS 端口相同**（本轮踩到并修掉的真 bug）。
+ *
+ * 在 Windows 上，`0.0.0.0:P` 已被 libp2p 的 TCP 监听占用时，
+ * `127.0.0.1:P` 的 HTTP 监控服务**仍然能绑定成功**（不像 Linux 会直接 EADDRINUSE）。
+ * 结果是 HTTP 服务抢走了同端口的连接：libp2p 的 noise 握手收到 HTTP 响应，
+ * 报 `EncryptionFailedError: Unexpected EOF - stream closed while reading 46/72 bytes`，
+ * 症状是「relay 明明起来了却谁也连不上」，极具迷惑性。
+ *
+ * 所以这里**显式拦截**：端口撞车直接启动失败并给出可读原因，
+ * 绝不静默劫持 libp2p 的传输端口。
+ */
+if (statsEnabled) {
+  const statsPort = Number(statsPortRaw)
+  if (statsPort === TCP_PORT || statsPort === WS_PORT) {
+    throw new Error(
+      `WB_RELAY_STATS_PORT=${statsPortRaw} 与 relay 的 TCP/WS 监听端口冲突` +
+        `（TCP=${TCP_PORT} / WS=${WS_PORT}）。监控端口必须另取一个，或设 WB_RELAY_STATS_PORT=0 关闭。`,
+    )
+  }
+}
+let statsHandle: { port: number; close: () => Promise<void> } | null = null
+if (statsEnabled) {
+  const statsToken = (process.env.WB_RELAY_STATS_TOKEN ?? '').trim()
+  statsHandle = await startStatsServer({
+    port: Number(statsPortRaw),
+    host: process.env.WB_RELAY_STATS_HOST ?? '127.0.0.1',
+    ...(statsToken.length > 0 ? { token: statsToken } : {}),
+    meter,
+  })
+  console.log(
+    `stats endpoint: http://${process.env.WB_RELAY_STATS_HOST ?? '127.0.0.1'}:${statsHandle.port}/stats` +
+      (statsToken.length > 0 ? ' (需要 token)' : ' (无 token)'),
+  )
+} else {
+  console.log('stats endpoint: disabled')
+}
 
 const shutdown = async () => {
+  meter.stop()
+  await statsHandle?.close()
   await node.stop()
   process.exit(0)
 }

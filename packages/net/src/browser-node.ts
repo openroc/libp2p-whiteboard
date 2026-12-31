@@ -8,9 +8,13 @@
  * 映射成不可用的空实现。因此浏览器入口**只**引用浏览器安全的包。
  *
  * 浏览器侧能力边界（DESIGN.md §14.1 / §2 M5、M7）：
- * - 有：webSockets（连 relay）、webRTC（浏览器之间打洞）、circuitRelayTransport（经 relay 拨号）
+ * - 有：webSockets（连 relay）、webRTC（浏览器之间打洞，SDP 经 relay 交换）、
+ *   webRTCDirect（浏览器拨号原生节点的 `/webrtc-direct` 地址，**无需第三方信令**）、
+ *   circuitRelayTransport（经 relay 拨号）
  * - 无：mDNS（局域网发现）、kad-dht（UDP 拨号，浏览器做不到）、
- *   独立 tcp 监听（浏览器不能当服务端）、circuitRelayServer（Node 专用）
+ *   独立 tcp 监听（浏览器不能当服务端）、circuitRelayServer（Node 专用）、
+ *   **webrtc-direct 监听**（浏览器打不开 UDP 端口，`createListener()` 直接抛
+ *   `UnimplementedError`；只能拨号）
  *
  * 加密用 `@libp2p/noise`（其 package.json 的 browser 字段把
  * `./dist/src/crypto/index.js` 映射到 `index.browser.js`，走 WebCrypto）。
@@ -23,7 +27,7 @@ import { ping, type Ping } from '@libp2p/ping'
 import { noise } from '@libp2p/noise'
 import { yamux } from '@libp2p/yamux'
 import { webSockets } from '@libp2p/websockets'
-import { webRTC } from '@libp2p/webrtc'
+import { webRTC, webRTCDirect } from '@libp2p/webrtc'
 import { circuitRelayTransport } from '@libp2p/circuit-relay-v2'
 import { bootstrap } from '@libp2p/bootstrap'
 import { pubsubPeerDiscovery } from '@libp2p/pubsub-peer-discovery'
@@ -45,6 +49,45 @@ export interface BrowserNodeOptions {
   bootstrapPeers?: string[]
   /** 是否启用 WebRTC 传输（浏览器之间打洞；默认开） */
   webRTC?: boolean
+  /**
+   * 是否启用 **WebRTC Direct** 传输（浏览器拨号原生节点的 `/webrtc-direct` 地址；默认关）。
+   *
+   * 与 `webRTC`（private-to-private）的区别：
+   * - `webRTC`：浏览器↔浏览器，SDP 必须经 relay 交换（需要 relay 预留）；
+   * - `webRTCDirect`：浏览器↔原生节点，SDP 由对端地址里的 certhash 直接推导，
+   *   **不需要任何第三方信令**。浏览器**只能拨号、不能监听**（浏览器打不开端口）。
+   *
+   * 实查依据：`@libp2p/webrtc@8.0.5` 的 `private-to-public/transport.browser.js`
+   * 里 `createListener()` 直接抛 `UnimplementedError`，而 `dialFilter()` 认
+   * `/webrtc-direct/certhash/...`。
+   */
+  webRTCDirect?: boolean
+  /**
+   * WebRTC 的 ICE 配置（透传给 `webRTC()` / `webRTCDirect()`）。
+   *
+   * 不传时 `@libp2p/webrtc` 会用包内置的 4 个公共 STUN
+   * （`DEFAULT_ICE_SERVERS`：google / twilio / cloudflare / mozilla）。
+   * 本机自测或内网部署可以传 `{ iceServers: [] }` —— 只要 host candidate，
+   * 不会去连公网 STUN（既省时间也避免外网不可达时的长超时）。
+   */
+  rtcConfiguration?: RTCConfiguration
+  /**
+   * WebRTC Direct 的拨号版本（1 = SDP munging，2 = ICE username fragment）。
+   *
+   * 不传时包内自动协商：先试 v1，运行时不支持 munging 就回落 v2，
+   * 之后的拨号直接走 v2。**Chrome 已不再支持 SDP munging**，所以浏览器端
+   * 等价于固定 v2。
+   */
+  webRTCDirectVersion?: 1 | 2
+  /**
+   * 是否把 `/webrtc` 加进监听地址（默认关）。
+   *
+   * 开了之后本节点可以**作为 WebRTC 监听方**（接受别人的 WebRTC 连接）。
+   * 但 `/webrtc` 地址是从 relay 预留派生出来的（`/p2p-circuit` + `/webrtc`），
+   * 所以必须**先**在 relay 上建预留（`transportManager.listen([relayAddr + '/p2p-circuit'])`），
+   * 否则拿到的 `/webrtc` 地址是空的。
+   */
+  listenWebRTC?: boolean
   /** 发现 topic（pubsub-peer-discovery） */
   discoveryTopic?: string
   /**
@@ -88,9 +131,22 @@ export { DEFAULT_DISCOVERY_TOPIC }
  * 因此这里是 async。
  */
 export async function createBrowserNode(options: BrowserNodeOptions = {}): Promise<BrowserNode> {
-  const transports = options.webRTC === false
-    ? [webSockets(), circuitRelayTransport()]
-    : [webSockets(), webRTC(), circuitRelayTransport()]
+  // ⚠️ WebRTC 传输有**硬服务依赖**：`@libp2p/identify` +
+  // `@libp2p/circuit-relay-v2-transport`。少了后者，`createLibp2p()` 会抛
+  // `UnmetServiceDependenciesError`。所以 circuitRelayTransport() 必须一直在列表里。
+  const transports = [
+    webSockets(),
+    ...(options.webRTC === false ? [] : [webRTC(options.rtcConfiguration ? { rtcConfiguration: options.rtcConfiguration } : {})]),
+    ...(options.webRTCDirect === true
+      ? [
+          webRTCDirect({
+            ...(options.rtcConfiguration ? { rtcConfiguration: options.rtcConfiguration } : {}),
+            ...(options.webRTCDirectVersion ? { dialerVersion: options.webRTCDirectVersion } : {}),
+          }),
+        ]
+      : []),
+    circuitRelayTransport(),
+  ]
 
   const peerDiscovery = [
     ...(options.bootstrapPeers && options.bootstrapPeers.length > 0
@@ -116,7 +172,10 @@ export async function createBrowserNode(options: BrowserNodeOptions = {}): Promi
   }
 
   return createLibp2p<BrowserServiceMap>({
-    addresses: { listen: [] },
+    // `/webrtc` 只有在**本节点要当 WebRTC 监听方**时才需要；
+    // 它本身的地址要从 relay 预留派生，所以即使写进 listen，
+    // 也必须先 `transportManager.listen([relayAddr + '/p2p-circuit'])` 才有意义。
+    addresses: { listen: options.listenWebRTC === true ? ['/webrtc'] : [] },
     transports,
     connectionEncrypters: [noise()],
     streamMuxers: [yamux()],

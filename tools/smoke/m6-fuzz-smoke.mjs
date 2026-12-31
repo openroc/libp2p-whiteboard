@@ -37,6 +37,10 @@ import {
   countElements,
   elementBudget,
   evaluateBudget,
+  evaluatePathBudget,
+  pathPointsStats,
+  countOversizedPaths,
+  appendPathPoints,
   SpatialIndex,
   attachElementIndex,
   BulkAssembler,
@@ -46,7 +50,9 @@ import {
   encodeFrame,
   SYNC_PROTOCOL,
   MAX_ELEMENT_COUNT,
+  MAX_PATH_POINTS,
   DEFAULT_MAX_ELEMENT_COUNT,
+  DEFAULT_MAX_PATH_POINTS,
 } from '@libp2p-whiteboard/core'
 import { openSqlitePersistence } from '@libp2p-whiteboard/app'
 
@@ -255,9 +261,171 @@ try {
     `读 2000 次计数 ${countReadMs.toFixed(1)}ms（门槛 150ms）sink=${sink}`,
   )
 
-  // =================================================================
-  // B. fuzz：随机畸形 CRDT update
-  // =================================================================
+  // ── A3. 路径点数配额（MAX_PATH_POINTS 落地，v2.8）──────────────────
+  //
+  // `MAX_PATH_POINTS = 20000` 在 protocol/constants.ts 里定义了两年却**从未被引用**，
+  // v2.7 文档还误写成「已体现在 validation.ts 的校验里」——实测 validation.ts
+  // 一行点数校验都没有。这里把口径钉死：
+  //
+  //   - 计量单位 = **点**（扁平数组 length/2），不是数值个数；
+  //   - 本地写入（新增 + 修改）超限 → **硬拒绝**；
+  //   - limit = 0 → 不限制；
+  //   - 远端写入超限 → **只告警不丢弃**（在 E/F 组验证）。
+
+  const mkPoints = (n) => {
+    const out = []
+    for (let i = 0; i < n; i++) out.push(i, i * 2)
+    return out
+  }
+  const pathElement = (id, pointCount) => ({
+    id,
+    type: 'path',
+    x: 0,
+    y: 0,
+    w: 10,
+    h: 10,
+    rotation: 0,
+    z: 0,
+    styleId: '',
+    version: 1,
+    createdAt: 1,
+    updatedAt: 1,
+    points: mkPoints(pointCount),
+  })
+
+  const pathLimit = 5
+  const pathDoc = createDoc()
+  const atCap = writeElementDetailed(pathDoc, pathElement('p-at-cap', pathLimit), undefined, {
+    maxPathPoints: pathLimit,
+  })
+  check(
+    'path-points-limit-allows-up-to-cap',
+    atCap.ok === true && atCap.pathPoints === pathLimit && atCap.pathPointsLimit === pathLimit,
+    `写入 ${atCap.pathPoints}/${atCap.pathPointsLimit} 点，ok=${atCap.ok}`,
+  )
+
+  const overCap = writeElementDetailed(pathDoc, pathElement('p-over-cap', pathLimit + 1), undefined, {
+    maxPathPoints: pathLimit,
+  })
+  check(
+    'path-points-limit-blocks-new-path',
+    overCap.ok === false &&
+      overCap.reason === 'path-points-exceeded' &&
+      overCap.pathPoints === pathLimit + 1 &&
+      !elementsMap(pathDoc).has('p-over-cap'),
+    `reason=${overCap.reason} points=${overCap.pathPoints} 未写入=${!elementsMap(pathDoc).has('p-over-cap')}`,
+  )
+
+  // ⚠️ 与元素数限额**刻意不同**：修改已有 path 也被拒。
+  // 否则「先建一条 5 点的短路径，再无限追加点」就能绕过配额。
+  const growAttempt = writeElementDetailed(
+    pathDoc,
+    { ...pathElement('p-at-cap', pathLimit + 10) },
+    undefined,
+    { maxPathPoints: pathLimit },
+  )
+  check(
+    'path-points-limit-blocks-update-existing',
+    growAttempt.ok === false && growAttempt.reason === 'path-points-exceeded',
+    `改已有 path reason=${growAttempt.reason}`,
+  )
+
+  // limit = 0 → 不限制
+  const freePathDoc = createDoc()
+  const freePath = writeElementDetailed(freePathDoc, pathElement('p-free', 500), undefined, {
+    maxPathPoints: 0,
+  })
+  check(
+    'path-points-limit-zero-means-unlimited',
+    freePath.ok === true && freePath.pathPoints === 500,
+    `写入 ${freePath.pathPoints} 点，ok=${freePath.ok}`,
+  )
+
+  // 点数统计必须准确（增量维护出来的，不是每次全表扫）
+  const stats = pathPointsStats(pathDoc, pathLimit)
+  check(
+    'path-points-stats-counts-accurately',
+    stats.pathElements === 1 &&
+      stats.totalPoints === pathLimit &&
+      stats.maxPoints === pathLimit &&
+      stats.oversized === 0,
+    `pathElements=${stats.pathElements} total=${stats.totalPoints} max=${stats.maxPoints} oversized=${stats.oversized}`,
+  )
+  const statsTight = pathPointsStats(pathDoc, 2)
+  check(
+    'path-points-stats-detects-oversized',
+    statsTight.oversized === 1 && countOversizedPaths(pathDoc, 2) === 1,
+    `把上限收到 2 点后 oversized=${statsTight.oversized}`,
+  )
+
+  // 增量追加入口：追加也走同一套限额
+  const appendDoc = createDoc()
+  writeElement(appendDoc, pathElement('p-append', 2))
+  const appendOk = appendPathPoints(appendDoc, 'p-append', mkPoints(2), undefined, {
+    maxPathPoints: 4,
+  })
+  const appendOver = appendPathPoints(appendDoc, 'p-append', mkPoints(3), undefined, {
+    maxPathPoints: 4,
+  })
+  const storedPoints = elementsMap(appendDoc).get('p-append')?.get('points')
+  check(
+    'append-path-points-enforces-limit',
+    appendOk.ok === true &&
+      appendOver.ok === false &&
+      appendOver.reason === 'path-points-exceeded' &&
+      storedPoints instanceof Y.Array &&
+      storedPoints.length === 8,
+    `追加 2 点 ok=${appendOk.ok}；再追加 3 点（上限 4）reason=${appendOver.reason}；实际长度 ${storedPoints?.length}`,
+  )
+
+  // 形状校验（不是配额）：奇数长度 / NaN → bad-points
+  const oddDoc = createDoc()
+  const odd = writeElementDetailed(
+    oddDoc,
+    { ...pathElement('p-odd', 2), points: [1, 2, 3] },
+    undefined,
+    { maxPathPoints: 100 },
+  )
+  const nanDoc = createDoc()
+  const nan = writeElementDetailed(
+    nanDoc,
+    { ...pathElement('p-nan', 2), points: [1, NaN, 3, 4] },
+    undefined,
+    { maxPathPoints: 100 },
+  )
+  check(
+    'path-points-shape-validation',
+    odd.ok === false &&
+      odd.invalidReason === 'bad-points' &&
+      nan.ok === false &&
+      nan.invalidReason === 'bad-points',
+    `奇数长度 reason=${odd.invalidReason}；含 NaN reason=${nan.invalidReason}`,
+  )
+
+  // 归一化：写入普通 number[] 后，文档里必须是 Y.Array（渲染层按 instanceof 读）
+  const normDoc = createDoc()
+  writeElement(normDoc, pathElement('p-norm', 3))
+  const normPoints = elementsMap(normDoc).get('p-norm')?.get('points')
+  check(
+    'path-points-normalized-to-y-array',
+    normPoints instanceof Y.Array && normPoints.length === 6,
+    `存储形态=${normPoints?.constructor?.name} 长度=${normPoints?.length}`,
+  )
+
+  // 纯函数口径
+  const budgetOk = evaluatePathBudget(100, 100)
+  const budgetOver = evaluatePathBudget(101, 100)
+  check(
+    'path-budget-pure-function',
+    budgetOk.ok === true &&
+      budgetOk.exceeded === false &&
+      budgetOver.ok === false &&
+      budgetOver.exceeded === true &&
+      evaluatePathBudget(999, 0).ok === true,
+    `100/100 ok=${budgetOk.ok}；101/100 ok=${budgetOver.ok}；limit=0 不限`,
+  )
+
+
   console.log('\n  B. fuzz：随机畸形 CRDT update')
 
   const goodDoc = createDoc()
@@ -485,6 +653,7 @@ try {
     topic: TOPIC,
     antiEntropyIntervalMs: 0,
     maxElementCount: 5,
+    maxPathPoints: 5,
     onError: reporter,
   })
   const aProvider = new Libp2pYjsProvider(attacker, aDoc, aAware, {
@@ -552,6 +721,42 @@ try {
     `elementLimitExceeded=${vProvider.metrics.elementLimitExceeded}`,
   )
 
+  // ---- 远端写入路径点数超配额 → 同样**只告警、不丢弃** ---------------
+  // 受害者的路径点数上限是 5 点；攻击者塞一条 12 点的路径（24 个数值）。
+  const overPath = writeElement(aDoc, {
+    ...goodElement('atkPath'),
+    id: 'atk-path-over',
+    type: 'path',
+    points: Array.from({ length: 24 }, (_, i) => (i % 2 === 0 ? i : i / 2)),
+  })
+  let pathArrived = false
+  for (let i = 0; i < 50 && !pathArrived; i++) {
+    await sleep(200)
+    pathArrived = elementsMap(vDoc).has('atk-path-over')
+  }
+  check(
+    'remote-oversized-path-is-not-dropped',
+    pathArrived && overPath === true,
+    `远端超限路径${pathArrived ? '已到达' : '未到达'}受害者（不丢弃）`,
+  )
+  check(
+    'remote-oversized-path-reported',
+    vProvider.metrics.pathPointsExceeded >= 1 &&
+      events.some((e) => e.category === 'limit' && e.code === 'path-points-exceeded'),
+    `pathPointsExceeded=${vProvider.metrics.pathPointsExceeded}；事件=${events
+      .map((e) => `${e.category}/${e.code}`)
+      .filter((s) => s.includes('path'))
+      .join(', ') || '（无）'}`,
+  )
+  const vHealth = vProvider.health()
+  check(
+    'health-reports-path-budget',
+    vHealth.maxPathPoints === 5 &&
+      vHealth.pathPoints.oversized >= 1 &&
+      vHealth.pathPoints.maxPoints >= 12,
+    `maxPathPoints=${vHealth.maxPathPoints} oversized=${vHealth.pathPoints.oversized} maxPoints=${vHealth.pathPoints.maxPoints}`,
+  )
+
   // ---- 健康快照 / 指标快照 ------------------------------------------
   const health = vProvider.health()
   check(
@@ -560,10 +765,11 @@ try {
       health.peers >= 1 &&
       health.elements === countElements(vDoc) &&
       health.maxElementCount === 5 &&
+      health.maxPathPoints === 5 &&
       typeof health.errors.guard === 'number' &&
       typeof health.rejected['payload-too-large'] === 'number' &&
       typeof health.bulk.chunksReceived === 'number',
-    `peers=${health.peers} elements=${health.elements} limit=${health.maxElementCount}`,
+    `peers=${health.peers} elements=${health.elements} limit=${health.maxElementCount} pathLimit=${health.maxPathPoints}`,
   )
   const snap = vProvider.metricsSnapshot()
   snap.errorsReported.guard = 999

@@ -37,7 +37,19 @@ import {
   decodeBulkFrame,
   splitIntoChunks,
   countElements,
+  countOversizedPaths,
+  pathPointsStats,
   MAX_ELEMENT_COUNT,
+  MAX_PATH_POINTS,
+  MANIFEST_PROTOCOL,
+  VERSION_PROTOCOL,
+  describeVersionRejection,
+  checkManifestCompatibility,
+  parseRoomManifest,
+  serializeRoomManifest,
+  type ManifestCompatibility,
+  type ManifestRejectionCode,
+  type RoomManifest,
   type Origin,
 } from '@libp2p-whiteboard/core'
 import { RoomGuard, type GuardOptions, type GuardRejectReason } from './guard.js'
@@ -47,6 +59,18 @@ import {
   type ProviderErrorCategory,
   type ProviderErrorEvent,
 } from './errors.js'
+import {
+  ConnectionStatusTracker,
+  backoffDelay,
+  describeProviderError,
+  type ConnectionState,
+  type ConnectionStatus,
+  type StatusListener,
+} from './status.js'
+import { collectTopology } from './topology.js'
+import { ConnectionSweeper, RelayPool } from './resilience.js'
+import { VersionNegotiator } from './version.js'
+import { multiaddr } from '@multiformats/multiaddr'
 
 export const SYNC_PROTOCOL = '/whiteboard/sync/1.0.0'
 export const AWARE_PROTOCOL = '/whiteboard/awareness/1.0.0'
@@ -88,6 +112,42 @@ export interface ProviderMetrics {
   errorsReported: Record<ProviderErrorCategory, number>
   /** 远端写入导致元素数超出配额的事件次数（只告警、不丢弃，详见 limits.ts） */
   elementLimitExceeded: number
+  /** 远端写入导致路径点数超出配额的事件次数（只告警、不丢弃，详见 limits.ts） */
+  pathPointsExceeded: number
+  /** 房间人数超限的事件次数（M8；只告警不踢人） */
+  peerLimitExceeded: number
+  /** 因房间清单不兼容而被拒绝的 peer 数（M9） */
+  manifestRejections: number
+  /** 因违反房间清单配额而被断连的发布者数（M9；数据保留不丢弃） */
+  quotaViolations: number
+  /** relay 故障转移次数（M10；切换到另一个 relay 的次数） */
+  relayFailovers: number
+  /** relay 拨号失败次数（M10） */
+  relayDialFailures: number
+  /** 被判定为僵尸/慢节点并清理的连接数（M10） */
+  stalePeersDisconnected: number
+  /** 僵尸清理时**真正断开**的连接条数（M10） */
+  staleConnectionsClosed: number
+  /** 心跳探测成功次数（M10） */
+  heartbeatsSent: number
+  /** 心跳探测失败次数（M10） */
+  heartbeatTimeouts: number
+  /** 断线（房内无 peer）期间发生的本地编辑次数（M10） */
+  localEditsWhileOffline: number
+  /** 追平（catch-up）同步成功完成的次数（M10） */
+  catchUpRuns: number
+  /** 追平同步失败的次数（M10） */
+  catchUpFailures: number
+  /** 主动存活性探测（provider 层 sync 往返）的次数（M10） */
+  peerProbes: number
+  /** 主动存活性探测判定「对端已死」的次数（M10） */
+  peerProbeFailures: number
+  /** 因为探测成功而**免于**被清理的对端数（M10；安静房间里的健康对端） */
+  peerProbesRescued: number
+  /** 协议版本协商次数（M11） */
+  versionNegotiations: number
+  /** 协议版本不兼容（无共同版本）的次数（M11） */
+  versionIncompatibilities: number
 }
 
 export interface ProviderOptions extends GuardOptions {
@@ -111,6 +171,105 @@ export interface ProviderOptions extends GuardOptions {
   onError?: ErrorReporter
   /** 元素数配额（默认 `MAX_ELEMENT_COUNT` = 20 万）；传 0 或负数 = 不限制 */
   maxElementCount?: number
+  /**
+   * 单条路径点数配额（默认 `MAX_PATH_POINTS` = 2 万**点**）。
+   * 传 0 或负数 = 不限制。
+   */
+  maxPathPoints?: number
+  /**
+   * 连接状态变化回调（M7 落地）。
+   *
+   * 传了就订阅；不传则状态仍然内部维护（`provider.status()` 可读），
+   * 只是没有推送。**回调抛异常不会影响 Provider 主流程。**
+   */
+  onStatus?: StatusListener
+  /**
+   * 运行期自动重连的最大尝试次数（M7 落地）。
+   *
+   * 0 或负数 = **关闭自动重连**（默认关闭，保持 M1–M6 的既有行为不变）。
+   */
+  reconnectMaxAttempts?: number
+  /** 自动重连的退避基数（毫秒），默认 1000 */
+  reconnectBaseDelayMs?: number
+  /** 自动重连的退避上限（毫秒），默认 30_000 */
+  reconnectMaxDelayMs?: number
+  /**
+   * 房间人数上限（M8 落地）。
+   *
+   * `0` 或负数 = **不限制**（默认，保持既有行为不变）。
+   * 超过上限时只**计数与上报**，不踢人、不丢数据 ——
+   * 真正的准入拒绝在 M9 的房间清单里做（那里才有版本协商的上下文）。
+   */
+  maxPeers?: number
+  /**
+   * 房间清单（M9 落地）。
+   *
+   * 传了就意味着「本节点加入了带清单的房间」：
+   * - 入房前先与对端交换清单，**不兼容就明确拒绝**（断连 + 报错 + 状态转 failed）；
+   * - 清单里的配额是**房间级契约**，远端写入越过配额 → **断连该发布者**
+   *   （数据**保留不丢弃**，避免 CRDT 分歧）。
+   *
+   * 不传 = 沿用 M1–M8 的行为（超配额只告警、不踢人）。
+   */
+  manifest?: RoomManifest
+  /**
+   * relay 候选地址（M10 落地）。
+   *
+   * 传了就意味着「本节点通过这些 relay 接入房间所在的网络」。
+   * Provider 会维护一份**带健康度的 relay 池**：某个 relay 拨不通时
+   * 自动切到下一个（`relayFailovers` 计数），并在
+   * `health().resilience.relays` 里暴露当前选中的那个。
+   *
+   * 不传 = 不做 relay 故障转移（沿用 M1–M9 行为）。
+   */
+  relays?: string[]
+  /** relay 连续失败多少次判为 down（M10；默认 2，传 1 = 失败一次就切走） */
+  relayFailureThreshold?: number
+  /** relay 判 down 后的冷却时长（毫秒，M10；默认 30_000） */
+  relayCooldownMs?: number
+  /** 单个 relay 的拨号超时（毫秒，M10；默认 5_000） */
+  relayDialTimeoutMs?: number
+  /**
+   * 对端静默多久算「僵尸/慢节点」的**候选**（毫秒，M10；默认 60_000）。
+   *
+   * 口径：**看 provider 层的静默**，不是看 TCP 还在不在。
+   * TCP 活着但对端已经不再参与房间协作（provider 停了 / 卡死 / 网络黑洞），
+   * 同样属于要清理的对象。
+   *
+   * ⚠️ 静默**只是候选**：安静房间里没人画画的健康对端同样会静默。
+   * 因此判定僵尸还必须满足「**主动探测失败**」
+   * （见 `peerProbeTimeoutMs`）。
+   */
+  peerTimeoutMs?: number
+  /**
+   * 主动存活性探测的超时（毫秒，M10；默认 3_000）。
+   *
+   * 探测方式：与对端做一次 **provider 层 sync 往返**
+   * （走 `/whiteboard/sync/1.0.0`）。对端还活着 → 会回帧；
+   * provider 已停 / 卡死 → 连协议都不认，探测必然失败。
+   */
+  peerProbeTimeoutMs?: number
+  /** 心跳探测间隔（毫秒，M10；默认 0 = 关闭） */
+  heartbeatIntervalMs?: number
+  /** 僵尸连接巡检间隔（毫秒，M10；默认 0 = 关闭） */
+  sweepIntervalMs?: number
+  /**
+   * 房间成员变化时是否自动追平（M10；默认开）。
+   *
+   * 对端重新加入房间（或被判定为僵尸后回来）时，
+   * 立刻把断线期间攒下的本地编辑补给它，
+   * 而不是干等 30s 的 anti-entropy 兜底。
+   */
+  autoCatchUp?: boolean
+  /**
+   * 本节点支持的协议版本列表（M11；默认 `SUPPORTED_PROTOCOL_VERSIONS`）。
+   *
+   * 协商时与对端取**最高共同版本**；没有共同版本 → 判定为不兼容，
+   * 该 peer 的数据一律不落地（与 M9 同一口径）。
+   */
+  protocolVersions?: readonly string[]
+  /** 协议版本协商握手的超时（毫秒，M11；默认 3_000） */
+  versionTimeoutMs?: number
 }
 
 /** 一次主动同步（入房 / 重连）的结果 */
@@ -137,6 +296,18 @@ export interface AntiEntropyReport {
   errors: number
 }
 
+/** 一次 relay 故障转移的结果（M10） */
+export interface RelayConnectResult {
+  /** 选中的 relay（null = 一个都没连上） */
+  relay: string | null
+  /** 是否连上了 */
+  connected: boolean
+  /** 本轮尝试过的地址（按尝试顺序） */
+  attempted: string[]
+  /** 本轮发生的故障转移次数 */
+  failovers: number
+}
+
 /** 健康快照（监控 / 状态栏用） */
 export interface ProviderHealth {
   /** Provider 是否在运行 */
@@ -149,10 +320,33 @@ export interface ProviderHealth {
   maxElementCount: number
   /** 远端写入导致超配额的事件次数 */
   elementLimitExceeded: number
+  /** 生效的路径点数配额（点） */
+  maxPathPoints: number
+  /** 远端写入导致路径点数超配额的事件次数 */
+  pathPointsExceeded: number
+  /** 当前文档里的路径点数统计 */
+  pathPoints: {
+    pathElements: number
+    totalPoints: number
+    maxPoints: number
+    oversized: number
+  }
   /** 按分类计数的错误条数 */
   errors: Record<ProviderErrorCategory, number>
   /** 按原因分类的守卫拒绝条数 */
   rejected: Record<GuardRejectReason, number>
+  /** 生效的房间人数上限（<= 0 表示不限制） */
+  maxPeers: number
+  /** 房间人数超限的事件次数 */
+  peerLimitExceeded: number
+  /** 房间拓扑快照（M8） */
+  topology: {
+    peers: number
+    direct: number
+    relayed: number
+    unknown: number
+    connections: number
+  }
   /** bulk 分片通道的计数 */
   bulk: {
     transfersSent: number
@@ -160,6 +354,36 @@ export interface ProviderHealth {
     chunksReceived: number
     transfersReceived: number
     rejected: number
+  }
+  /** 韧性快照（M10） */
+  resilience: {
+    /** relay 池的当前状态 */
+    relays: {
+      size: number
+      healthy: number
+      degraded: number
+      down: number
+      current: string | null
+    }
+    /** 当前被跟踪的对端数 */
+    trackedPeers: number
+    /** 判定为僵尸（静默超时）的对端数 */
+    stalePeers: number
+    /** 断线期间攒下、尚未追平的本地编辑条数 */
+    pendingLocalEdits: number
+  }
+  /** 协议版本协商快照（M11） */
+  protocol: {
+    /** 本端支持的协议版本 */
+    localVersions: string[]
+    /** 已成功协商的 peer 数 */
+    peers: number
+    /** peerId → 协商出的版本 */
+    versions: Record<string, string>
+    /** 判定为不兼容的 peer 数 */
+    incompatible: number
+    /** 不兼容的 peerId 列表 */
+    incompatiblePeers: string[]
   }
 }
 
@@ -221,10 +445,40 @@ export class Libp2pYjsProvider {
     bulkRejected: 0,
     errorsReported: emptyErrorCounts(),
     elementLimitExceeded: 0,
+    pathPointsExceeded: 0,
+    peerLimitExceeded: 0,
+    manifestRejections: 0,
+    quotaViolations: 0,
+    relayFailovers: 0,
+    relayDialFailures: 0,
+    stalePeersDisconnected: 0,
+    staleConnectionsClosed: 0,
+    heartbeatsSent: 0,
+    heartbeatTimeouts: 0,
+    localEditsWhileOffline: 0,
+    catchUpRuns: 0,
+    catchUpFailures: 0,
+    peerProbes: 0,
+    peerProbeFailures: 0,
+    peerProbesRescued: 0,
+    versionNegotiations: 0,
+    versionIncompatibilities: 0,
   }
 
   /** 房间守卫：鉴权 + 限流 + 体积上限 */
   readonly guard: RoomGuard
+
+  /**
+   * 连接状态机（M7 落地）。
+   *
+   * 状态迁移的触发点：
+   * - `start()` → `connecting`
+   * - 与房内 peer 同步成功 → `connected`
+   * - 房内 peer 全部掉线 → `reconnecting`（并按退避节奏重试）
+   * - 重试耗尽 → `offline`
+   * - 确定性失败（鉴权/配额类致命错误）→ `failed`
+   */
+  readonly status = new ConnectionStatusTracker()
 
   private readonly syncTimeoutMs: number
   private readonly antiEntropyIntervalMs: number
@@ -237,6 +491,26 @@ export class Libp2pYjsProvider {
   private readonly onError?: ErrorReporter
   /** 元素数配额（<= 0 表示不限制） */
   private readonly maxElementCount: number
+  /** 单条路径点数配额（<= 0 表示不限制，单位：点） */
+  private readonly maxPathPoints: number
+  /** 自动重连的最大尝试次数（<= 0 表示关闭） */
+  private readonly reconnectMaxAttempts: number
+  /** 自动重连的退避基数（毫秒） */
+  private readonly reconnectBaseDelayMs: number
+  /** 自动重连的退避上限（毫秒） */
+  private readonly reconnectMaxDelayMs: number
+  /** 已发生的重连尝试次数 */
+  private reconnectAttempt = 0
+  /** 重连定时器 */
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null
+  /** 已取消订阅的状态回调 */
+  private unsubscribeStatus: (() => void) | null = null
+  /** 房间人数上限（<= 0 表示不限制） */
+  private readonly maxPeers: number
+  /** 上一次已上报的成员数（用于只报增量） */
+  private lastPeerCount = 0
+  /** 上一次已上报的「超限路径条数」（用于只报增量，避免重复刷屏） */
+  private lastOversizedPaths = 0
   private antiEntropyTimer: ReturnType<typeof setInterval> | null = null
   private initialSyncTimer: ReturnType<typeof setTimeout> | null = null
   /** 已完成过一次主动同步的 peer，避免重复拨号 */
@@ -245,6 +519,8 @@ export class Libp2pYjsProvider {
   private peerConnectHandler: ((evt: any) => void) | null = null
   /** peer:disconnect 监听器（stop 时要摘掉） */
   private peerDisconnectHandler: ((evt: any) => void) | null = null
+  /** subscription-change 监听器（stop 时要摘掉，M8 人数配额用） */
+  private subscriptionChangeHandler: ((evt: any) => void) | null = null
   /**
    * doc 'update' 监听器（stop 时要摘掉）。
    *
@@ -260,6 +536,52 @@ export class Libp2pYjsProvider {
   /** bulk 传输编号（同一流内唯一） */
   private bulkTransferSeq = 0
   private running = false
+  /** 房间清单（M9）；null = 不带清单（沿用 M1–M8 行为） */
+  private readonly manifest: RoomManifest | null
+  /** 清单的线缆字节（UTF-8 JSON），预先编码好避免每次交换都重新序列化 */
+  private readonly manifestPayload: Uint8Array | null
+  /** 已完成清单协商的 peer */
+  private readonly negotiatedPeers = new Set<string>()
+  /** 因清单不兼容被拒绝的 peer（不再同步、不再接受其数据） */
+  private readonly rejectedPeers = new Set<string>()
+  /** 元素数配额是否已被突破（跨线那一次才断连发布者，之后只记录不重复断） */
+  private elementQuotaBreached = false
+  /** 路径点数配额是否已被突破 */
+  private pathQuotaBreached = false
+  // ------------------------------------------------------------------
+  // M10：韧性（relay 故障转移 / 僵尸清理 / 断线追平）
+  // ------------------------------------------------------------------
+
+  /** relay 健康度池（M10；公开，便于运维直接读状态） */
+  readonly relays: RelayPool
+  /** 对端活动跟踪器（M10；公开，僵尸判定的依据） */
+  readonly sweeper = new ConnectionSweeper()
+  /** 协议版本协商器（M11；公开，可直接读协商结果） */
+  readonly versions: VersionNegotiator
+  /** relay 拨号超时（毫秒） */
+  private readonly relayDialTimeoutMs: number
+  /** 对端静默超时（毫秒；静默只是「候选」，还要探测确认） */
+  private readonly peerTimeoutMs: number
+  /** 主动存活性探测超时（毫秒） */
+  private readonly peerProbeTimeoutMs: number
+  /** 每个对端最近一次探测时间（用于限流，避免每次巡检都打一次流） */
+  private readonly lastProbeAt = new Map<string, number>()
+  /** 心跳探测间隔（毫秒；0 = 关闭） */
+  private readonly heartbeatIntervalMs: number
+  /** 僵尸巡检间隔（毫秒；0 = 关闭） */
+  private readonly sweepIntervalMs: number
+  /** 是否在房间成员变化时自动追平 */
+  private readonly autoCatchUp: boolean
+  /** 断线期间攒下、尚未追平的本地编辑条数 */
+  private pendingLocalEdits = 0
+  /** 心跳定时器 */
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null
+  /** 僵尸巡检定时器 */
+  private sweepTimer: ReturnType<typeof setInterval> | null = null
+  /** 追平同步的防抖定时器 */
+  private catchUpTimer: ReturnType<typeof setTimeout> | null = null
+  /** 追平同步是否已在进行（避免并发叠加） */
+  private catchUpInFlight = false
 
   constructor(
     private readonly node: any,
@@ -283,6 +605,60 @@ export class Libp2pYjsProvider {
     this.awarenessExchange = options.awarenessExchange ?? true
     this.onError = options.onError
     this.maxElementCount = options.maxElementCount ?? MAX_ELEMENT_COUNT
+    this.maxPathPoints = options.maxPathPoints ?? MAX_PATH_POINTS
+    this.reconnectMaxAttempts = options.reconnectMaxAttempts ?? 0
+    this.reconnectBaseDelayMs = options.reconnectBaseDelayMs ?? 1_000
+    this.reconnectMaxDelayMs = options.reconnectMaxDelayMs ?? 30_000
+    this.maxPeers = options.maxPeers ?? 0
+    // M9：清单里的配额是**房间级契约**，优先级高于本地选项
+    this.manifest = options.manifest ?? null
+    this.manifestPayload = this.manifest
+      ? new TextEncoder().encode(serializeRoomManifest(this.manifest))
+      : null
+    if (this.manifest) {
+      this.maxElementCount = this.manifest.maxElementCount
+      this.maxPathPoints = this.manifest.maxPathPoints
+      this.maxPeers = this.manifest.maxPeers
+    }
+    if (options.onStatus) {
+      this.unsubscribeStatus = this.status.onChange(options.onStatus)
+    }
+    // M10：relay 池 / 韧性参数
+    this.relays = new RelayPool(options.relays ?? [], {
+      ...(options.relayFailureThreshold !== undefined
+        ? { failureThreshold: options.relayFailureThreshold }
+        : {}),
+      ...(options.relayCooldownMs !== undefined ? { cooldownMs: options.relayCooldownMs } : {}),
+    })
+    this.relayDialTimeoutMs = options.relayDialTimeoutMs ?? 5_000
+    this.peerTimeoutMs = options.peerTimeoutMs ?? 60_000
+    this.peerProbeTimeoutMs = options.peerProbeTimeoutMs ?? 3_000
+    this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? 0
+    this.sweepIntervalMs = options.sweepIntervalMs ?? 0
+    this.autoCatchUp = options.autoCatchUp ?? true
+    // M11：协议版本协商器（协商失败 ≠ 不兼容，只有真的没有共同版本才拒绝对端）
+    this.versions = new VersionNegotiator(this.node, {
+      timeoutMs: options.versionTimeoutMs,
+      ...(options.protocolVersions ? { supportedVersions: options.protocolVersions } : {}),
+    })
+  }
+
+  /**
+   * 当前连接状态快照（M7 落地）。
+   *
+   * @returns 状态机快照（深拷贝）
+   */
+  statusSnapshot(): ConnectionStatus {
+    return this.status.snapshot()
+  }
+
+  /**
+   * 订阅连接状态变化（M7 落地）。
+   *
+   * @returns 取消订阅函数
+   */
+  onStatus(cb: StatusListener): () => void {
+    return this.status.onChange(cb)
   }
 
   async start(): Promise<void> {
@@ -290,10 +666,18 @@ export class Libp2pYjsProvider {
     pubsub.subscribe(this.topic)
     pubsub.subscribe(this.awareTopic)
     this.running = true
+    // M7：入房即进入「连接中」，等到真正同步上对端才转 `connected`
+    this.status.transition('connecting', '正在接入房间')
 
     // 增量广播：本地变更 → topic
     this.docUpdateHandler = (update: Uint8Array, origin: unknown) => {
       if (origin === ORIGIN.GOSSIPSUB || origin === ORIGIN.SYNC || origin === ORIGIN.SNAPSHOT) return
+      // M10：断线期间（房内一个 peer 都没有）的本地编辑要**记账**，
+      // 否则「重连后追平」既没有触发条件，也没有可观测的结果。
+      if (this.roomPeerCount() === 0) {
+        this.pendingLocalEdits++
+        this.metrics.localEditsWhileOffline++
+      }
       safePublish(pubsub, this.topic, update, (err) => {
         this.metrics.publishErrors++
         this.report('publish', 'publish-failed', '向主 topic 广播失败', { detail: err })
@@ -305,12 +689,24 @@ export class Libp2pYjsProvider {
       const detail = evt.detail
       if (detail.topic === this.topic) {
         if (!this.acceptMessage(detail, 'topic')) return
+        // M9：**被拒绝的对端的数据一律不落地**。
+        // 清单不兼容时对方已经明确被拒（rejectedPeers），
+        // 但 gossipsub 的连接拆解有延迟 —— 不加这道闸，
+        // 「拒绝」就只是断了个连接，内容其实已经流进来了。
+        const publisher = detail.from ? String(detail.from) : undefined
+        if (publisher && this.rejectedPeers.has(publisher)) return
+        // M10：收到对端数据 = 对端还活着（僵尸判定的依据）
+        if (publisher) this.sweeper.touch(publisher)
         const data = toBytes(detail.data)
         Y.applyUpdate(this.doc, data, ORIGIN.GOSSIPSUB as unknown as Origin)
         this.metrics.appliedUpdates++
-        this.checkRemoteElementBudget()
+        // M9：发布者（gossipsub 消息的 from 字段）= 越限时要断连的那一方
+        this.checkRemoteElementBudget(publisher)
+        this.checkRemotePathBudget(publisher)
       } else if (detail.topic === this.awareTopic) {
         if (!this.acceptMessage(detail, 'awareness')) return
+        if (detail.from && this.rejectedPeers.has(String(detail.from))) return
+        if (detail.from) this.sweeper.touch(String(detail.from))
         awarenessProtocol.applyAwarenessUpdate(
           this.awareness,
           toBytes(detail.data),
@@ -339,6 +735,12 @@ export class Libp2pYjsProvider {
       // 这里做白名单与**体积**判定，不再验签（流协议没有 gossipsub 的签名）。
       if (!this.acceptStream(connection)) return
       const peer = connection?.remotePeer ? String(connection.remotePeer) : undefined
+      // M9：**被拒绝的对端的数据一律不落地**（gossipsub 通道已有同样的闸）。
+      // 清单不兼容时对方已进 rejectedPeers，但 sync 流可能已经在途 ——
+      // 不在这里拦住，就等于「拒绝了房间，却把房间的数据收了」。
+      if (peer && this.rejectedPeers.has(peer)) return
+      // M10：对端在 sync 流上有往来 = 还活着
+      if (peer) this.sweeper.touch(peer)
       const reader = new FrameReader()
       /** 本条流的 bulk 重组器（每条流一个） */
       const assembler = new BulkAssembler(this.guard.maxStreamBytes)
@@ -375,7 +777,8 @@ export class Libp2pYjsProvider {
 
             const { type, reply } = readSyncFrame(frame, this.doc)
             if (reply) this.sendSyncPayload(stream, reply)
-            this.checkRemoteElementBudget()
+            this.checkRemoteElementBudget(peer)
+            this.checkRemotePathBudget(peer)
             if (type === SYNC_MESSAGE.STEP1) {
               // 对端给了我们的 state vector：再发一次自己的 step1，
               // 让对端也能把差量发给我们（双向同步的另一半）
@@ -392,6 +795,10 @@ export class Libp2pYjsProvider {
     await this.node.handle(AWARE_PROTOCOL, async (stream: AnyStream, connection: any) => {
       if (!this.acceptStream(connection)) return
       const peer = connection?.remotePeer ? String(connection.remotePeer) : undefined
+      // M9：与 sync / gossipsub 同一口径——被拒对端的 awareness 不落地
+      if (peer && this.rejectedPeers.has(peer)) return
+      // M10：对端在 awareness 流上有往来 = 还活着
+      if (peer) this.sweeper.touch(peer)
       // 重连/晚加入的「全量补发」（DESIGN.md §2 M8）：
       // awareness 是 best-effort 的瞬态数据，对端刚连上时手里没有我们的状态，
       // 因此一旦对方拨了 awareness 流，就把本地**全量**状态推过去。
@@ -418,11 +825,68 @@ export class Libp2pYjsProvider {
       }
     })
 
+    // M9：房间清单交换（**独立协议**，先于任何 CRDT 数据交换）
+    //
+    // 为什么不用 sync 协议带：清单必须在**任何数据进来之前**核对完，
+    // 不兼容的话一个字节的 CRDT 数据都不该落地。sync 协议里塞清单
+    // 会让「先同步后核对」变成默认路径 —— 那正是要避免的。
+    await this.node.handle(MANIFEST_PROTOCOL, async (stream: AnyStream, connection: any) => {
+      if (!this.acceptStream(connection)) return
+      const peer = connection?.remotePeer ? String(connection.remotePeer) : undefined
+      if (!peer) return
+      const reader = new FrameReader()
+      try {
+        for await (const chunk of stream) {
+          reader.push(toBytes(chunk))
+          for (const frame of reader.frames()) {
+            const remote = parseRoomManifest(new TextDecoder().decode(frame))
+            const verdict = this.negotiateManifest(peer, remote)
+            // 把本节点的清单回过去，让对端也能核对
+            if (this.manifestPayload) {
+              try {
+                await stream.send(encodeFrame(this.manifestPayload))
+              } catch {
+                // 忽略：对端可能已经走了
+              }
+            }
+            if (!verdict.compatible) {
+              await this.disconnectPeer(peer)
+              return
+            }
+            return
+          }
+        }
+      } catch (err) {
+        // 主动断连（abort）会把本节点自己正在读的那条流也打断 —— 那不是错误。
+        if (peer && this.rejectedPeers.has(peer)) return
+        this.metrics.streamErrors++
+        this.report('stream', 'manifest-stream-error', '清单流中断', { peer, detail: err })
+      }
+    })
+
+    // M11：协议版本协商协议（独立协议，握手快、失败要尽早暴露）
+    try {
+      await this.node.handle(VERSION_PROTOCOL, async (stream: AnyStream, connection: any) => {
+        const peer = connection?.remotePeer ? String(connection.remotePeer) : undefined
+        await this.versions.handleStream(stream)
+        if (peer) this.sweeper.touch(peer)
+      })
+    } catch {
+      // 忽略：协商不可用时按「老节点」处理，不阻塞其他功能
+    }
+
     // 重连：libp2p 的 'peer:connect' 事件的 detail 就是 PeerId（3.x 实测）
     this.peerConnectHandler = (evt: any) => {
       const peerId = evt?.detail
       if (!peerId) return
+      // M10：新连接建立时**只刷新已在册的房间对端**。
+      // ⚠️ 不能对所有新连接都 touch：relay / bootstrap 节点也会连上来，
+      // 它们不是房间成员，把它们记进活动表会让僵尸巡检去断开 relay 连接。
+      if (this.sweeper.peers().includes(String(peerId))) {
+        this.sweeper.touch(String(peerId))
+      }
       void this.onPeerConnected(peerId)
+      this.checkPeerBudget()
     }
     try {
       this.node.addEventListener?.('peer:connect', this.peerConnectHandler)
@@ -438,6 +902,11 @@ export class Libp2pYjsProvider {
       const peerId = evt?.detail
       if (!peerId) return
       this.syncedPeers.delete(String(peerId))
+      // M11：对端断开 → 忘掉它的版本协商结果（下次连上要重新谈）
+      this.versions.forget(String(peerId))
+      this.checkPeerBudget()
+      // M7：房内一个 peer 都不剩了 → 进入重连节奏
+      this.maybeReconnect()
     }
     try {
       this.node.addEventListener?.('peer:disconnect', this.peerDisconnectHandler)
@@ -445,7 +914,37 @@ export class Libp2pYjsProvider {
       // 忽略
     }
 
+    // M8：房间成员数变化 → 重算人数配额。
+    // ⚠️ 只靠 peer:connect / peer:disconnect **不够**：
+    // 两个节点可能早就连上了，其中一个**后来**才订阅房间 topic，
+    // 这时不会产生新的 peer:connect 事件，人数却实实在在变了。
+    // gossipsub 的 'subscription-change' 才是成员增减的正确信号源。
+    //
+    // ⚠️ 监听器挂在 **pubsub 服务**上，不是 node 上：
+    // 实测（libp2p 3.6.2 + @libp2p/gossipsub 17.2.9）——
+    // GossipSub 自带 TypedEventEmitter，它的 'subscription-change' **不会**
+    // 转发到 node 的事件总线；挂在 node 上永远收不到（探测已验证）。
+    this.subscriptionChangeHandler = (evt: any) => {
+      const detail = evt?.detail
+      const subs = detail?.subscriptions
+      // 只关心**本房间 topic** 的订阅变化
+      if (Array.isArray(subs) && !subs.some((s: any) => s?.topic === this.topic)) return
+      this.checkPeerBudget()
+      // M10：成员增减 → 决定是否追平
+      this.handleSubscriptionChange(detail)
+    }
+    try {
+      this.node.services?.pubsub?.addEventListener?.(
+        'subscription-change',
+        this.subscriptionChangeHandler,
+      )
+    } catch {
+      // 忽略：退化成只靠连接事件 + anti-entropy 兜底
+    }
+
     this.startAntiEntropy()
+    this.startHeartbeat()
+    this.startSweeper()
     this.scheduleInitialSync()
   }
 
@@ -460,6 +959,25 @@ export class Libp2pYjsProvider {
       clearTimeout(this.initialSyncTimer)
       this.initialSyncTimer = null
     }
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer)
+      this.reconnectTimer = null
+    }
+    // M10：心跳 / 僵尸巡检 / 追平防抖定时器
+    if (this.heartbeatTimer !== null) {
+      clearInterval(this.heartbeatTimer)
+      this.heartbeatTimer = null
+    }
+    if (this.sweepTimer !== null) {
+      clearInterval(this.sweepTimer)
+      this.sweepTimer = null
+    }
+    if (this.catchUpTimer !== null) {
+      clearTimeout(this.catchUpTimer)
+      this.catchUpTimer = null
+    }
+    this.catchUpInFlight = false
+    this.reconnectAttempt = 0
     if (this.peerConnectHandler !== null) {
       try {
         this.node.removeEventListener?.('peer:connect', this.peerConnectHandler)
@@ -475,6 +993,17 @@ export class Libp2pYjsProvider {
         // 忽略
       }
       this.peerDisconnectHandler = null
+    }
+    if (this.subscriptionChangeHandler !== null) {
+      try {
+        this.node.services?.pubsub?.removeEventListener?.(
+          'subscription-change',
+          this.subscriptionChangeHandler,
+        )
+      } catch {
+        // 忽略
+      }
+      this.subscriptionChangeHandler = null
     }
 
     // ⚠️ 必须摘掉 doc / pubsub / awareness 上的监听器。
@@ -509,6 +1038,14 @@ export class Libp2pYjsProvider {
     // （离线期间房间里的改动我们一条都没收到），必须重新同步。
     this.syncedPeers.clear()
 
+    // M7：停止后状态回到 `idle`；订阅回调也要摘掉，
+    // 否则 stop 之后状态变化还会推给已经离开的调用方。
+    if (this.unsubscribeStatus !== null) {
+      this.unsubscribeStatus()
+      this.unsubscribeStatus = null
+    }
+    this.status.transition('idle', '已离开房间', 0)
+
     const pubsub = this.node.services.pubsub
     try {
       pubsub.unsubscribe(this.topic)
@@ -526,6 +1063,18 @@ export class Libp2pYjsProvider {
     }
     try {
       await this.node.unhandle?.(AWARE_PROTOCOL)
+    } catch {
+      // 忽略
+    }
+    // M9：清单协议同样要摘掉，否则 start→stop→start 会撞上「协议已注册」
+    try {
+      await this.node.unhandle?.(MANIFEST_PROTOCOL)
+    } catch {
+      // 忽略
+    }
+    // M11：版本协商协议同样要摘掉
+    try {
+      await this.node.unhandle?.(VERSION_PROTOCOL)
     } catch {
       // 忽略
     }
@@ -581,6 +1130,19 @@ export class Libp2pYjsProvider {
     extra?: { peer?: string; detail?: unknown },
   ): void {
     this.metrics.errorsReported[category]++
+    // M7：确定性错误（鉴权不匹配 / 不在白名单）直接进 `failed`，
+    // 重试没有意义，不应该让用户看着「重连中」干等。
+    const desc = describeProviderError({
+      category,
+      code,
+      message,
+      at: Date.now(),
+      ...(extra?.peer !== undefined ? { peer: extra.peer } : {}),
+      ...(extra?.detail !== undefined ? { detail: extra.detail } : {}),
+    })
+    if (desc.fatal) {
+      this.status.transition('failed', desc.message)
+    }
     if (!this.onError) return
     const event: ProviderErrorEvent = {
       category,
@@ -600,18 +1162,711 @@ export class Libp2pYjsProvider {
   /**
    * 远端写入后检查元素数配额。
    *
-   * ⚠️ **只告警、不丢弃**（limits.ts 顶部的口径说明）：
-   * CRDT 语义下丢弃远端写入会与对端产生分歧，且分歧不可修复。
+   * ## 两档口径
+   *
+   * - **没有房间清单**（M1–M8 行为）：⚠️ **只告警、不丢弃**
+   *   （limits.ts 顶部的口径说明：CRDT 语义下丢弃远端写入会与对端产生分歧，
+   *   且分歧不可修复）。
+   * - **有房间清单**（M9）：清单是房间级契约，越线的一方要被**断连**，
+   *   但**数据仍然保留**——断的是「继续写」的权利，不是「已经写下的内容」。
+   *
+   * 只在**跨线的那一次**断连发布者：之后文档已经超限，
+   * 再来一条写入也断一次会把整房的人依次踢光。
+   *
+   * @param publisher 越限写入的发布者（gossipsub 的 from / 流协议的 peer）
    */
-  private checkRemoteElementBudget(): void {
+  private checkRemoteElementBudget(publisher?: string): void {
     if (this.maxElementCount <= 0) return
     const count = countElements(this.doc)
-    if (count <= this.maxElementCount) return
+    if (count <= this.maxElementCount) {
+      this.elementQuotaBreached = false
+      return
+    }
     this.metrics.elementLimitExceeded++
+    const crossed = !this.elementQuotaBreached
+    this.elementQuotaBreached = true
+    if (!this.manifest) {
+      this.report(
+        'limit',
+        'element-count-exceeded',
+        `远端写入使元素数达到 ${count}，超过配额 ${this.maxElementCount}（只告警，不丢弃远端写入）`,
+      )
+      return
+    }
+    if (crossed && publisher) {
+      this.metrics.quotaViolations++
+      this.report(
+        'limit',
+        'quota-violation-elements',
+        `远端写入使元素数达到 ${count}，超过房间清单配额 ${this.maxElementCount}；已断开发送方（数据保留，不丢弃）`,
+        { peer: publisher },
+      )
+      void this.disconnectPeer(publisher)
+      return
+    }
     this.report(
       'limit',
       'element-count-exceeded',
-      `远端写入使元素数达到 ${count}，超过配额 ${this.maxElementCount}（只告警，不丢弃远端写入）`,
+      `远端写入使元素数达到 ${count}，超过房间清单配额 ${this.maxElementCount}（已断开发送方，数据保留）`,
+    )
+  }
+
+  /**
+   * 远端写入后检查**路径点数**配额。
+   *
+   * ⚠️ **不丢弃**（与元素数限额同口径，理由见 limits.ts）：
+   * CRDT 语义下丢弃远端写入会与对端产生分歧，且分歧不可修复。
+   *
+   * 只报**增量**（`oversized - lastOversizedPaths`）：同一条超限路径在后续
+   * 每一次远端 update 时都还在，重复上报会把告警刷爆。
+   *
+   * @param publisher 越限写入的发布者
+   */
+  private checkRemotePathBudget(publisher?: string): void {
+    if (this.maxPathPoints <= 0) return
+    const oversized = countOversizedPaths(this.doc, this.maxPathPoints)
+    if (oversized <= this.lastOversizedPaths) {
+      this.lastOversizedPaths = oversized
+      return
+    }
+    const delta = oversized - this.lastOversizedPaths
+    this.lastOversizedPaths = oversized
+    this.metrics.pathPointsExceeded += delta
+    const stats = pathPointsStats(this.doc, this.maxPathPoints)
+    if (this.manifest && !this.pathQuotaBreached) {
+      this.pathQuotaBreached = true
+      if (publisher) {
+        this.metrics.quotaViolations++
+        this.report(
+          'limit',
+          'quota-violation-path-points',
+          `远端写入使 ${delta} 条路径超出房间清单点数配额 ${this.maxPathPoints}（最大 ${stats.maxPoints} 点）；已断开发送方（数据保留，不丢弃）`,
+          { peer: publisher },
+        )
+        void this.disconnectPeer(publisher)
+        return
+      }
+    }
+    this.report(
+      'limit',
+      'path-points-exceeded',
+      `远端写入使 ${delta} 条路径超出点数配额 ${this.maxPathPoints}（最大 ${stats.maxPoints} 点，只告警，不丢弃远端写入）`,
+    )
+  }
+
+  /**
+   * 断开与某个 peer 的连接（M9 落地）。
+   *
+   * ⚠️ **只断连接，不动数据**：已经写进 doc 的内容原样保留
+   * （CRDT 语义下丢弃远端写入会造成不可修复的分歧）。
+   *
+   * 用「遍历全部连接再比对 remotePeer」而不是 `getConnections(peerId)`：
+   * 后者在不同 libp2p 版本里对入参的要求不一致（有的要 PeerId 对象，
+   * 有的会直接调 `peerId.toBytes()`，传字符串会抛错）。
+   */
+  private async disconnectPeer(peer: string): Promise<void> {
+    this.syncedPeers.delete(peer)
+    this.rejectedPeers.add(peer)
+    try {
+      const connections = this.node.getConnections?.() ?? []
+      for (const conn of connections) {
+        if (String(conn.remotePeer) !== peer) continue
+        try {
+          // ⚠️ 必须用 **abort** 而不是 close()：
+          // libp2p 的 close() 是**优雅**关闭 —— 它会等对方把所有流关完才真正断开。
+          // 清单协商失败时，本节点自己还开着 manifest / sync 流，
+          // close() 会一直挂着 → 连接留着不断 → 「拒绝了却还在一条连接上」。
+          //
+          // ⚠️ abort **不带错误载荷**：libp2p 会把 abort 的 error 抛给
+          // 底层 socket / muxer，若无人监听就会变成未捕获异常直接把进程带走。
+          // 断开的原因已经通过 report() 上报了，这里只管断得干净。
+          conn.abort?.(undefined as unknown as Error)
+        } catch {
+          // 单条连接断不掉就跳过
+        }
+      }
+    } catch {
+      // 忽略：拿不到连接列表就放弃断连（不影响数据）
+    }
+  }
+
+  /**
+   * 房间清单协商（M9 落地）。
+   *
+   * @param peer 对端 peerId
+   * @param remote 对端清单（`null` = 对端没有清单 / 清单无法解析）
+   * @returns 兼容性判定结果；不兼容时**已经**做了上报与状态迁移
+   */
+  private negotiateManifest(peer: string, remote: RoomManifest | null): ManifestCompatibility {
+    if (!this.manifest) {
+      // 本节点没有清单：无法核对口径 → 明确拒绝（而不是「先同步着看」）
+      const verdict: ManifestCompatibility = {
+        compatible: false,
+        code: 'manifest-missing',
+        message: '对方带房间清单，本节点没有，无法核对口径，已拒绝接入',
+      }
+      this.metrics.manifestRejections++
+      this.rejectedPeers.add(peer)
+      this.report('guard', 'manifest-incompatible', verdict.message, { peer })
+      this.status.transition('failed', verdict.message)
+      return verdict
+    }
+    const verdict = checkManifestCompatibility(this.manifest, remote)
+    if (!verdict.compatible) {
+      this.metrics.manifestRejections++
+      this.rejectedPeers.add(peer)
+      this.report('guard', 'manifest-incompatible', verdict.message, { peer })
+      // 明确拒绝：状态机进入 failed，用户能直接看到「为什么没连上」
+      this.status.transition('failed', verdict.message)
+      return verdict
+    }
+    this.negotiatedPeers.add(peer)
+    return verdict
+  }
+
+  /**
+   * 主动发起协议版本协商（M11 落地）。
+   *
+   * ## 口径（与 M9 的清单协商同构，但更宽松）
+   *
+   * - 协商出共同版本 → 放行，继续做清单核对与数据同步。
+   * - **无共同版本** → 判定不兼容：拒绝该对端的数据（`rejectedPeers`），
+   *   上报 `version-incompatible`，状态机进入 `failed`。
+   * - **握手没成**（超时 / 老节点不认 `/whiteboard/version/1.0.0`）→ **不拒绝**。
+   *   老节点不支持协商 ≠ 版本不兼容，拒掉它等于自断手脚。
+   *
+   * @param peer 对端 PeerId **对象**（`dialProtocol` 只认对象）
+   * @param id   对端 peerId 字符串（记账用）
+   * @returns true = 可以继续数据交换；false = 已拒绝该对端
+   */
+  private async negotiateVersionWith(peer: any, id: string): Promise<boolean> {
+    this.metrics.versionNegotiations++
+    const result = await this.versions.negotiate(peer)
+    if (result.version !== null) {
+      // 协商成功：记一次「协商出了版本」
+      return true
+    }
+    if (result.reason === 'no-common-version') {
+      this.metrics.versionIncompatibilities++
+      this.rejectedPeers.add(id)
+      const message = describeVersionRejection('no-common-version')
+      this.report('guard', 'version-incompatible', message, { peer: id })
+      this.status.transition('failed', message)
+      await this.disconnectPeer(id)
+      return false
+    }
+    // 握手没成 / 列表不可解析：放行（老节点也得能协同）
+    this.report(
+      'internal',
+      'version-negotiation-incomplete',
+      describeVersionRejection(result.reason ?? 'handshake-failed'),
+      { peer: id },
+    )
+    return true
+  }
+
+  /**
+   * 主动发起清单交换（M9 落地）。
+   *
+   * @param peer 对端 peerId 对象（dialProtocol 只认 PeerId 对象）
+   * @returns 兼容返回 true；不兼容返回 false（此时已断连并上报）
+   */
+  private async requestManifest(peer: any): Promise<boolean> {
+    if (!this.manifest) return true
+    const id = String(peer)
+    if (this.negotiatedPeers.has(id)) return true
+    if (this.rejectedPeers.has(id)) return false
+    try {
+      const stream = await this.node.dialProtocol(peer, MANIFEST_PROTOCOL, {
+        signal: AbortSignal.timeout(this.syncTimeoutMs),
+      })
+      const reader = new FrameReader()
+      const readFrame = (async (): Promise<RoomManifest | null> => {
+        for await (const chunk of stream) {
+          reader.push(toBytes(chunk))
+          for (const frame of reader.frames()) {
+            return parseRoomManifest(new TextDecoder().decode(frame))
+          }
+        }
+        return null
+      })()
+      if (this.manifestPayload) {
+        await stream.send(encodeFrame(this.manifestPayload))
+      }
+      // ⚠️ 必须给读取设上限：对端不回应时不能无限期挂住
+      const timeout = new Promise<null>((resolve) => {
+        const t = setTimeout(() => resolve(null), this.syncTimeoutMs)
+        ;(t as unknown as { unref?: () => void }).unref?.()
+      })
+      const parsed = await Promise.race([readFrame, timeout])
+      try {
+        await stream.close?.()
+      } catch {
+        // 忽略：关闭失败不影响结果
+      }
+      const verdict = this.negotiateManifest(id, parsed)
+      if (!verdict.compatible) {
+        await this.disconnectPeer(id)
+        return false
+      }
+      return true
+    } catch (err) {
+      // 拿不到清单 = 无法核对 → 按不兼容处理（宁可拒绝，不要带着未知的口径协同）
+      this.metrics.manifestRejections++
+      this.rejectedPeers.add(id)
+      this.report('guard', 'manifest-unreachable', '无法与对端完成房间清单核对，已拒绝接入', {
+        peer: id,
+        detail: err,
+      })
+      this.status.transition('failed', '无法与对端完成房间清单核对，已拒绝接入')
+      return false
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // 韧性（M10 落地）：relay 故障转移 / 僵尸清理 / 断线追平
+  // ------------------------------------------------------------------
+
+  /**
+   * 房间成员变化时的处理（M10）。
+   *
+   * - **对端离开**（subscribe = false）：把它从「已同步」名单里摘掉。
+   *   不摘的话，它再回来时 `syncWithRoomPeers()` 会因为「同步过一次」直接跳过，
+   *   **断线期间攒下的编辑就永远补不过去**。
+   * - **对端加入**（subscribe = true）且还没同步过：排一次追平同步。
+   */
+  private handleSubscriptionChange(detail: any): void {
+    if (!this.autoCatchUp) return
+    const subs = detail?.subscriptions
+    if (!Array.isArray(subs)) return
+    const peerId = detail?.peerId ? String(detail.peerId) : ''
+    if (!peerId || peerId === String(this.node.peerId)) return
+    // ⚠️ 同一个 topic 可能出现多条（一次事件里既有退订又有订阅），
+    // 因此不能只看「第一条匹配」——只要**还有一条**是订阅状态，就认为对方还在房间里。
+    const mine = subs.filter((s: any) => s?.topic === this.topic)
+    if (mine.length === 0) return
+    const stillSubscribed = mine.some((s: any) => s?.subscribe === true)
+    if (!stillSubscribed) {
+      // 对端离开房间：把「已同步」的记账清掉，
+      // 不摘的话，它再回来时 `syncWithRoomPeers()` 会因为「同步过一次」直接跳过，
+      // **断线期间攒下的编辑就永远补不过去**。
+      this.syncedPeers.delete(peerId)
+      this.sweeper.forget(peerId)
+      return
+    }
+    if (this.syncedPeers.has(peerId)) return
+    if (this.rejectedPeers.has(peerId)) return
+    this.scheduleCatchUp()
+  }
+
+  /** 排一次追平同步（防抖，避免成员批量变化时叠加多轮同步） */
+  private scheduleCatchUp(): void {
+    if (this.catchUpTimer !== null) return
+    this.catchUpTimer = setTimeout(() => {
+      this.catchUpTimer = null
+      void this.catchUpWithRoomPeers()
+    }, 500)
+    this.unrefTimer(this.catchUpTimer)
+  }
+
+  /**
+   * 追平同步：把房间内**还没同步过**的 peer 同步一遍。
+   *
+   * 用途：某个 peer 掉线期间我们攒下的本地编辑，
+   * 在它重新加入房间后**立刻**补给它，而不是干等 30s 的 anti-entropy。
+   *
+   * @returns 本轮的候选 peer 数、成功数与失败数
+   */
+  async catchUpWithRoomPeers(): Promise<SyncSummary> {
+    if (!this.running) return { candidates: 0, synced: 0, errors: 0 }
+    if (this.catchUpInFlight) return { candidates: 0, synced: 0, errors: 0 }
+    this.catchUpInFlight = true
+    try {
+      const summary = await this.syncWithRoomPeers()
+      if (summary.errors > 0) {
+        this.metrics.catchUpFailures += summary.errors
+      } else if (summary.synced > 0) {
+        this.metrics.catchUpRuns++
+      }
+      return summary
+    } catch (err) {
+      this.metrics.catchUpFailures++
+      this.report('sync', 'catch-up-failed', '追平同步失败', { detail: err })
+      return { candidates: 0, synced: 0, errors: 1 }
+    } finally {
+      this.catchUpInFlight = false
+    }
+  }
+
+  /** 断线期间攒下、尚未追平的本地编辑条数 */
+  get pendingEdits(): number {
+    return this.pendingLocalEdits
+  }
+
+  /**
+   * 保证至少有一条 relay 通道可用；当前 relay 不通时**自动切到下一个**（M10）。
+   *
+   * 尝试顺序由 `RelayPool.order()` 决定：
+   * 当前选中的 → 健康的 → 降级的 → 冷却期满的 → 冷却中的（最早失败的先试）。
+   *
+   * @returns 选中的 relay、是否连通、尝试过的地址列表与本轮故障转移次数
+   */
+  async ensureRelays(): Promise<RelayConnectResult> {
+    const attempted: string[] = []
+    let failovers = 0
+    const previous = this.relays.current
+    const order = this.relays.order(Date.now())
+    for (const relay of order) {
+      attempted.push(relay)
+      try {
+        // ⚠️ libp2p 3.x 的 `dial()` **只接受 Multiaddr 对象**：
+        // 传字符串会抛 `multiaddrs[0].getComponents is not a function`。
+        // 所以这里必须先把字符串解析成 Multiaddr。
+        const target = multiaddr(relay)
+        await this.node.dial(target, { signal: AbortSignal.timeout(this.relayDialTimeoutMs) })
+        this.relays.markSuccess(relay)
+        if (previous !== null && previous !== relay) {
+          failovers++
+          this.metrics.relayFailovers++
+          this.relays.noteFailover(previous)
+        }
+        return { relay, connected: true, attempted, failovers }
+      } catch (err) {
+        this.relays.markFailure(relay, err instanceof Error ? err.message : String(err))
+        this.metrics.relayDialFailures++
+      }
+    }
+    return { relay: null, connected: false, attempted, failovers }
+  }
+
+  /**
+   * 清理僵尸/慢节点连接（M10）。
+   *
+   * 判定口径是**两条同时成立**：
+   *
+   * 1. **provider 层静默**超过 `peerTimeoutMs`
+   *    ——不是「TCP 还在不在」。TCP 活着但对端已经不参与房间协作
+   *    （provider 停了、卡死、网络黑洞）同样是该清的对象。
+   * 2. **主动探测失败** —— 对一次 provider 层 sync 往返
+   *    （`/whiteboard/sync/1.0.0`）没有收到任何回帧。
+   *
+   * ⚠️ 第 2 条是必需的：安静房间里**没人画画**的健康对端同样会静默，
+   * 只看静默就会把活人当僵尸清掉（这正是 M10 第一版的 bug）。
+   * 探测成功 → 刷新活跃时间戳并**免于**清理（`peerProbesRescued` 计数）。
+   *
+   * ⚠️ **只断连接，不动数据**：与 limits.ts / M9 同一口径，
+   * CRDT 语义下丢弃远端写入会造成不可修复的分歧。
+   *
+   * @returns 被清理的 peerId 列表
+   */
+  async sweepZombieConnections(now: number = Date.now()): Promise<string[]> {
+    const cleaned: string[] = []
+    const stale = this.sweeper.stalePeers(now, this.peerTimeoutMs)
+    for (const peer of stale) {
+      const connections = this.connectionsOf(peer)
+      if (connections.length === 0) {
+        // 连接早就没了，只是记账没清 —— 清掉记账即可
+        this.sweeper.forget(peer)
+        this.lastProbeAt.delete(peer)
+        continue
+      }
+      // 探测限流：同一个对端最多每 peerTimeoutMs/2 探测一次
+      const lastProbe = this.lastProbeAt.get(peer)
+      if (lastProbe !== undefined && now - lastProbe < Math.max(500, Math.floor(this.peerTimeoutMs / 2))) {
+        continue
+      }
+      this.lastProbeAt.set(peer, now)
+      const alive = await this.probePeer(peer, connections)
+      if (alive) {
+        // 探测通过 → 对端还活着，只是安静。刷新时间戳，下一轮不再算候选。
+        this.sweeper.touch(peer, now)
+        this.metrics.peerProbesRescued++
+        continue
+      }
+      const closed = await this.closeConnections(connections)
+      this.metrics.staleConnectionsClosed += closed
+      this.syncedPeers.delete(peer)
+      this.sweeper.forget(peer)
+      this.lastProbeAt.delete(peer)
+      this.metrics.stalePeersDisconnected++
+      cleaned.push(peer)
+      this.report(
+        'internal',
+        'stale-peer-cleaned',
+        `对端长时间无响应（超过 ${this.peerTimeoutMs}ms）且主动探测失败，已清理其连接（数据保留）`,
+        { peer },
+      )
+    }
+    return cleaned
+  }
+
+  /**
+   * 主动存活性探测：与对端做一次 provider 层 sync 往返。
+   *
+   * 走 `/whiteboard/sync/1.0.0`：
+   * - 对端 provider 还活着 → 会回 step1/step2 帧 → 判定为存活；
+   * - 对端 provider 已停 / 卡死 → 连协议都不认（`dialProtocol` 直接抛）
+   *   或迟迟不回帧 → 判定为失联。
+   *
+   * @returns true = 对端还活着
+   */
+  private async probePeer(peer: string, connections: any[]): Promise<boolean> {
+    const remote = connections[0]?.remotePeer
+    if (!remote) return false
+    this.metrics.peerProbes++
+    try {
+      const res = await this.syncWith(remote, this.peerProbeTimeoutMs)
+      if (res.gotTheirStep2 || res.sentOurStep2) return true
+      this.metrics.peerProbeFailures++
+      return false
+    } catch {
+      this.metrics.peerProbeFailures++
+      return false
+    }
+  }
+
+  /**
+   * 关闭一批连接。
+   *
+   * ⚠️ 用 `close({ timeout })` 而不是 `abort()`：
+   * - `abort(err)` 带 Error 载荷会被抛给底层 socket，无人监听就变成
+   *   未捕获异常把进程带走（同 M9 的口径）；
+   * - `abort(undefined)` 不崩，但**连接不会真的消失**；
+   * - `close({ timeout })` 会真正断开（实测 `getConnections()` 立即归零），
+   *   且带超时兜底，不会像无参 `close()` 那样挂死。
+   *
+   * ⚠️ libp2p 之后**可能立刻重建连接**（gossipsub PX / autoDial）：
+   * 对端只要还订阅着 topic，连接就会回来。
+   * 因此「僵尸已被清理」的判据是**协作层**（记账、对端名单），
+   * 而不是「TCP 连接必须永远消失」。
+   *
+   * @returns 成功断开的连接条数
+   */
+  private async closeConnections(connections: any[]): Promise<number> {
+    let closed = 0
+    for (const conn of connections) {
+      try {
+        await Promise.race([
+          Promise.resolve(conn.close?.({ timeout: 2_000 })),
+          new Promise((resolve) => setTimeout(resolve, 2_500)),
+        ])
+        closed++
+      } catch {
+        // 单条连接断不掉就跳过
+      }
+    }
+    return closed
+  }
+
+  /** 取某个 peer 相关的全部连接 */
+  private connectionsOf(peer: string): any[] {
+    try {
+      const connections = this.node.getConnections?.() ?? []
+      return connections.filter((c: any) => String(c.remotePeer) === peer)
+    } catch {
+      return []
+    }
+  }
+
+  /** 启动心跳探测（默认关闭；由 `heartbeatIntervalMs` 显式打开） */
+  private startHeartbeat(): void {
+    if (this.heartbeatIntervalMs <= 0) return
+    this.heartbeatTimer = setInterval(() => {
+      void this.heartbeatTick()
+    }, this.heartbeatIntervalMs)
+    this.unrefTimer(this.heartbeatTimer)
+  }
+
+  /**
+   * 一轮心跳：对房内每个 peer 做一次 ping 探测。
+   *
+   * ⚠️ 心跳**成功不刷新「僵尸判定」用的时间戳**：
+   * 僵尸看的是「provider 层有没有数据往来」，
+   * 传输层活着但 provider 层不说话的节点（慢节点）照样要清理。
+   * 心跳只在**失败**时加速判定。
+   */
+  private async heartbeatTick(): Promise<void> {
+    if (!this.running) return
+    const ping = this.node.services?.ping
+    if (!ping?.ping) return // 浏览器节点可能没有 ping 服务
+    const timeout = Math.max(1_000, this.relayDialTimeoutMs)
+    for (const peer of this.roomPeers()) {
+      const id = String(peer)
+      try {
+        await ping.ping(peer, { signal: AbortSignal.timeout(timeout) })
+        this.metrics.heartbeatsSent++
+      } catch {
+        this.metrics.heartbeatTimeouts++
+        // 传输层也不通 → 立刻标记为陈旧，下一轮巡检就清理
+        this.sweeper.markUnresponsive(id, Date.now(), this.peerTimeoutMs)
+      }
+    }
+  }
+
+  /** 启动僵尸巡检（默认关闭；由 `sweepIntervalMs` 显式打开） */
+  private startSweeper(): void {
+    if (this.sweepIntervalMs <= 0) return
+    this.sweepTimer = setInterval(() => {
+      void this.sweepZombieConnections()
+    }, this.sweepIntervalMs)
+    this.unrefTimer(this.sweepTimer)
+  }
+
+  /**
+   * 一次同步结束后判断「断线期间的本地编辑是否已经送出去了」。
+   *
+   * 两种判据都算「已送达」：
+   * 1. 我们把差量发出去了（`ourDiffBytes > 2`）—— 对端收到就会应用；
+   * 2. 对端的 state vector 已经覆盖了我们的最新时钟 —— 对端已经有了。
+   */
+  private noteSyncOutcome(res: { ourDiffBytes: number; theirStateVector: Uint8Array | null }): void {
+    if (this.pendingLocalEdits <= 0) return
+    if (res.ourDiffBytes > EMPTY_DIFF_THRESHOLD) {
+      this.pendingLocalEdits = 0
+      return
+    }
+    if (res.theirStateVector !== null && this.peerHasOurLatest(res.theirStateVector)) {
+      this.pendingLocalEdits = 0
+    }
+  }
+
+  /** 对端的 state vector 是否已经包含我们本地的一切改动 */
+  private peerHasOurLatest(theirSv: Uint8Array): boolean {
+    try {
+      const ours = Y.decodeStateVector(Y.encodeStateVector(this.doc))
+      const theirs = Y.decodeStateVector(theirSv)
+      for (const [client, clock] of ours) {
+        const t = theirs.get(client)
+        if ((t ?? 0) < clock) return false
+      }
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // 连接状态机（M7 落地）
+  // ------------------------------------------------------------------
+
+  /**
+   * 判断「房内是不是一个 peer 都不剩了」。
+   *
+   * 只认 `pubsub.getSubscribers(topic)`：它反映的是**房间成员**，
+   * 而不是 node 上连着的所有 peer（后者含 relay / bootstrap）。
+   */
+  private roomPeerCount(): number {
+    try {
+      const subs = this.node.services.pubsub.getSubscribers(this.topic) ?? []
+      const self = String(this.node.peerId)
+      return subs.filter((p: any) => String(p) !== self).length
+    } catch {
+      return 0
+    }
+  }
+
+  /**
+   * 触发重连流程（M7 落地）。
+   *
+   * 触发条件：掉线事件之后，房内**一个 peer 都不剩**。
+   * （只掉了一个 peer 不算「掉线」——房间里还有人，就不需要重连。）
+   *
+   * ⚠️ 默认**关闭**（`reconnectMaxAttempts <= 0`）：
+   * M1–M6 的既有行为里 provider 不主动重拨，
+   * 打开它会改变既有烟测的时序（例如 `smoke:m5g-reconnect`
+   * 依赖「离线窗口内对端一条都收不到」这个断言）。
+   * 因此**必须由调用方显式开启**。
+   */
+  private maybeReconnect(): void {
+    if (!this.running) return
+    if (this.reconnectMaxAttempts <= 0) return
+    if (this.reconnectTimer !== null) return // 已在重连节奏中
+    if (this.roomPeerCount() > 0) return // 房里还有人
+    this.reconnectAttempt = 0
+    this.status.transition('reconnecting', '房间内已无其他节点，开始重连', 0)
+    this.scheduleReconnectAttempt()
+  }
+
+  /** 按指数退避排下一次重连尝试 */
+  private scheduleReconnectAttempt(): void {
+    if (!this.running) return
+    if (this.reconnectAttempt >= this.reconnectMaxAttempts) {
+      this.status.transition(
+        'offline',
+        `重连 ${this.reconnectAttempt} 次仍未连上，已进入离线状态`,
+        this.reconnectAttempt,
+      )
+      return
+    }
+    this.reconnectAttempt++
+    const delay = backoffDelay(
+      this.reconnectAttempt,
+      this.reconnectBaseDelayMs,
+      this.reconnectMaxDelayMs,
+    )
+    this.status.transition(
+      'reconnecting',
+      `第 ${this.reconnectAttempt}/${this.reconnectMaxAttempts} 次重连，${Math.round(delay / 100) / 10}s 后重试`,
+      this.reconnectAttempt,
+    )
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null
+      void this.runReconnectAttempt()
+    }, delay)
+    this.unrefTimer(this.reconnectTimer)
+  }
+
+  /**
+   * 一次重连尝试：把已知对端重新拨一遍，再走一遍主动同步。
+   *
+   * 对端地址从 **peerStore** 里取（peer 掉线后地址仍在 peerStore，
+   * 这正是 libp2p 能自动重连的依据）。
+   */
+  private async runReconnectAttempt(): Promise<void> {
+    if (!this.running) return
+    try {
+      const peers = this.roomPeers()
+      for (const peer of peers) {
+        try {
+          await this.node.dial(peer, { signal: AbortSignal.timeout(this.syncTimeoutMs) })
+        } catch {
+          // 拨不通就跳过，等下一轮退避
+        }
+      }
+      const summary = await this.syncWithRoomPeers()
+      if (summary.synced > 0) {
+        this.reconnectAttempt = 0
+        this.status.transition('connected', `重连成功，已同步 ${summary.synced} 个节点`, 0)
+        return
+      }
+    } catch {
+      // 忽略：本轮失败不算致命，继续退避
+    }
+    this.scheduleReconnectAttempt()
+  }
+
+  /**
+   * 房间人数配额检查（M8 落地）。
+   *
+   * ⚠️ **只计数与上报，不踢人**：
+   * 房间里已经存在的成员不能被单方面踢掉（CRDT 语义下踢人会造成分歧），
+   * 真正的「准入拒绝」在 M9 的房间清单层做（那里才有版本与配额协商上下文）。
+   */
+  private checkPeerBudget(): void {
+    if (this.maxPeers <= 0) return
+    const peers = this.roomPeerCount()
+    if (peers < this.maxPeers) {
+      this.lastPeerCount = peers
+      return
+    }
+    const delta = peers - this.lastPeerCount
+    this.lastPeerCount = peers
+    if (delta <= 0) return
+    this.metrics.peerLimitExceeded += delta
+    this.report(
+      'limit',
+      'peer-count-exceeded',
+      `房间人数达到 ${peers}，超过上限 ${this.maxPeers}（只告警，不踢人）`,
     )
   }
 
@@ -635,14 +1890,33 @@ export class Libp2pYjsProvider {
       // pubsub 未就绪
     }
     const elements = countElements(this.doc)
+    const paths = pathPointsStats(this.doc, this.maxPathPoints)
+    const topo = collectTopology(this.node, this.topic)
     return {
       running: this.running,
       peers,
       elements,
       maxElementCount: this.maxElementCount,
       elementLimitExceeded: this.metrics.elementLimitExceeded,
+      maxPathPoints: this.maxPathPoints,
+      pathPointsExceeded: this.metrics.pathPointsExceeded,
+      pathPoints: {
+        pathElements: paths.pathElements,
+        totalPoints: paths.totalPoints,
+        maxPoints: paths.maxPoints,
+        oversized: paths.oversized,
+      },
       errors: { ...this.metrics.errorsReported },
       rejected: { ...this.metrics.rejected },
+      maxPeers: this.maxPeers,
+      peerLimitExceeded: this.metrics.peerLimitExceeded,
+      topology: {
+        peers: topo.peers,
+        direct: topo.direct,
+        relayed: topo.relayed,
+        unknown: topo.unknown,
+        connections: topo.connections,
+      },
       bulk: {
         transfersSent: this.metrics.bulkTransfersSent,
         chunksSent: this.metrics.bulkChunksSent,
@@ -650,6 +1924,31 @@ export class Libp2pYjsProvider {
         transfersReceived: this.metrics.bulkTransfersReceived,
         rejected: this.metrics.bulkRejected,
       },
+      resilience: {
+        relays: (() => {
+          const snap = this.relays.snapshot()
+          return {
+            size: snap.size,
+            healthy: snap.healthy,
+            degraded: snap.degraded,
+            down: snap.down,
+            current: snap.current,
+          }
+        })(),
+        trackedPeers: this.sweeper.snapshot().peers,
+        stalePeers: this.sweeper.stalePeers(Date.now(), this.peerTimeoutMs).length,
+        pendingLocalEdits: this.pendingLocalEdits,
+      },
+      protocol: (() => {
+        const snap = this.versions.snapshot()
+        return {
+          localVersions: [...this.versions.localVersions],
+          peers: snap.peers,
+          versions: { ...snap.versions },
+          incompatible: snap.incompatible,
+          incompatiblePeers: [...snap.incompatiblePeers],
+        }
+      })(),
     }
   }
 
@@ -724,12 +2023,16 @@ export class Libp2pYjsProvider {
     for (const peer of candidates) {
       const id = String(peer)
       if (this.syncedPeers.has(id)) continue
+      // M9：同步之前先核对房间清单（不兼容 → 拒绝，不同步）
+      if (this.manifest && !(await this.requestManifest(peer))) continue
       try {
         const res = await this.syncWith(peer, this.syncTimeoutMs)
         if (res.gotTheirStep2 || res.sentOurStep2) {
           this.syncedPeers.add(id)
           summary.synced++
           this.metrics.peerSyncs++
+          // M7：同步上对端即视为「已连接」
+          this.status.transition('connected', `已连接房间（${summary.synced} 个节点）`, 0)
         }
       } catch (err) {
         summary.errors++
@@ -773,11 +2076,16 @@ export class Libp2pYjsProvider {
     // 传字符串会抛 `multiaddrs[0].getComponents is not a function`。
     const roomPeer = this.roomPeers().find((p) => String(p) === id)
     if (!roomPeer) return // 不是本房间成员，不主动同步
+    // M11：数据交换之前先协商协议版本 —— 没有共同版本就**明确拒绝**
+    if (!(await this.negotiateVersionWith(roomPeer, id))) return
+    // M9：数据交换之前先核对房间清单 —— 不兼容就**明确拒绝**，一个字节都不同步
+    if (this.manifest && !(await this.requestManifest(roomPeer))) return
     try {
       const res = await this.syncWith(roomPeer, this.syncTimeoutMs)
       if (res.gotTheirStep2 || res.sentOurStep2) {
         this.syncedPeers.add(id)
         this.metrics.peerSyncs++
+        this.status.transition('connected', '已重新连接房间', 0)
       }
     } catch (err) {
       this.metrics.peerSyncErrors++
@@ -887,6 +2195,14 @@ export class Libp2pYjsProvider {
   private acceptStream(connection: any): boolean {
     if (!connection || !connection.remotePeer) return true // 无连接信息时不误杀
     const peer = String(connection.remotePeer)
+    // M9：**被拒绝的对端，其入站协议流一律拒收**。
+    //
+    // 这是「拒绝」最硬的一道闸。传输层的 TCP 连接并不一定能靠
+    // `conn.close()` / `conn.abort()` 立刻消失 —— libp2p 的自动重拨
+    // （auto-dial、gossipsub peer exchange）可能很快又把连接建回来。
+    // 所以「拒绝」不能建立在「连接断了」这个不稳定的前提上，
+    // 必须建立在「这个 peer 的任何流都开不起来、数据一律不落地」上。
+    if (this.rejectedPeers.has(peer)) return false
     const verdict = this.guard.checkStreamPeer(peer)
     if (verdict.ok) return true
     this.metrics.rejected[verdict.reason]++
@@ -933,6 +2249,8 @@ export class Libp2pYjsProvider {
     const report: AntiEntropyReport = { peers: 0, checked: 0, repaired: 0, pushed: 0, errors: 0 }
     if (!this.running) return report
     this.metrics.antiEntropyRuns++
+    // M8 兜底：即使订阅变更事件丢了，这一轮也能把人数配额补上
+    this.checkPeerBudget()
 
     let peers: any[] = []
     try {
@@ -1038,6 +2356,7 @@ export class Libp2pYjsProvider {
         if (theirSv !== null) theirStateVector = theirSv
         const { type, reply } = readSyncFrame(frame, this.doc)
         this.checkRemoteElementBudget()
+    this.checkRemotePathBudget()
         if (reply) {
           // 自己的差量也可能很大（对端落后很多时）→ 同样要能走分片
           this.sendSyncPayload(stream, reply)
@@ -1049,7 +2368,10 @@ export class Libp2pYjsProvider {
         if (type === SYNC_MESSAGE.STEP2) gotTheirStep2 = true // 已收到对方的差量
       }
     }
-    return { gotTheirStep2, sentOurStep2, theirStateVector, ourDiffBytes }
+    const result = { gotTheirStep2, sentOurStep2, theirStateVector, ourDiffBytes }
+    // M10：判断断线期间的本地编辑是否已经送出去了
+    this.noteSyncOutcome(result)
+    return result
   }
 
   /** awareness 走专用点对点流（低延迟通道） */

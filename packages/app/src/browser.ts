@@ -17,6 +17,77 @@
 export * from './members.js'
 export * from './editor.js'
 
+// 浏览器持久化（IndexedDB）—— 独立模块，**不含 node:sqlite**，
+// 所以可以被浏览器 bundle 直接引用（见 persistence-indexeddb.ts 顶部说明）。
+export {
+  openIndexedDbPersistence,
+  IndexedDbPersistenceAdapter,
+  DEFAULT_COMPACT_EVERY_UPDATES,
+} from './persistence-indexeddb.js'
+
+// ── render 层（相机 / 场景 / 命中测试 / 编辑交互 / Canvas2D 渲染）────────
+//
+// ⚠️ 逐个列出而不是 `export *`：render 与 core/net 有同名符号
+//   （例如 core 的 `Element` 与 render 的 `SceneElement` 语义不同），
+//   `export *` 冲突会在 tsc 阶段报 TS2308。
+export {
+  // camera
+  createCamera,
+  panCamera,
+  zoomCameraAt,
+  screenToWorld,
+  worldToScreen,
+  viewportOf,
+  clampScale,
+  MIN_SCALE,
+  MAX_SCALE,
+  // scene
+  buildScene,
+  countLive,
+  // lod
+  lodForScale,
+  DEFAULT_LOD_THRESHOLDS,
+  // hit-test
+  elementHit,
+  hitTest,
+  hitTestAll,
+  boxSelect,
+  worldTolerance,
+  distanceToPolyline,
+  // interaction
+  createEditorState,
+  pointerDown,
+  pointerMove,
+  pointerUp,
+  cancelEdit,
+  resizeHandles,
+  hitResizeHandle,
+  previewGeometry,
+  // renderer
+  WhiteboardRenderer,
+} from '@libp2p-whiteboard/render'
+export type {
+  Camera,
+  Viewport,
+  Scene,
+  SceneElement,
+  SceneStats,
+  SceneOptions,
+  EditorState,
+  EditMode,
+  ElementPatch,
+  Geometry,
+  ResizeHandleId,
+  ResizeHandlePoint,
+  HitTestOptions,
+  WorldRect,
+  LodTier,
+  RenderOptions,
+  RenderStats,
+  Canvas2DLike,
+} from '@libp2p-whiteboard/render'
+
+
 // core 的浏览器安全入口（schema / geometry / undo；不牵协议层）
 export {
   createUndoController,
@@ -37,6 +108,7 @@ export {
   stylesMap,
   metaMap,
   writeElement,
+  writeStyle,
   readElement,
   readStyle,
   styleOf,

@@ -19,6 +19,11 @@
  *   **解析**在浏览器侧，两边都要用；放 core 才能被浏览器打包直接引用。
  */
 import { ROOM_KEY_BYTES } from './auth.js'
+import {
+  parseRoomManifest,
+  serializeRoomManifest,
+  type RoomManifest,
+} from './manifest.js'
 
 /** base64url 字母表（RFC 4648 §5，无 padding） */
 const BASE64URL_ALPHABET =
@@ -81,6 +86,13 @@ export interface InviteLinkInput {
   peers?: readonly string[]
   /** 可选：relay multiaddr 列表（浏览器经 relay 接入时必需） */
   relays?: readonly string[]
+  /**
+   * 可选：房间清单（M9 落地）。
+   *
+   * 清单**不含密钥**，与 `k` 参数互相独立：清单可以被转发、被缓存，
+   * 里面绝不能出现房间密钥。
+   */
+  manifest?: RoomManifest
 }
 
 /** 解析邀请链接的结果 */
@@ -93,6 +105,13 @@ export interface ParsedInviteLink {
   peers: string[]
   /** relay multiaddr 列表 */
   relays: string[]
+  /**
+   * 房间清单（M9 落地）。
+   *
+   * 老版本链接没有 `m` 参数 → 这里返回 `null`（表示「没有清单」，
+   * 不是「解析失败」）。链接本身仍然有效。
+   */
+  manifest: RoomManifest | null
 }
 
 /**
@@ -108,6 +127,11 @@ export function buildInviteLink(baseUrl: string, input: InviteLinkInput): string
   params.set('k', base64UrlEncode(input.roomKey))
   for (const p of input.peers ?? []) params.append('p', p)
   for (const r of input.relays ?? []) params.append('r', r)
+  // M9：房间清单随链接分发（fragment 的 `m` 参数，同样不会进服务器日志）
+  if (input.manifest) {
+    const json = serializeRoomManifest(input.manifest)
+    params.set('m', base64UrlEncode(new TextEncoder().encode(json)))
+  }
   const fragment = params.toString()
   return `${baseUrl.replace(/\/$/, '')}/wb/${input.roomId}#${fragment}`
 }
@@ -129,11 +153,22 @@ export function parseInviteLink(href: string): ParsedInviteLink | null {
     if (!key) return null
     const roomKey = base64UrlDecode(key)
     if (roomKey.length !== ROOM_KEY_BYTES) return null
+    // M9：解析房间清单（没有 `m` 参数 → null，属于合法情况）
+    let manifest: RoomManifest | null = null
+    const m = params.get('m')
+    if (m) {
+      try {
+        manifest = parseRoomManifest(new TextDecoder().decode(base64UrlDecode(m)))
+      } catch {
+        manifest = null
+      }
+    }
     return {
       roomId,
       roomKey,
       peers: params.getAll('p').filter((s) => s.length > 0),
       relays: params.getAll('r').filter((s) => s.length > 0),
+      manifest,
     }
   } catch {
     return null

@@ -88,6 +88,7 @@ export {
   stylesMap,
   metaMap,
   writeElement,
+  writeStyle,
   readStyle,
   styleOf,
   readElement,

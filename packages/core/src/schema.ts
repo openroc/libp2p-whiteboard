@@ -11,9 +11,17 @@
  * - 删除用墓碑，物理删除需要全体节点确认，v1 不做。
  */
 import * as Y from 'yjs'
-import { isValidElementId, validateElement, type ElementInvalidReason } from './validation.js'
-import { evaluateBudget, DEFAULT_MAX_ELEMENT_COUNT, type ElementBudget } from './limits.js'
-import { MAX_ELEMENT_COUNT } from './protocol/constants.js'
+import { isValidElementId, isFiniteNumber, validateElement, type ElementInvalidReason } from './validation.js'
+import {
+  evaluateBudget,
+  evaluatePathBudget,
+  pathPointCount,
+  DEFAULT_MAX_ELEMENT_COUNT,
+  DEFAULT_MAX_PATH_POINTS,
+  type ElementBudget,
+  type PathPointsBudget,
+} from './limits.js'
+import { MAX_ELEMENT_COUNT, MAX_PATH_POINTS } from './protocol/constants.js'
 
 export type ElementType = 'rect' | 'ellipse' | 'line' | 'path' | 'text' | 'image' | 'group'
 
@@ -32,10 +40,17 @@ export interface Element {
   z: number
   /** 指向 styles 表，避免每元素冗余样式 */
   styleId: string
-  /** path 用：扁平点数组 */
-  points?: Y.Array<number>
-  /** text 用：可协同文本 */
-  text?: Y.Text
+  /**
+   * path 用：扁平点数组（`[x0,y0,x1,y1,...]`）。
+   *
+   * 两种形态都接受：
+   *   - `Y.Array<number>`：文档内的真实形态（可增量 append，渲染层按 `instanceof Y.Array` 读）；
+   *   - `number[]`：写入时会被**自动归一化**成 `Y.Array<number>`
+   *     （否则渲染层读不到、点数追踪器也无从挂 observer）。
+   */
+  points?: Y.Array<number> | number[]
+  /** text 用：可协同文本（写入时会自动归一化成 Y.Text） */
+  text?: Y.Text | string
   /** group 嵌套父元素 */
   parent?: string
   /** 应用层版本号，防乱序覆盖 */
@@ -141,10 +156,135 @@ interface ElementCountState {
   pending: number
   /** `pending` 对应的 key 集合（用于与 observer 结算对账） */
   pendingKeys: Set<string>
+  /** 每个含 `points` 的元素的点数（key = 元素 id） */
+  pathPoints: Map<string, number>
+  /** 每个元素的路径追踪器（用于解绑 observer） */
+  pathTracks: Map<string, PathTrack>
+}
+
+/** 单个元素的路径追踪器 */
+interface PathTrack {
+  /** 元素自身的 Y.Map */
+  ymap: Y.Map<unknown>
+  /** 元素 Y.Map 的 observer（用来发现 points 被整体替换） */
+  mapHandler: (event: unknown) => void
+  /** points 数组（如果元素有路径点） */
+  arr?: Y.Array<number>
+  /** points 数组的 observer（用来发现点数变化） */
+  arrHandler?: (event: unknown) => void
 }
 
 /** 每个 elements map 一个计数状态（弱引用，doc 回收即释放） */
 const elementCountStates = new WeakMap<Y.Map<unknown>, ElementCountState>()
+
+/**
+ * 给某个元素的 points 数组挂上 observer（点数变化时增量更新计数）。
+ *
+ * 为什么需要它：points 是**嵌套在元素 Y.Map 里的 Y.Array**，
+ * 往数组里 push 不会触发顶层 elements map 的 observer，
+ * 所以必须直接监听数组本身（数组长度是 O(1)，不会引入性能回退）。
+ */
+function attachArrayTrack(state: ElementCountState, key: string, ymap: Y.Map<unknown>): void {
+  const track = state.pathTracks.get(key)
+  const pts = ymap.get('points')
+
+  // 形态一：普通数组（`number[]`）。它没有 observe 钩子，但点数是**静态**的
+  //（set 进去之后不会被就地修改），记一次点数即可。
+  if (Array.isArray(pts)) {
+    if (track?.arr && track.arrHandler) {
+      track.arr.unobserve(track.arrHandler as never)
+    }
+    if (track) {
+      track.arr = undefined
+      track.arrHandler = undefined
+    }
+    state.pathPoints.set(key, Math.floor(pts.length / 2))
+    return
+  }
+
+  // 形态二：Y.Array。必须确认它真的有 observe 方法 —— 否则下面的挂载会抛
+  //「arr.observe is not a function」，把一次普通写入变成整轮崩溃。
+  const arr =
+    pts && typeof (pts as { observe?: unknown }).observe === 'function'
+      ? (pts as unknown as Y.Array<number>)
+      : undefined
+
+  if (!arr) {
+    if (track?.arr && track.arrHandler) {
+      track.arr.unobserve(track.arrHandler as never)
+    }
+    if (track) {
+      track.arr = undefined
+      track.arrHandler = undefined
+    }
+    state.pathPoints.delete(key)
+    return
+  }
+  if (track?.arr === arr) return // 已挂
+
+  if (track?.arr && track.arrHandler) {
+    track.arr.unobserve(track.arrHandler as never)
+  }
+  const handler = (): void => {
+    state.pathPoints.set(key, Math.floor(arr.length / 2))
+  }
+  arr.observe(handler as never)
+  track!.arr = arr
+  track!.arrHandler = handler as never
+  state.pathPoints.set(key, Math.floor(arr.length / 2))
+}
+
+/**
+ * 给某个元素挂上追踪器：既监听「points 整体被替换」，也监听「点数变化」。
+ */
+function attachElementTrack(
+  state: ElementCountState,
+  map: Y.Map<unknown>,
+  key: string,
+): void {
+  const ymap = map.get(key) as Y.Map<unknown> | undefined
+  if (!ymap) {
+    detachElementTrack(state, key)
+    return
+  }
+  const existing = state.pathTracks.get(key)
+  if (existing && existing.ymap === ymap) {
+    attachArrayTrack(state, key, ymap)
+    return
+  }
+  detachElementTrack(state, key)
+
+  const handler = (event: unknown): void => {
+    const changes = (event as { changes?: { keys?: Map<string, unknown> } })?.changes?.keys
+    if (!changes) return
+    if (changes.has('points')) {
+      attachArrayTrack(state, key, ymap)
+    }
+  }
+  ymap.observe(handler as never)
+  state.pathTracks.set(key, { ymap, mapHandler: handler as never })
+  attachArrayTrack(state, key, ymap)
+}
+
+/** 解绑某个元素的全部 observer（元素被删除 / 被替换时） */
+function detachElementTrack(state: ElementCountState, key: string): void {
+  const track = state.pathTracks.get(key)
+  if (!track) return
+  try {
+    track.ymap.unobserve(track.mapHandler as never)
+  } catch {
+    /* 已解绑 */
+  }
+  if (track.arr && track.arrHandler) {
+    try {
+      track.arr.unobserve(track.arrHandler as never)
+    } catch {
+      /* 已解绑 */
+    }
+  }
+  state.pathTracks.delete(key)
+  state.pathPoints.delete(key)
+}
 
 /** 取（必要时初始化）某个 elements map 的计数状态，并挂上 observer */
 function elementCountState(map: Y.Map<unknown>): ElementCountState {
@@ -152,7 +292,13 @@ function elementCountState(map: Y.Map<unknown>): ElementCountState {
   if (existing) return existing
 
   // 首次：O(n) 扫一次（只此一次，之后都是 O(1)）
-  const state: ElementCountState = { observed: map.size, pending: 0, pendingKeys: new Set() }
+  const state: ElementCountState = {
+    observed: map.size,
+    pending: 0,
+    pendingKeys: new Set(),
+    pathPoints: new Map(),
+    pathTracks: new Map(),
+  }
   elementCountStates.set(map, state)
 
   map.observe((event) => {
@@ -166,6 +312,7 @@ function elementCountState(map: Y.Map<unknown>): ElementCountState {
         // 本地同步计过的 key：把 pending 挪回 observed（总数不变）
         state.observed += 1
         if (state.pendingKeys.delete(key)) state.pending -= 1
+        attachElementTrack(state, map, key)
       } else if (change.action === 'delete') {
         if (state.pendingKeys.delete(key)) {
           // 同一事务里「加完又删」：从没真正存活过，pending 减掉即可
@@ -173,10 +320,18 @@ function elementCountState(map: Y.Map<unknown>): ElementCountState {
         } else {
           state.observed -= 1
         }
+        detachElementTrack(state, key)
+      } else {
+        // 'update'（改值）：条目数不变；但 points 可能被整体替换 → 重挂追踪
+        attachElementTrack(state, map, key)
       }
-      // 'update'（改值）：条目数不变
     }
   })
+
+  // 首次挂载时，把**已存在**的元素也纳入路径追踪（observer 只对后续变化生效）
+  for (const key of map.keys()) {
+    attachElementTrack(state, map, key)
+  }
 
   return state
 }
@@ -190,10 +345,19 @@ export interface WriteElementOptions {
    * 默认 `MAX_ELEMENT_COUNT`（20 万）；传 `0` 或负数表示**不限制**。
    */
   maxElementCount?: number
+  /**
+   * 单条路径的点数上限（**点**，不是数值个数）。
+   * 默认 `MAX_PATH_POINTS`（2 万点 = 4 万个数值）；传 `0` 或负数表示**不限制**。
+   *
+   * ⚠️ 与元素数限额口径**不同**：路径点数限额对 path 元素的
+   * **任何本地写入都生效**（新增与修改都拒绝），否则「先建短路径再无限追加点」
+   * 就能绕过限额（详见 limits.ts 的口径表）。
+   */
+  maxPathPoints?: number
 }
 
 /** 写入被拒绝的原因 */
-export type ElementWriteRejection = 'invalid' | 'limit-exceeded'
+export type ElementWriteRejection = 'invalid' | 'limit-exceeded' | 'path-points-exceeded'
 
 /** 写入结果（比 `writeElement()` 的 boolean 更细） */
 export interface ElementWriteResult {
@@ -205,8 +369,12 @@ export interface ElementWriteResult {
   invalidReason?: ElementInvalidReason
   /** 判定时的元素条目数 */
   count: number
-  /** 生效的上限 */
+  /** 生效的元素数上限 */
   limit: number
+  /** 本次写入的路径点数（没有 points 时为 0） */
+  pathPoints?: number
+  /** 生效的路径点数上限 */
+  pathPointsLimit?: number
 }
 
 /**
@@ -241,6 +409,7 @@ export function writeElementDetailed(
   options?: WriteElementOptions,
 ): ElementWriteResult {
   const limit = options?.maxElementCount ?? DEFAULT_MAX_ELEMENT_COUNT
+  const pathLimit = options?.maxPathPoints ?? DEFAULT_MAX_PATH_POINTS
   const map = elementsMap(doc)
   const state = elementCountState(map as unknown as Y.Map<unknown>)
   // O(1) 计数（不能用 `map.size`，那是 O(n) 全量物化 —— 见 elementCountState 的注释）
@@ -249,6 +418,22 @@ export function writeElementDetailed(
   const validation = validateElement(element)
   if (!validation.ok) {
     return { ok: false, reason: 'invalid', invalidReason: validation.reason, count, limit }
+  }
+
+  // 路径点数配额（M6 第二轮）：对 path 元素的**任何**写入都生效
+  const pathPoints = element.points !== undefined && element.points !== null
+    ? (pathPointCount(element.points) ?? 0)
+    : 0
+  const pathBudget = evaluatePathBudget(pathPoints, pathLimit)
+  if (!pathBudget.ok) {
+    return {
+      ok: false,
+      reason: 'path-points-exceeded',
+      count,
+      limit,
+      pathPoints,
+      pathPointsLimit: pathLimit,
+    }
   }
 
   // `map.has` 是 O(1)（`typeMapHas` → `_map.has`）
@@ -292,10 +477,126 @@ export function writeElementDetailed(
     ymap!.set('updatedAt', element.updatedAt)
     if (element.parent !== undefined) ymap!.set('parent', element.parent)
     if (element.deleted !== undefined) ymap!.set('deleted', element.deleted)
-    if (element.points) ymap!.set('points', element.points)
-    if (element.text) ymap!.set('text', element.text)
+    if (element.points) {
+      // 归一化：普通 `number[]` → `Y.Array<number>`。
+      // 必须归一化的原因有两条：
+      //   1. 渲染层按 `rawPoints instanceof Y.Array` 读，普通数组会被当成「没有路径」；
+      //   2. 点数追踪器要挂 observer 才能发现「点数变了」。
+      if (Array.isArray(element.points)) {
+        const yarr = new Y.Array<number>()
+        ymap!.set('points', yarr)
+        if (element.points.length > 0) yarr.insert(0, element.points)
+      } else {
+        ymap!.set('points', element.points)
+      }
+    }
+    if (element.text) {
+      // 归一化：普通字符串 → `Y.Text`。
+      // 渲染层按 `rawText instanceof Y.Text` 读，普通字符串会被当成「没有文字」。
+      if (typeof element.text === 'string') {
+        const ytext = new Y.Text()
+        ymap!.set('text', ytext)
+        if (element.text.length > 0) ytext.insert(0, element.text)
+      } else {
+        ymap!.set('text', element.text)
+      }
+    }
   }, origin)
-  return { ok: true, count: state.observed + state.pending, limit }
+  return { ok: true, count: state.observed + state.pending, limit, pathPoints, pathPointsLimit: pathLimit }
+}
+
+/**
+ * 路径点数的统计快照（增量维护，O(#路径元素)）。
+ *
+ * 「#路径元素」通常远小于「#元素总数」——普通白板里绝大多数元素是矩形/文本，
+ * 没有路径点。所以这个统计不会退化成 O(元素总数)。
+ */
+export interface PathPointsStats {
+  /** 含路径点的元素条数 */
+  pathElements: number
+  /** 全文档路径点数总和 */
+  totalPoints: number
+  /** 单条路径的最大点数 */
+  maxPoints: number
+  /** 超过配额上限的路径条数 */
+  oversized: number
+  /** 生效的配额上限（点） */
+  limit: number
+}
+
+/**
+ * 路径点数统计（供限额判定与监控使用）。
+ *
+ * 计数是**增量维护**的：给每个含 points 的元素的 Y.Array 挂 observer，
+ * 点数变化时 O(1) 更新（见 `attachArrayTrack`）。
+ */
+export function pathPointsStats(
+  doc: Y.Doc,
+  limit: number = DEFAULT_MAX_PATH_POINTS,
+): PathPointsStats {
+  const state = elementCountState(elementsMap(doc) as unknown as Y.Map<unknown>)
+  let totalPoints = 0
+  let maxPoints = 0
+  let oversized = 0
+  for (const points of state.pathPoints.values()) {
+    totalPoints += points
+    if (points > maxPoints) maxPoints = points
+    if (limit > 0 && points > limit) oversized += 1
+  }
+  return {
+    pathElements: state.pathPoints.size,
+    totalPoints,
+    maxPoints,
+    oversized,
+    limit,
+  }
+}
+
+/** 超过配额上限的路径条数（只告警口径用） */
+export function countOversizedPaths(
+  doc: Y.Doc,
+  limit: number = DEFAULT_MAX_PATH_POINTS,
+): number {
+  return pathPointsStats(doc, limit).oversized
+}
+
+/**
+ * 往一条已有路径**追加**点（增量绘制的写入口）。
+ *
+ * 为什么需要单独的入口：路径是**逐点追加**画出来的，
+ * 如果只靠 `writeElement()`（整体替换 points），要么每次都重发整条路径
+ * （update 体积 O(n²)），要么直接操作 Y.Array **绕过配额**。
+ * 这个入口让「追加」也走同一套限额判定。
+ *
+ * @returns 追加后的结果；超限 → 不写入、`reason='path-points-exceeded'`
+ */
+export function appendPathPoints(
+  doc: Y.Doc,
+  elementId: string,
+  points: readonly number[],
+  origin?: unknown,
+  options?: WriteElementOptions,
+): { ok: boolean; reason?: ElementWriteRejection; pathPoints?: number; pathPointsLimit?: number } {
+  const limit = options?.maxPathPoints ?? DEFAULT_MAX_PATH_POINTS
+  const map = elementsMap(doc)
+  const ymap = map.get(elementId) as Y.Map<unknown> | undefined
+  if (!ymap) return { ok: false, reason: 'invalid' }
+
+  const arr = ymap.get('points') as Y.Array<number> | undefined
+  if (!arr || typeof arr.length !== 'number') {
+    return { ok: false, reason: 'invalid' }
+  }
+  const current = Math.floor(arr.length / 2)
+  const add = Math.floor(points.length / 2)
+  const total = current + add
+  const budget = evaluatePathBudget(total, limit)
+  if (!budget.ok) {
+    return { ok: false, reason: 'path-points-exceeded', pathPoints: total, pathPointsLimit: limit }
+  }
+  doc.transact(() => {
+    arr.push(Array.from(points))
+  }, origin)
+  return { ok: true, pathPoints: total, pathPointsLimit: limit }
 }
 
 /**
@@ -317,9 +618,55 @@ export function elementBudget(
   return evaluateBudget(countElements(doc), limit)
 }
 
+/**
+ * 写入一个样式到 styles 表。
+ *
+ * ## 为什么补这个函数（M6 第二轮实测发现）
+ *
+ * 此前 styles 表**只能读不能写**：core 提供了 `stylesMap()` / `readStyle()` /
+ * `styleOf()`，但没有任何写入入口。页面想用自定义颜色，只能绕过 styles 表，
+ * 把颜色硬编进元素（于是每个元素都冗余一份样式，styles 表形同虚设），
+ * 或者自己 `new Y.Map()` —— 但 `Y` 构造函数在 core 的浏览器入口里**没有转出**，
+ * 页面根本造不出合法的 Y.Map。
+ *
+ * 这个函数补齐「样式可写」这一环：客户端可以建/改样式，元素只引用 styleId。
+ */
+export function writeStyle(doc: Y.Doc, style: Style, origin?: unknown): boolean {
+  if (!style || typeof style.id !== 'string' || style.id.length === 0) return false
+  if (!isValidElementId(style.id)) return false
+  if (typeof style.stroke !== 'string' || style.stroke.length === 0) return false
+  if (typeof style.fill !== 'string') return false
+  if (!isFiniteNumber(style.strokeWidth) || style.strokeWidth <= 0) return false
+  if (!isFiniteNumber(style.opacity) || style.opacity < 0 || style.opacity > 1) return false
+  if (style.dash !== undefined) {
+    if (!Array.isArray(style.dash)) return false
+    for (const d of style.dash) if (!isFiniteNumber(d) || d < 0) return false
+  }
+  if (style.fontSize !== undefined && (!isFiniteNumber(style.fontSize) || style.fontSize <= 0)) {
+    return false
+  }
+
+  const styles = stylesMap(doc)
+  doc.transact(() => {
+    let ymap = styles.get(style.id) as Y.Map<unknown> | undefined
+    if (!ymap) {
+      ymap = new Y.Map<unknown>()
+      styles.set(style.id, ymap)
+    }
+    ymap!.set('id', style.id)
+    ymap!.set('stroke', style.stroke)
+    ymap!.set('fill', style.fill)
+    ymap!.set('strokeWidth', style.strokeWidth)
+    ymap!.set('opacity', style.opacity)
+    if (style.fontSize !== undefined) ymap!.set('fontSize', style.fontSize)
+    if (style.fontFamily !== undefined) ymap!.set('fontFamily', style.fontFamily)
+    if (style.dash !== undefined) ymap!.set('dash', style.dash)
+  }, origin)
+  return true
+}
+
 /** 读取一个样式子 map */
-export function readStyle(ymap: Y.Map<unknown>): Style | null {
-  const id = ymap.get('id')
+export function readStyle(ymap: Y.Map<unknown>): Style | null {  const id = ymap.get('id')
   if (typeof id !== 'string') return null
   return {
     id,

@@ -15,6 +15,7 @@
  *   /m5cedit              → tools/browser/m5c-edit.html（M5 第二轮编辑交互页）
  *   /m5dmulti             → tools/browser/m5d-multinode.html（M5 第三轮多节点页）
  *   /wb, /wb/<roomId>      → tools/browser/invite-e2e.html（M4 邀请链接端到端页）
+ *   /webrtc                → tools/browser/webrtc-e2e.html（M3/M5 浏览器 WebRTC 端到端页）
  *   /node_modules/...      → 仓库 node_modules
  *   /packages/...          → 仓库 packages
  *   其余按仓库根解析；**无扩展名时自动补 .js / /index.js / .mjs**
@@ -90,6 +91,8 @@ const server = http.createServer(async (req, res) => {
       file = path.join(here, 'm5d-multinode.html')
     } else if (url.pathname === '/wb' || url.pathname.startsWith('/wb/')) {
       file = path.join(here, 'invite-e2e.html')
+    } else if (url.pathname === '/webrtc' || url.pathname === '/webrtc.html') {
+      file = path.join(here, 'webrtc-e2e.html')
     } else {
       file = await resolveFile(url.pathname)
     }

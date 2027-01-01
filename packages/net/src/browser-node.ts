@@ -20,7 +20,7 @@
  * `./dist/src/crypto/index.js` 映射到 `index.browser.js`，走 WebCrypto）。
  */
 import { createLibp2p, type Libp2p } from 'libp2p'
-import type { ServiceMap } from '@libp2p/interface'
+import type { PrivateKey, ServiceMap } from '@libp2p/interface'
 import { identify, type Identify } from '@libp2p/identify'
 import { gossipsub, type GossipSub } from '@libp2p/gossipsub'
 import { ping, type Ping } from '@libp2p/ping'
@@ -115,6 +115,16 @@ export interface BrowserNodeOptions {
    * 公网部署应保持默认 false，并使用 `wss://` + 公网地址。
    */
   allowInsecureDial?: boolean
+  /**
+   * **固定身份**：传入一把已有私钥 → peerId 由它决定，跨浏览器重启保持不变。
+   *
+   * ⚠️ 不传时 libp2p 会**每次会话随机生成**一把 Ed25519 私钥，
+   * peerId 每次刷新都变 → 存下来的邀请链接（`p=` 参数）立刻作废、
+   * relay 上的电路预留也失效（DESIGN §8 / §14.1 的链接语义）。
+   * 页面层用 `identity.ts` 的 `loadOrCreateIdentity()` 从 localStorage 取，
+   * 再通过这个选项传进来。
+   */
+  privateKey?: PrivateKey
 }
 
 /** 默认 discovery topic 定义在 discovery.ts（这里只做转出，避免浏览器入口重复导出） */
@@ -181,6 +191,8 @@ export async function createBrowserNode(options: BrowserNodeOptions = {}): Promi
     streamMuxers: [yamux()],
     services,
     peerDiscovery,
+    // 固定身份：只有在调用方明确给了私钥时才传（不传 → libp2p 随机生成）
+    ...(options.privateKey ? { privateKey: options.privateKey } : {}),
     // 浏览器默认 gater 拒绝明文 ws 与私有地址；显式传入后不会被默认值覆盖
     // （浏览器版 `connectionGater()` 只在 `denyDialMultiaddr == null` 时才填默认值）。
     ...(options.allowInsecureDial === true

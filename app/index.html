@@ -253,6 +253,7 @@
         parseInviteLink, buildInviteLink, deriveRoomMaterial, generateRoomKey,
         readMembers, setLocalMember, applyElementPatches, deleteElements, openIndexedDbPersistence,
         formatStatusBar, statusHistorySeries,
+        loadOrCreateIdentity, refreshIdentityClaim, releaseIdentityClaim, identityStorageKey,
         createCamera, panCamera, zoomCameraAt, screenToWorld, worldToScreen,
         applyCameraTransform,
         buildScene, countLive, createEditorState, pointerDown, pointerMove, pointerUp, resizeHandles,
@@ -286,16 +287,51 @@
        *  写进邀请链接的 p= 参数，对端才能经 relay 拨到我们 */
       let selfPeerAddrs = []
 
+      // ── 固定身份 + 断线自愈 ─────────────────────────────────────────
+      //
+      // 浏览器默认每次会话随机生成私钥 → peerId 每次都变，
+      // 存下来的邀请链接（p=）在浏览器重启后立刻作废。
+      // 这里把私钥持久化到 localStorage（按房间隔离），peerId 跨重启稳定。
+      let identity = null          // { privateKey, created, ephemeral }
+      let identityClaimTimer = null
+      let identityClaimLost = false
+      /** 已知 relay 地址（multiaddr 字符串）：断线后按它重拨 */
+      let relayTargets = []
+      /** relay 地址 → 实测到的 relay peerId（地址里没带 /p2p/<id> 时靠它判定连接） */
+      const relayPeerIds = new Map()
+      /** 已知对端地址（邀请链接里的 p=）：relay 恢复后按它重拨 */
+      let peerTargets = []
+      let reconnectTimer = null
+      let reconnecting = false
+
       // 画图过程中的临时状态
       let drawStart = null      // 矩形/椭圆的起点（世界坐标）
       let drawNow = null
       let pathPts = null        // 画笔的点（扁平数组）
 
       const logEl = $('log')
-      function log(msg) {
-        const line = `[${new Date().toLocaleTimeString()}] ${msg}`
-        logEl.textContent = (logEl.textContent + '\n' + line).slice(-4000)
+      // 日志节流：**连续相同**的消息合并成一行，行尾跟「重复 N 次」（N = 额外重复次数）。
+      // 典型场景是房间里只有自己时 awareness-publish-failed 刷屏，合并后仍看得见首次发生。
+      // 只动显示层：provider 的 metrics.publishErrors 依旧逐次计数，不受这里影响。
+      const LOG_MAX_LINES = 500
+      const logLines = []
+      function renderLog() {
+        logEl.textContent = logLines
+          .map((e) => `[${e.time}] ${e.msg}${e.repeat > 0 ? `（重复 ${e.repeat} 次）` : ''}`)
+          .join('\n')
+          .slice(-4000)
         logEl.scrollTop = logEl.scrollHeight
+      }
+      function log(msg) {
+        const text = String(msg)
+        const last = logLines[logLines.length - 1]
+        if (last && last.msg === text) {
+          last.repeat++
+        } else {
+          logLines.push({ time: new Date().toLocaleTimeString(), msg: text, repeat: 0 })
+          if (logLines.length > LOG_MAX_LINES) logLines.shift()
+        }
+        renderLog()
       }
       function toast(msg, ms = 2200) {
         const t = $('toast')
@@ -459,6 +495,8 @@
 
       // ── 房间 / 网络 ────────────────────────────────────────────────
       async function stopNetwork() {
+        stopReconnectWatchdog()
+        stopIdentityHeartbeat()
         try { await provider?.stop() } catch { /* 忽略 */ }
         try { provider = null } catch { /* 忽略 */ }
         try { await node?.stop() } catch { /* 忽略 */ }
@@ -468,6 +506,10 @@
         try { await persistence?.destroy() } catch { /* 忽略 */ }
         persistence = null
         selfPeerAddrs = []
+        relayTargets = []
+        relayPeerIds.clear()
+        peerTargets = []
+        closeIdentityChannel()
       }
 
       function currentRoomIdFromUrl() {
@@ -478,7 +520,11 @@
       }
 
       function inviteHref(material, addrs) {
-        return buildInviteLink(location.origin + location.pathname.replace(/\/[^/]*$/, '/'), {
+        // 站点根 = origin 去掉路径末尾的 /wb/<roomId>（前缀部署时保留子路径）。
+        // buildInviteLink 自己会拼 /wb/<roomId>；原来这里取的是 pathname 的目录，
+        // 在房间里会拼出 /wb/wb/<roomId> 的双层路径。
+        const base = location.origin + location.pathname.replace(/\/wb\/[^/]*$/, '')
+        return buildInviteLink(base, {
           roomId: material.roomId,
           roomKey: material.roomKey,
           relays: addrs.relays,
@@ -490,6 +536,277 @@
         const raw = $('relay').value.trim()
         if (!raw) return []
         return raw.split(/[\s,]+/).filter(Boolean)
+      }
+
+      // ── 固定身份（持久化 peerId）────────────────────────────────────
+      //
+      // 标签页标识存 sessionStorage：**重载不变**（同一标签页刷新还是它）、
+      // **跨标签页不同**（用来判断「固定身份是不是被别的标签页占着」——
+      // 两个节点同 peerId 会把对方当成自己，同步与发现都会出岔子）。
+      const IDENTITY_TAB_KEY = 'wb.tab.id'
+      function currentTabId() {
+        let id = null
+        try { id = sessionStorage.getItem(IDENTITY_TAB_KEY) } catch { id = null }
+        if (!id) {
+          id = 'tab-' + Math.random().toString(36).slice(2, 10) + '-' + Date.now().toString(36)
+          try { sessionStorage.setItem(IDENTITY_TAB_KEY, id) } catch { /* 忽略 */ }
+        }
+        return id
+      }
+
+      function identityStorage() {
+        try { return window.localStorage } catch { return null }
+      }
+
+      // ── 「别的标签页还活着吗」实时探测 ──────────────────────────────
+      //
+      // 占用声明（claim）只能说明「某标签页在 TTL 内拿过私钥」，
+      // 分不清「它还在跑」和「浏览器被强杀/崩溃了」。
+      // 强杀时 pagehide 不触发 → 声明留在 localStorage 里 →
+      // 重开后的新页面误以为「别的标签页还占着身份」→ 退回临时身份 →
+      // peerId 又变了（实测：12D3KooWFaiSVRza… → 12D3KooWFXLJoPng…）。
+      //
+      // 这里用 BroadcastChannel 实时问一声：活着的持有者会立刻应答，
+      // 死了的页面自然没应答。TTL 只在没有 BroadcastChannel 时兜底。
+      const IDENTITY_CHANNEL_PREFIX = 'wb.identity.channel.v1'
+      let identityChannel = null
+
+      function identityChannelName(storageKey) {
+        return IDENTITY_CHANNEL_PREFIX + '.' + storageKey
+      }
+
+      /** 持有固定身份后常驻：别人来问「你还在吗」时要应一声 */
+      function openIdentityChannel(storageKey) {
+        if (typeof BroadcastChannel === 'undefined') return null
+        try {
+          const ch = new BroadcastChannel(identityChannelName(storageKey))
+          ch.onmessage = (ev) => {
+            const d = ev.data || {}
+            if (d.type !== 'probe') return
+            // 只有**持有固定身份**的页面才应答：临时身份的页面应答了会误判
+            if (identity && !identity.ephemeral && d.tabId !== currentTabId()) {
+              ch.postMessage({ type: 'pong', tabId: currentTabId() })
+            }
+          }
+          identityChannel = ch
+          return ch
+        } catch { return null }
+      }
+
+      function closeIdentityChannel() {
+        try { identityChannel?.close() } catch { /* 忽略 */ }
+        identityChannel = null
+      }
+
+      /** 问一声：还有别的活标签页在用这把固定身份吗？ */
+      function probeOtherIdentityHolder(storageKey) {
+        return new Promise((resolve) => {
+          if (typeof BroadcastChannel === 'undefined') { resolve(true); return }
+          let ch = null
+          try { ch = new BroadcastChannel(identityChannelName(storageKey)) } catch { resolve(true); return }
+          let answered = false
+          const done = (v) => {
+            if (answered) return
+            answered = true
+            try { ch.close() } catch { /* 忽略 */ }
+            resolve(v)
+          }
+          ch.onmessage = (ev) => {
+            const d = ev.data || {}
+            if (d.type === 'pong' && d.tabId !== currentTabId()) done(true)
+          }
+          try { ch.postMessage({ type: 'probe', tabId: currentTabId() }) } catch { /* 忽略 */ }
+          // 350ms 内没人应答 → 认为没有活着的持有者（可以接管固定身份）
+          setTimeout(() => done(false), 350)
+        })
+      }
+
+      async function ensureIdentity() {
+        const storage = identityStorage()
+        if (!storage) {
+          log('⚠️ localStorage 不可用，本次使用临时身份（重启后 peerId 会变）')
+          return null
+        }
+        try {
+          const storageKey = identityStorageKey(roomId)
+          const loaded = await loadOrCreateIdentity({
+            storage,
+            storageKey,
+            tabId: currentTabId(),
+            otherHolderAlive: () => probeOtherIdentityHolder(storageKey),
+          })
+          if (loaded.ephemeral) {
+            log('⚠️ 同一浏览器已有另一个白板页占用固定身份，本页改用临时身份')
+          } else if (loaded.created) {
+            log('已创建并保存固定身份（peerId 跨浏览器重启不变）')
+          } else {
+            log('已载入固定身份（peerId 跨浏览器重启不变）')
+          }
+          identity = loaded
+          if (!loaded.ephemeral) openIdentityChannel(storageKey)
+          return loaded
+        } catch (e) {
+          log('固定身份不可用（' + String(e?.message ?? e) + '），本次使用临时身份')
+          return null
+        }
+      }
+
+      function startIdentityHeartbeat() {
+        stopIdentityHeartbeat()
+        identityClaimTimer = setInterval(() => { beatIdentityClaim() }, 5000)
+      }
+
+      /** 续期占用声明；返回 false 表示固定身份已被别的标签页接管 */
+      function beatIdentityClaim() {
+        // 本页本来就是临时身份（固定身份被别的标签页占着）→ 不参与声明管理，也别报警告
+        if (!identity || identity.ephemeral) return true
+        const storage = identityStorage()
+        if (!storage) return false
+        try {
+          const ok = refreshIdentityClaim({
+            storage,
+            storageKey: identityStorageKey(roomId),
+            tabId: currentTabId(),
+          })
+          if (!ok && !identityClaimLost) {
+            identityClaimLost = true
+            log('⚠️ 固定身份已被同一浏览器的另一个白板页接管，本页身份不再受保护')
+          }
+          return ok
+        } catch { return true }
+      }
+
+      function stopIdentityHeartbeat() {
+        if (identityClaimTimer !== null) { clearInterval(identityClaimTimer); identityClaimTimer = null }
+      }
+
+      // 标签页被切到后台时，浏览器会把定时器节流（最慢 1 次/分钟），
+      // 声明就可能过期、被另一个标签页接管。回到前台时**立刻**续期并
+      // 顺手检查一次 relay 连接（后台期间可能已经断了）。
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState !== 'visible') return
+        beatIdentityClaim()
+        void ensureRelays()
+      })
+
+      // 关页/刷新前释放占用声明，好让别的标签页能接管这把固定身份
+      window.addEventListener('pagehide', () => {
+        closeIdentityChannel()
+        const storage = identityStorage()
+        if (!storage) return
+        try {
+          releaseIdentityClaim({
+            storage,
+            storageKey: identityStorageKey(roomId),
+            tabId: currentTabId(),
+          })
+        } catch { /* 忽略 */ }
+      })
+
+      // ── relay 连接自愈 ─────────────────────────────────────────────
+      //
+      // ⚠️ provider 自带的重连（packages/net/src/provider.ts）只重拨**房内对端**，
+      //    不管「我们 ↔ relay」这条腿，而且它默认是关的
+      //    （reconnectMaxAttempts 默认 0，见该文件 maybeReconnect()）。
+      //    relay 这条腿一断，节点就永远离线（实测：顶栏还显示「已连接」）。
+      //    这里自己盯着连接，断了就重拨 + 重新做电路预留。
+      function relayPeerIdOf(addr) {
+        const idx = String(addr).lastIndexOf('/p2p/')
+        return idx >= 0 ? String(addr).slice(idx + 5) : ''
+      }
+
+      /**
+       * 这个 relay 地址对应的 peerId。
+       *
+       * 地址里带了 `/p2p/<id>` 就直接用；没带（比如用户只填了
+       * `/ip4/192.168.3.52/tcp/9001`）就用**实测**到的 peerId ——
+       * 否则顶栏会永远显示「离线 · 正在重连」，哪怕连着。
+       */
+      function relayIdFor(addr) {
+        return relayPeerIds.get(addr) || relayPeerIdOf(addr)
+      }
+
+      function livePeerIds() {
+        try {
+          return new Set((node?.getConnections?.() ?? []).map((c) => c.remotePeer.toString()))
+        } catch {
+          return new Set()
+        }
+      }
+
+      /** 与 relay 的连接是否还活着（按 relay 自己的 peerId 判定） */
+      function relayConnected() {
+        if (!node) return false
+        const live = livePeerIds()
+        return relayTargets.some((addr) => {
+          const id = relayIdFor(addr)
+          return id ? live.has(id) : false
+        })
+      }
+
+      /** 重新在 relay 上做电路预留，并刷新邀请框里的 p= */
+      async function refreshSelfPeerAddrs() {
+        if (!node) return
+        const addrs = []
+        for (const addr of relayTargets) {
+          try {
+            await node.components.transportManager.listen([multiaddr(`${addr}/p2p-circuit`)])
+            addrs.push(`${addr}/p2p-circuit/p2p/${node.peerId.toString()}`)
+          } catch {
+            // 已经在监听 / 预留失败 → 保留旧地址，别把邀请框清空
+            const old = selfPeerAddrs.find((s) => s.startsWith(addr + '/p2p-circuit'))
+            if (old) addrs.push(old)
+          }
+        }
+        if (!addrs.length) return
+        selfPeerAddrs = addrs
+        const myRelays = addrs.map((a) => a.replace(/\/p2p-circuit\/p2p\/[^/]+$/, ''))
+        $('invite').value = inviteHref({ roomId, roomKey }, { relays: myRelays, peers: addrs })
+      }
+
+      /** relay 断了就重拨；顺带把已知对端也重拨一遍 */
+      async function ensureRelays() {
+        if (!node || reconnecting) return
+        const live = livePeerIds()
+        const missing = relayTargets.filter((addr) => {
+          const id = relayIdFor(addr)
+          return id ? !live.has(id) : true
+        })
+        if (!missing.length) { refreshNetState(); return }
+        reconnecting = true
+        try {
+          for (const addr of missing) {
+            try {
+              const conn = await node.dial(multiaddr(addr))
+              // 记下实测到的 relay peerId：地址里没带 /p2p/<id> 时靠它判连接
+              try { relayPeerIds.set(addr, conn.remotePeer.toString()) } catch { /* 忽略 */ }
+              log('已重连 relay ' + addr)
+            } catch (e) {
+              log('重连 relay 失败 ' + addr + '：' + String(e?.message ?? e))
+            }
+          }
+          await refreshSelfPeerAddrs()
+          for (const addr of peerTargets) {
+            // 自己的中转地址不能拨（peer id 不匹配）
+            if (addr.includes('/p2p/' + node.peerId.toString())) continue
+            try {
+              await node.dial(multiaddr(addr))
+              log('已重连对端 ' + addr)
+            } catch { /* 忽略 */ }
+          }
+          refreshNetState()
+        } finally {
+          reconnecting = false
+        }
+      }
+
+      function startReconnectWatchdog() {
+        stopReconnectWatchdog()
+        reconnectTimer = setInterval(() => { void ensureRelays() }, 5000)
+      }
+
+      function stopReconnectWatchdog() {
+        if (reconnectTimer !== null) { clearInterval(reconnectTimer); reconnectTimer = null }
       }
 
       async function joinRoom(material, addrs) {
@@ -523,20 +840,29 @@
           }
         }
 
+        // 固定身份：私钥从 localStorage 取 → peerId 跨浏览器重启稳定
+        identity = await ensureIdentity()
         node = await createBrowserNode({
           webRTC: true,
           allowInsecureDial: true,
           discovery: { pubsubPeerDiscovery: true },
+          ...(identity ? { privateKey: identity.privateKey } : {}),
         })
         await node.start()
         log(`节点已启动 peerId=${node.peerId.toString()}`)
+        startIdentityHeartbeat()
 
         // 先连 relay，再让 provider 开始收发
         const targets = [...new Set([...(addrs.relays ?? []), ...relayAddrs()])]
+        // 记住这些地址：断线后按它们重拨（relay 这条腿 provider 自己不管）
+        relayTargets = targets
+        peerTargets = [...new Set(addrs.peers ?? [])]
         const connected = []
         for (const addr of targets) {
           try {
-            await node.dial(multiaddr(addr))
+            const conn = await node.dial(multiaddr(addr))
+            // 记下实测到的 relay peerId（地址里没带 /p2p/<id> 时靠它判连接）
+            try { relayPeerIds.set(addr, conn.remotePeer.toString()) } catch { /* 忽略 */ }
             connected.push(addr)
             log(`已连接 ${addr}`)
           } catch (e) {
@@ -563,6 +889,16 @@
           }
         }
 
+        // 分享链接必须带**自己**的中转地址（p=）：对方据此经 relay 拨到我。
+        // 入房时收到的链接里 p= 是**房主**的地址，直接原样转发出去的话，
+        // 对方只能连到 relay、拨不到我 → 房间里只剩他一个人（实测症状）。
+        // 注意：这里只改**邀请框**（要分享给别人的那条），
+        // URL hash 保持原样 —— 那里放的是「我要回拨的对端地址」，分工不同。
+        if (selfPeerAddrs.length) {
+          const myRelays = selfPeerAddrs.map((a) => a.replace(/\/p2p-circuit\/p2p\/[^/]+$/, ''))
+          $('invite').value = inviteHref(material, { relays: myRelays, peers: selfPeerAddrs })
+        }
+
         provider = new Libp2pYjsProvider(node, doc, awareness, {
           topic,
           onError: (err) => log(`[${err.category}/${err.code}] ${err.message ?? ''}`),
@@ -571,11 +907,28 @@
         provider.onStatus((s) => applyStatus(s))
         await provider.start()
         log(`已入房 topic=${topic}`)
-        setNetState('ok', '已连接')
+        refreshNetState()
         renderNetHistory()
+
+        // 连接事件 → 顶栏状态实时更新 + relay 断了立刻重拨
+        node.addEventListener?.('connection:open', () => refreshNetState())
+        node.addEventListener?.('peer:connect', () => refreshNetState())
+        node.addEventListener?.('peer:disconnect', () => refreshNetState())
+        node.addEventListener?.('connection:close', () => {
+          refreshNetState()
+          // 稍等一拍再重拨：关闭事件刚发生时连接可能正在重建
+          setTimeout(() => { void ensureRelays() }, 1000)
+        })
+        startReconnectWatchdog()
 
         // 邀请链接里的 peer 地址也试着拨一下（经 relay 的中转地址）
         for (const addr of addrs.peers ?? []) {
+          // 自己分享出去的链接里带着**自己**的 p=，粘回自己的加入框就是「拨自己」——
+          // libp2p 会直接报错（peer id 不匹配），必须跳过。
+          if (addr.includes(`/p2p/${node.peerId.toString()}`)) {
+            log(`跳过自己的中转地址：${addr}`)
+            continue
+          }
           try {
             await node.dial(multiaddr(addr))
             log(`已直连 ${addr}`)
@@ -583,6 +936,7 @@
             log(`直连失败 ${addr}：${String(e?.message ?? e)}`)
           }
         }
+        refreshNetState()
       }
 
       function setNetState(cls, text) {
@@ -606,6 +960,22 @@
         renderNetHistory()
       }
 
+      // ── 顶栏状态**真实化** ─────────────────────────────────────────
+      //
+      // ⚠️ 之前顶栏只看 provider 的状态机：relay 这条腿断了，状态机还停在
+      //    「已连接」，于是顶栏一直显示「已连接 · N 人」（实测 relay 侧
+      //    connections=0 时页面仍这么显示）。
+      //    现在以**实际连接**为准：与 relay 的连接不在了，就如实说离线。
+      function refreshNetState() {
+        if (!provider) return
+        if (!relayConnected()) {
+          setNetState('warn', '离线 · 正在重连')
+          $('netState').title = '与 relay 的连接已断开，正在自动重连'
+          return
+        }
+        applyStatus(provider.statusSnapshot())
+      }
+
       function renderNetHistory() {
         const el = $('netHistory')
         if (!provider) { el.innerHTML = ''; return }
@@ -626,9 +996,7 @@
           .map((m) => `<div class="m" style="background:${m.color}">${escapeHtml(m.name)}${m.isLocal ? '（我）' : ''}</div>`)
           .join('')
         // M12：人数变化时同步顶栏的「N 人」
-        if (provider && provider.statusSnapshot().state === 'connected') {
-          applyStatus(provider.statusSnapshot())
-        }
+        refreshNetState()
       }
 
       function escapeHtml(s) {
@@ -1060,7 +1428,7 @@
             log('检测到邀请链接，正在加入…')
             try {
               await joinRoom(deriveRoomMaterial(parsed.roomKey), { relays: parsed.relays, peers: parsed.peers })
-              setNetState('ok', '已连接')
+              refreshNetState()
               toast('已加入房间 ' + parsed.roomId)
             } catch (e) {
               log('自动加入失败：' + String(e?.message ?? e))

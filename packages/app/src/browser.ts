@@ -134,6 +134,13 @@ export {
   base64UrlDecode,
   deriveRoomMaterial,
   generateRoomKey,
+  // 固定身份（持久化 peerId）：页面把 localStorage 适配器传进来
+  loadOrCreateIdentity,
+  refreshIdentityClaim,
+  releaseIdentityClaim,
+  identityStorageKey,
+  type LoadedIdentity,
+  type KeyValueStorage,
   type RoomMaterial,
   type Element,
 } from '@libp2p-whiteboard/net/browser'

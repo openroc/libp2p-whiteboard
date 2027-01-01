@@ -13,6 +13,9 @@ export * from './resilience.js'
 export * from './version.js'
 export * from './metrics-export.js'
 export * from './node.js'
+// 固定身份（持久化 peerId）—— 与浏览器入口共用同一份实现，
+// 但**存储是注入式**的（不碰 globalThis.localStorage），所以 Node 侧也能跑。
+export * from './identity.js'
 // M12：慢节点识别 / 告警规则 / 灰度流程 / 兼容演练
 export * from './slow-peers.js'
 export * from './alerts.js'

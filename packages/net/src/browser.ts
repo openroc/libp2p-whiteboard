@@ -18,6 +18,8 @@ export * from './discovery.js'
 export * from './guard.js'
 export * from './provider.js'
 export * from './errors.js'
+// 固定身份（持久化 peerId）—— 页面层用它把私钥从 localStorage 取出来交给节点
+export * from './identity.js'
 
 // 浏览器端要用 Awareness（provider 的构造参数之一），直接从 y-protocols 转出，
 // 免得页面再去解析裸模块说明符（浏览器没有 import map 之外的解析能力）。

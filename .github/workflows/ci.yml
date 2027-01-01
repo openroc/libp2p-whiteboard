@@ -72,3 +72,9 @@ jobs:
 
       - name: 烟测 · M5g 恶意输入
         run: npm run smoke:m5g-malicious
+
+      - name: 烟测 · M15（删除 / 墓碑语义）
+        run: npm run smoke:m15
+
+      - name: 烟测 · M16（笔画拖动 / 墨迹跟随）
+        run: npm run smoke:m16

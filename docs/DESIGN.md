@@ -1,7 +1,7 @@
 # 去中心化无限画布白板：基于 libp2p + CRDT 的可行性修正与实现方案
 
-> 文档版本：v2.13
-> 编写日期：2026-12-28（M1 落地于 2026-12-29；M1 加固轮于 2026-12-29 收尾；真实浏览器 IndexedDB 实测于 2026-12-29 完成；M1 收尾轮于 2026-12-29 完成；M2 渲染层于 2026-12-29 落地并完成真机压测；M3 基础设施于 2026-12-30 落地并完成真 Chrome 经 relay 双向同步实测；M4 房间发现于 2026-12-30 落地，S1/S2/S4 三策略各跑通一条完整加入流程；M5 第一轮于 2026-12-30 落地，离屏缓存 / 增量渲染 / 抗锯齿 / 命中测试四项落地并完成真 Chrome 压测；M5 第二轮于 2026-12-30 落地，撤销/重做 / 在线成员栏 / 元素编辑交互三项落地并完成真 Chrome 端到端实测；M5 第三轮于 2026-12-30 落地，撤销/重做与成员栏完成**真多节点**联调：Node 侧双节点烟测 + 真 Chrome（浏览器节点 ↔ 原生节点）端到端；M5 第四轮于 2026-12-30 落地，**多浏览器并发同房**（relay + 原生节点 + 两个独立真 Chrome，三方互见与并发写收敛实测）+ **路径平滑默认开**；M5 第五轮于 2026-12-30 落地，**§11 的三项本机可测硬指标**全部压出实测值：收敛性（5 节点 / 10,000 次随机并发编辑 / 5 轮全收敛）、晚加入一致性（100/100 次 stateVector 与房内逐字相等）、增量同步延迟（10,000 次采样 × 4 对端 = 40,000 个样本）；**M5 第六轮于 2026-12-30 落地**，**§11 的另外三项本机可测硬指标**全部压出实测值：**断线重连**（离线 60s 编辑后重连，两个场景 stateVector 逐字相等、逐元素几何一致、零丢失）、**1 万元素晚加入追平**（759–911ms，门槛 2s）、**恶意输入**（超大 update / 非法坐标 / NaN 坐标 → 不崩溃、不进索引、不被渲染））**；M7–M11 五个里程碑于 2026-12-31 一次性落地**（连接状态机与退避重连 / 拓扑分类与规模配额 / 房间清单准入 / 韧性 / 运维与发布）
+> 文档版本：v2.15
+> 编写日期：2026-12-28（M1 落地于 2026-12-29；M1 加固轮于 2026-12-29 收尾；真实浏览器 IndexedDB 实测于 2026-12-29 完成；M1 收尾轮于 2026-12-29 完成；M2 渲染层于 2026-12-29 落地并完成真机压测；M3 基础设施于 2026-12-30 落地并完成真 Chrome 经 relay 双向同步实测；M4 房间发现于 2026-12-30 落地，S1/S2/S4 三策略各跑通一条完整加入流程；M5 第一轮于 2026-12-30 落地，离屏缓存 / 增量渲染 / 抗锯齿 / 命中测试四项落地并完成真 Chrome 压测；M5 第二轮于 2026-12-30 落地，撤销/重做 / 在线成员栏 / 元素编辑交互三项落地并完成真 Chrome 端到端实测；M5 第三轮于 2026-12-30 落地，撤销/重做与成员栏完成**真多节点**联调：Node 侧双节点烟测 + 真 Chrome（浏览器节点 ↔ 原生节点）端到端；M5 第四轮于 2026-12-30 落地，**多浏览器并发同房**（relay + 原生节点 + 两个独立真 Chrome，三方互见与并发写收敛实测）+ **路径平滑默认开**；M5 第五轮于 2026-12-30 落地，**§11 的三项本机可测硬指标**全部压出实测值：收敛性（5 节点 / 10,000 次随机并发编辑 / 5 轮全收敛）、晚加入一致性（100/100 次 stateVector 与房内逐字相等）、增量同步延迟（10,000 次采样 × 4 对端 = 40,000 个样本）；**M5 第六轮于 2026-12-30 落地**，**§11 的另外三项本机可测硬指标**全部压出实测值：**断线重连**（离线 60s 编辑后重连，两个场景 stateVector 逐字相等、逐元素几何一致、零丢失）、**1 万元素晚加入追平**（759–911ms，门槛 2s）、**恶意输入**（超大 update / 非法坐标 / NaN 坐标 → 不崩溃、不进索引、不被渲染））**；M7–M11 五个里程碑于 2026-12-31 一次性落地**（连接状态机与退避重连 / 拓扑分类与规模配额 / 房间清单准入 / 韧性 / 运维与发布）；M17 删除功能（删除按钮 + Delete 键，墓碑语义）于 2026-12-31 落地
 > 全部依赖版本、API 形态与协议行为均在编写当天于 npm 实查 + 本地烟测验证，验证脚本见附录 A。
 > v1.1 变更：§7.4 组帧实现回填为实测通过形态（`writeUint8Array`）；§7.2 补齐 `safePublish`/超时/异常兜底；§7.2.1 补齐 `isMember`/`guardAccept`/`metrics` 定义；§14.1 修正 bootstrap 配置位置；附录 A 增补 `provider-smoke.mjs` 实测输出与**覆盖边界**。
 > v1.2 变更（搭建 `libp2p-whiteboard` 项目骨架时由 `tsc -b` 暴露）：§7.1 node 工厂改为**按实测 API** 重写 —— 补 `@libp2p/ping@3.1.22` 依赖（kad-dht 硬依赖）、`services` 改用 `ServiceFactoryMap<T>` 泛型形态（`ServiceMap & {...}` 交叉类型）、`ServiceMap` 从 `@libp2p/interface` 导入；§14.1 修正 `circuitRelayServer` 限流项的真实位置（`reservations.maxReservations`，无顶层 `maxReservations`/`limit`）；§4 版本矩阵补 `@libp2p/ping`。
@@ -149,7 +149,7 @@
 >   （`publishErrors=1`），数据最终是靠**差量同步**送达的。修法只动**测试页**：先等对端订阅 → 再等 mesh 成形
 >   （>1 个 gossipsub heartbeat，1s）→ 再写，并加**双向实时广播回路**（各写一个 `*-live` 元素）证明 gossipsub 通道确实在跑。
 
-> **v2.9 变更（M7–M11 五个里程碑一次性落地：连接状态机 / 拓扑与规模 / 房间清单准入 / 韧性 / 运维与发布）**：
+> **v2.9 变更（M7–M11 五个里程碑一次性落地：连接状态机 / 拓扑与规模 / 房间清单准入 / 韧性 / 运维与发布）；M17 删除功能（删除按钮 + Delete 键，墓碑语义）于 2026-12-31 落地**：
 > - §10 新增 **§10.14 – §10.19** 六节：§10.14 M7 连接状态机与退避重连、§10.15 M8 拓扑分类与规模配额、
 >   §10.16 M9 房间清单（manifest）与准入拒绝、§10.17 M10 韧性（relay 故障转移 / 断线追平 / 僵尸清理）、
 >   §10.18 M11 协议版本协商、§10.19 M11 Prometheus 指标导出。
@@ -280,6 +280,61 @@
 >   （`Resource not accessible by personal access token` —— PAT 没有 `contents:write` 以外的 actions 与 repo 创建权限）；
 >   建仓走**浏览器里用户自己的 GitHub 登录态**、推送走 **SSH**（`ssh -T git@github.com` → `Hi openroc!`）。
 
+
+> **v2.14 变更（M17 删除功能：删除按钮 + Delete 键，墓碑语义一步撤销）**：
+> - **背景**：M16 收尾时全仓查证确认 —— **数据层早就有墓碑删除语义，缺的只是 UI 入口**：
+>   `packages/core/src/schema.ts`（`deleted?: boolean` 字段、`writeElement` 只在字段存在时写入）、
+>   `packages/render/src/scene.ts`（场景跳过墓碑、`countLive` 排除墓碑）、
+>   `packages/core/src/element-index.ts`（墓碑移出空间索引）三者齐备；
+>   但页面侧**完全没有删除入口** —— 顶栏按钮只有「新建 / 复制邀请链接 / 撤销 / 重做 / 复位视图」，
+>   `window` 的 keydown 只处理 `Space` / `Ctrl+Z` / `Ctrl+Shift+Z`，
+>   全仓 grep `contextmenu` / `button === 2` **零命中**（右键删除同样没有）。
+> - **口径**：删除 = **墓碑**（`deleted: true`），**不物理删条目**（§6.3「删除用墓碑 + 定期 GC」）：
+>   真删需要全体节点确认的 GC 协议，超出 v1 范围；真删还会让离线/晚到节点把元素「复活」。
+> - **落点**：① `packages/app/src/editor.ts` 新增 `deleteElements(doc, ids, options)` ——
+>   **一次 `doc.transact(..., LOCAL_ORIGIN)`** 写完全部墓碑（多选 = **一步撤销**），
+>   已是墓碑 / 不存在的 id 直接跳过（不产生空撤销步）；
+>   ② `app/index.html` 顶栏加「删除」按钮（无选中时 `disabled`，多选显示计数）
+>   + `Delete` / `Backspace` 键；③ 顶栏「元素」计数改用 `countLive`（墓碑不计入，
+>   否则删完数字不变会被当成没删掉）。
+> - **两条踩坑口径（写实现时踩到，已固化进断言）**：
+>   ① 写墓碑**必须走 `writeElement`**（只在字段存在时写）—— `readElement` **不返回** `points` / `text`，
+>   若「读出来 → 改字段 → 整条覆盖写回」，路径元素会变成空路径、文字元素内容会消失；
+>   ② 键盘删除**必须排除输入框焦点**（侧栏群聊框 / 邀请链接框 / 文字内容框），
+>   否则在群聊框里按 Delete 会顺手删掉画布上的图形。
+> - **断言**：`tools/smoke/m15-delete-smoke.mjs`（**27 断言**）+
+>   真 Chrome 端 **12 断言**（真实鼠标选中 → 按钮可用 → 点击删除 → Ctrl+Z 复活 →
+>   Delete 键删除 → **输入框里 Delete 不删** → Backspace 删除）。详见 A.30。
+> - **既有断言一条没推翻**：M9 **60/60**、M11 **71/71**、M12 **235/235**、M5 **48**、
+>   M5c **47**、M13 **16/16**、M14 **14+9** 全绿，**阈值一律未放宽**。
+
+> **v2.15 变更（M18 笔画拖动：墨迹跟随外框一起平移）**：
+> - **背景（用户实测报障）**：「使用笔画画的图形选择后移动，笔画没有跟着移动」。
+> - **根因（源码实证，非推测）**：path 的 `points` 是**绝对世界坐标** ——
+>   `packages/render/src/renderer.ts` 的 `case 'path'` 直接 `ctx.moveTo(pts[0], pts[1])` 画，
+>   `packages/render/src/hit-test.ts` 的 path 命中也按 `el.points` 算到折线的距离；
+>   而拖拽只产出 `x/y/w/h` 补丁（`packages/render/src/interaction.ts` 的 `pointerUp`），
+>   `packages/app/src/editor.ts` 的 `applyElementPatches` 也只写这四个字段
+>   → **外框动了、墨迹原地不动**，两者对不上。
+> - **修法**：**不改变 `points` 的「绝对世界坐标」口径**（渲染 / 命中 / 存量数据都依赖它），
+>   而是在**拖拽时把点集与 x/y 按同一个 (dx,dy) 一起平移**：
+>   ① `packages/render/src/interaction.ts`：`Geometry` / `ElementPatch` 增加**可选** `points?: number[]`；
+>      `geometryOf` 对 path 带上点集（**副本**，不共享引用）；新增导出 `translatePoints`；
+>      `pointerMove` 拖拽预览把点集平移；`pointerUp` 拖拽分支把预览点集放进补丁；
+>   ② `packages/app/src/editor.ts` `applyElementPatches`：`patch.points` 存在时一并写回
+>      （`readElement` **不返回** `points`，点集只能取自补丁；`writeElement` 只写存在的字段
+>      → **非 path 元素不会被凭空加上 points**）；
+>   ③ `app/index.html`：拖拽预览时 `el.points = p.points` → **拖动过程中墨迹就跟随光标**。
+> - **口径与限制**：
+>   ① 一次拖动仍然 = **一次事务 = 一步撤销**，且**撤销会把点集一起还原**；
+>   ② 跨节点同步的是**平移后的点集**（对端渲染 / 命中随即一致）；
+>   ③ **改尺寸（缩放手柄）仍不缩放墨迹** —— v1 不做：resize 补丁**不带** `points`，
+>      墨迹保持原位、只有外框变（烟测里有断言守着，防止将来误写）。
+> - **断言**：`tools/smoke/m16-path-move-smoke.mjs`（**43 断言**）+
+>   真 Chrome 端到端（真实指针拖动 → 墨迹跟随 → `Ctrl+Z` 还原）+
+>   **像素级差分**（空房间里数非背景像素：旧位置清零、新位置出现）。详见 A.31。
+> - **既有断言一条没推翻**：M9 **60/60**、M11 **71/71**、M12 **235/235**、M5 **48**、
+>   M5c **47**、M13 **16/16**、M14 **14+9**、M15 **27** 全绿，**阈值一律未放宽**。
 
 ---
 
@@ -3254,7 +3309,7 @@ const hasDirect = node.getConnections().some(c => c.limits == null)
 | 项 | 内容 |
 |---|---|
 | **Node 版本** | **24.22.1**（对齐 `engines.node`；低于此版本会被引擎门槛拦下） |
-| **流程** | `npm ci` → `npm run build` → **串行**跑 `smoke:m1` / `smoke:m7` / `smoke:m8` / `smoke:m9` / `smoke:m10` / `smoke:m11` / **`smoke:m12`** / `smoke:m5f` / `smoke:m5g-reconnect` / `smoke:m5g-catchup` / `smoke:m5g-malicious` ；**GitHub 首跑红在 `smoke:m5f`** → 按「投放降到真实 UI 速率」修压测脚本（产品守卫与断言阈值未动），见 v2.13 / A.29 |
+| **流程** | `npm ci` → `npm run build` → **串行**跑 `smoke:m1` / `smoke:m7` / `smoke:m8` / `smoke:m9` / `smoke:m10` / `smoke:m11` / **`smoke:m12`** / `smoke:m5f` / `smoke:m5g-reconnect` / `smoke:m5g-catchup` / `smoke:m5g-malicious` / **`smoke:m15`（删除 / 墓碑）** / **`smoke:m16`（笔画拖动 / 墨迹跟随）** ；**GitHub 首跑红在 `smoke:m5f`** → 按「投放降到真实 UI 速率」修压测脚本（产品守卫与断言阈值未动），见 v2.13 / A.29 |
 | **为什么串行** | 同机并发 libp2p 脚本会互相拖慢到**秒级** → 时间敏感断言会挂 → **假失败**。这是排期口径，**不是实现缺陷** |
 | **失败怎么办** | **不得放宽阈值**、不得删断言。先判定是「产品缺陷 / 断言口径错 / 环境偶发 / 计时 flaky」四类，再分别处置（分类口径见 A.22.7） |
 
@@ -3396,6 +3451,8 @@ const prov = new Libp2pYjsProvider(node, doc, aware, {
 | `tools/smoke/m5g-reconnect-smoke.mjs` | **M5 第六轮 断线重连**（`npm run smoke:m5g-reconnect`）：3 个真实 libp2p 节点同房 → 场景 A **应用层重连**（`provider.stop()` → 离线 60s → `provider.start()`）+ 场景 B **网络层重连**（**先摘 keep-alive 标签再关连接** → 离线 60s → 显式重拨触发 `peer:connect`）；离线期间 C 持续编辑 12 批；断言：离线期间对端 stateVector **确实不变**、离线期间房内收敛、重连后三节点 SV **逐字相等** + 逐元素几何一致 + **零丢失** + `peerSyncs` 增量 > 0（证明走主动重同步而非 anti-entropy 兜底）（**14 断言**）。⚠️ **anti-entropy 必须关掉**，否则兜底会把「重连后靠兜底补齐」伪装成「重连成功」 |
 | `tools/smoke/m5g-catchup-smoke.mjs` | **M5 第六轮 1 万元素晚加入追平**（`npm run smoke:m5g-catchup`）：造 1 万元素文档（**全量差量 2,558,189 B = 2.44 MiB**，> 单帧 1 MiB 上限 **2.44 倍**）→ 房内节点先收敛 → **3 轮**全新节点晚加入；计时从 **`node.dial()` 之前**起算到 stateVector **逐字相等**（比 §11.2 原文的「从 dialProtocol」更保守）；断言追平 < **2000ms**、逐元素几何一致、无数据丢失、**bulk 通道确实用上**（实测 56 片 / 4 次传输）；**anti-entropy 关掉**（**15 断言**） |
 | `tools/smoke/m5g-malicious-smoke.mjs` | **M5 第六轮 恶意输入**（`npm run smoke:m5g-malicious`）：① **裸 rbush 控制组**（先证明缺陷真实存在：插一个 NaN → `search()` 由 1 条变 **0 条**）；② SpatialIndex 硬边界（`upsert` 拒绝 NaN/±Infinity/1e12、非法更新移除同 id 旧条目、`rebuild` 过滤）；③ `writeElement` 拒绝 6 类非法元素且文档保持干净；④ `readElement` 对 NaN / 超长 id / 非字符串 type 返回 null；⑤ **端到端恶意 peer**：直接 `doc.transact` 写 Y.Doc 塞 5 个恶意元素 → 受害者 index **size 不变**、白板**不空白**、渲染无恶意元素、进程不崩、受害者新写的正常元素仍能同步回攻击者；⑥ 超大 update 经 sync 流被守卫拒收（`payload-too-large` 0→1）；⑦ 畸形 bulk 帧不崩（**24 断言**） |
+| `tools/smoke/m15-delete-smoke.mjs` | **M17 删除（墓碑语义）**（`npm run smoke:m15`）：`deleteElements` 写墓碑（`deleted: true`，**条目仍在表里**、几何不变）→ 渲染跳过 / `countLive` 排除 → **路径点与文字内容不丢**（`writeElement` 只写存在的字段）→ **多选删除 = 一步撤销**（撤销后元素复活、路径点仍在、重做再删）→ 幂等（已是墓碑 / 不存在的 id 不产生空撤销步）→ **跨 doc 同步墓碑**（对端不再渲染、双向同步后收敛）（**27 断言**） |
+| `tools/smoke/m16-path-move-smoke.mjs` | **M18 笔画拖动（墨迹跟随）**（`npm run smoke:m16`）：`translatePoints` 平移点集（残缺的一对被忽略）→ `geometryOf` 对 path 带上点集**副本**、非 path 不带 → 拖拽**预览**里点集已平移（拖动过程**不写文档**）→ `pointerUp` 补丁带平移后的点集 → `applyElementPatches` 点集与外框**一起**写回 → **撤销/重做把点集一起还原**（一步撤销）→ `pathPointsStats` 整体替换 points 数组后**点数不漂移** → **非 path 元素不长出 points 字段** → 多选（path + rect）一次事务一步撤销 → **跨 doc 同步**对端收到平移后的点集 → **resize 补丁不带 points**（v1 已知限制：改尺寸**不缩放**墨迹）（**43 断言**） |
 | `tools/release/build-release.mjs` | **发布打包（内测包）**（`npm run build:release`）：esbuild 把应用打成**单文件 bundle** `release/web/wb-app.js` + sourcemap + `app-manifest.json` + `MANIFEST.txt`（逐文件 SHA256）+ `README.txt` + `libp2p-whiteboard-web-<version>.zip`。**三道硬自检**（任一不过直接 exit 1，不产出半成品）：① bundle 里**不能出现 `node:` 内建模块**（浏览器端一加载就炸）；② bundle 里**yjs 只能有一份**（多份 → 撤销静默失效）；③ `index.html` **只能引用 `./wb-app.js`**（出现 `/packages` 或 `node_modules` 路径 = 脱离仓库就不能用） |
 | `tools/release/zip.mjs` | **零依赖 ZIP 读写**（store=0 / deflate=8 两种方法，`node:zlib` 的 `deflateRawSync` + `crc32`）：仓库里没有 archiver / adm-zip / jszip，而内测包必须打成 zip 才能分发；**少一个依赖就少一处安装失败点**，所以自己写 |
 | `tools/release/verify-release.mjs` | **内测包校验**（`npm run release:verify`）：① `MANIFEST.txt` 里每个文件的 SHA256 与实际一致（防传输损坏/被改）；② zip 能解析、每个条目 CRC 正确、条目集合与 `web/` 目录一致；③ bundle 内**没有 `node:` 内建模块**；④ bundle 内**yjs 只有一份**；⑤ 应用页只引用 `./wb-app.js`（**21 项**，任一不过 exit 1） |
@@ -7411,6 +7468,195 @@ RESULT: PASS (19 断言)
 - `M5F_PUBLISH_PER_PEER` 是**压测自己的**投放速率旋钮（默认 10），不是产品配置；
   真实 UI 落盘口径见 §10 与 v2.13 变更块（一次手势 = 一次落盘）。
 - 若要在 CI 上复跑红灯轮次：`gh run rerun` 需要 actions 写权限（PAT 无）→ 走浏览器重跑。
+
+### A.30 M17 实测输出（删除功能，2026-12-31）
+
+#### A.30.1 需求与前置查证
+
+- **需求**：M16 收尾时用户拍板「实现删除按钮 + Delete 键」。
+- **前置查证（源码实证，非推测）**：数据层**早就有**墓碑删除语义 ——
+  `packages/core/src/schema.ts`（`deleted?: boolean` 字段、`writeElement` 只在字段存在时写入）、
+  `packages/render/src/scene.ts`（场景跳过墓碑、`countLive` 排除墓碑）、
+  `packages/core/src/element-index.ts`（墓碑移出空间索引）；
+  **缺的只是 UI 入口**：顶栏按钮只有「新建 / 复制邀请链接 / 撤销 / 重做 / 复位视图」，
+  `window` 的 keydown 只处理 `Space` / `Ctrl+Z` / `Ctrl+Shift+Z`，
+  全仓 grep `contextmenu` / `button === 2` **零命中** → 右键删除也没有。
+- **口径**：删除 = **墓碑**（`deleted: true`），不物理删条目（§6.3「删除用墓碑 + 定期 GC」）：
+  物理删除需要全体节点确认的 GC 协议，超出 v1 范围；真删还会让离线节点把元素「复活」。
+
+#### A.30.2 实现落点
+
+| 位置 | 改动 |
+|---|---|
+| `packages/app/src/editor.ts` | 新增 `deleteElements(doc, ids, options)`：**一次 `doc.transact(..., LOCAL_ORIGIN)`** 写完全部墓碑（多选 = **一步撤销**）；已是墓碑 / 不存在的 id 跳过 |
+| `app/index.html` | 顶栏「删除」按钮（无选中 `disabled`、多选显示计数）+ `Delete` / `Backspace` 键 |
+| `app/index.html` | 顶栏「元素」计数改用 `countLive`（墓碑不计入） |
+
+两条踩坑口径（已固化进断言）：
+
+1. **写墓碑必须走 `writeElement`** —— 它**只在字段存在时写**；`readElement` **不返回** `points` / `text`。
+   若改成「读出来 → 改字段 → 整条覆盖写回」，路径元素会变成空路径、文字元素内容会消失。
+2. **键盘删除必须排除输入框焦点**（侧栏群聊框 / 邀请链接框 / 文字内容框）——
+   否则在群聊框里按 Delete 会顺手删掉画布上的图形。
+
+#### A.30.3 `npm run smoke:m15`（Node 侧，27/27 PASS）
+
+| 组 | 断言 | 实测 |
+|---|---|---|
+| 墓碑写入 | 返回被删 id 列表 / 标记 `deleted=true` / **条目仍在表里** / 几何不变 | `["r1"]` / `true` / size 1→1 / 几何不变 |
+| 渲染与计数 | 场景跳过墓碑 / `countLive` 排除墓碑 | `[]` / `countLive=0` |
+| payload 不丢 | 路径点删除前后一致 / 文字删除前后一致 / 两个都成墓碑 | `[0,0,10,10,20,0]` 前后一致 / `你好` 前后一致 |
+| 一步撤销 | 多选返回 3 个 / 只占 **1** 个撤销步 / 三个全成墓碑 / 撤销后全部复活 / 活元素数恢复 / 场景恢复 / 撤销后路径点仍在 | depth 0→1 / `deleted=undefined` / `countLive=3` / 路径点仍在 |
+| 重做 | 重新变回墓碑 / 活元素数归零 | `true` / `countLive=0` |
+| 幂等 | 已是墓碑再删返回空 / 不新增撤销步 | `[]` / depth 1→1 |
+| 跨 doc 同步 | 对端收到墓碑 / 对端保留其它元素 / 对端 `countLive` 下降 / 对端场景跳过 / 双向同步后两边一致 | `deleted=true` / `countLive=1` / 两边 `countLive=1` |
+
+#### A.30.4 真 Chrome 端到端（12/12 PASS）
+
+真实鼠标事件 + 真实按键事件（CDP `Input.dispatchMouseEvent` / `Input.dispatchKeyEvent`）：
+
+| 断言 | 实测 |
+|---|---|
+| 页面刷新后拿到新 bundle（`btnDelete` 存在） | ok |
+| **真实鼠标点击**选中图形 → `editor.selection` 命中 | `["deltest-1"]` |
+| 选中后「删除」按钮可用 | `disabled=false` |
+| 点击按钮 → 墓碑写入 / 选中清空 / **条目仍在** | `deleted=true` / `[]` / entries 301 > live 300 |
+| `Ctrl+Z` → **元素复活** | `deleted=false` |
+| **Delete 键** → 墓碑写入 | `deleted=true` |
+| **输入框里按 Delete → 不删除**（输入框保护） | `deleted=false`（焦点在 `chatInput`） |
+| **Backspace 键** → 墓碑写入 | `deleted=true` |
+
+#### A.30.5 全量回归（串行单跑，2026-12-31）
+
+**既有断言与阈值一条没动**，M15 落盘后串行单跑全部绿灯（日志 `%TEMP%\wb-regress-m17.log`，末行 `REGRESSION DONE`，`FAILED:` 为空）：
+
+| 轮次 | 断言数 | 结果 |
+|---|---|---|
+| M15（`npm run smoke:m15`，删除） | 27 | PASS |
+| M2（编译产物同步） | — | PASS |
+| M5 / M5c | 48 / 47 | PASS |
+| M13 / M14 | 16 / 14+9 | PASS |
+| M1 | — | PASS |
+| M7 / M8 | 30 / 28 | PASS |
+| M9 / M10 | 60 / 90 | PASS |
+| M11 / M12 | 71 / 235 | PASS |
+| M5f | 19 | PASS |
+| M5g-reconnect / M5g-catchup / M5g-malicious | 14 / 15 / 24 | PASS |
+| `npm run smoke:release` | 14 | PASS |
+
+#### A.30.6 跨机删除同步（winlap ↔ 本机，2026-12-31）
+
+两台机都只经 relay 接入（`/ip4/192.168.3.52/tcp/9002/ws`），最终通过 **circuit v2 中转**建立一条 relayed 连接：
+
+- 直连先失败过一次，报错 `failed to connect via relay with status NO_RESERVATION`
+  —— 目标节点当时在 relay 上**没有有效预留**。
+  让目标页面刷新、重新在 relay 上登记预留（`已在 relay 建立预留：…/p2p-circuit/p2p/<peerId>`）后，
+  同一条中转地址立刻直连成功（`已直连 …/p2p-circuit/p2p/<peerId>`）。
+- 连上后**两侧** `topology = { peers: 1, direct: 0, relayed: 1, connections: 2 }`，
+  两侧 `members` 均为 2 人（本机与 winlap 都是 `用户-t2yf` / `用户-xlrf`）。
+
+| 断言 | 实测 |
+|---|---|
+| 本机点「删除」按钮 → winlap 收到墓碑 | winlap `live 301→300`、`elementDeleted(id)=true` |
+| winlap 点「删除」按钮 → 本机收到墓碑 | 本机 `live 300→299`、`elementDeleted(id)=true` |
+| 墓碑语义：条目数不减，只减活元素数 | 两侧 `entries` 恒为 302 |
+
+### A.31 M18 实测输出（笔画拖动：墨迹跟随，2027-01-01）
+
+#### A.31.1 需求与根因（源码实证）
+
+- **需求**：用户报「使用笔画画的图形选择后移动，笔画没有跟着移动」。
+- **先复现再修**：真 Chrome（CDP 52399）+ **真实指针事件**（`Input.dispatchMouseEvent`）拖一条 path：
+  - 拖动前：`points=[200,200,260,240,320,200], x=200, y=200`
+  - 拖动后：`points` **一字未变**，而 `x=290, y=260` —— 外框动了 (90, 60)，墨迹没动。
+- **根因**：path 的 `points` 是**绝对世界坐标**，而拖拽链路全程只搬 `x/y/w/h`：
+
+  | 位置 | 事实 |
+  |---|---|
+  | `packages/render/src/renderer.ts` `case 'path'` | `ctx.moveTo(pts[0], pts[1])` —— 按**绝对**世界坐标画 |
+  | `packages/render/src/hit-test.ts` path 命中 | `distanceToPolyline(p.x, p.y, el.points)` —— 按**绝对**坐标算到折线的距离 |
+  | `packages/core/src/geometry.ts` `elementBounds` | 只用 `x/y/w/h`（path 存的是外框字段） |
+  | `packages/render/src/interaction.ts` `pointerUp` | 拖拽分支只产出 `x/y/w/h` 补丁 |
+  | `packages/app/src/editor.ts` `applyElementPatches` | 只写 `x/y/w/h` |
+
+  ⇒ 外框与墨迹脱节。
+
+#### A.31.2 实现落点
+
+| 位置 | 改动 |
+|---|---|
+| `packages/render/src/interaction.ts` | `Geometry` / `ElementPatch` 增加**可选** `points?: number[]`；`geometryOf` 对 path 带上点集（**副本**，不共享引用）；新增导出 `translatePoints`；`pointerMove` 拖拽预览把点集按 (dx,dy) 平移；`pointerUp` 拖拽分支把预览点集放进补丁 |
+| `packages/app/src/editor.ts` | `applyElementPatches`：`patch.points` 存在时写入 `next.points`（`readElement` 不返回 `points` → 点集只能取自补丁；`writeElement` 只写存在的字段 → 非 path 不受影响） |
+| `app/index.html` | 拖拽预览时 `el.points = p.points` → **拖动过程中墨迹就跟随光标** |
+| `tools/smoke/m16-path-move-smoke.mjs` | 新增 **43 断言**烟测 |
+| `package.json` / `.github/workflows/ci.yml` | 新增 `npm run smoke:m16` 与 CI 步骤 |
+
+#### A.31.3 `npm run smoke:m16`（Node 侧，43/43 PASS）
+
+| 组 | 断言 | 实测 |
+|---|---|---|
+| 纯函数 | `translatePoints` 双轴平移 / 残缺尾对被忽略 / 空数组 / `geometryOf` 带点集 / 带的是**副本** / 非 path 不带 | `[5,-3,15,7]` / `[1,1]` / 长度 0 / 命中 / 引用不同 / `points` 为 `undefined` |
+| 拖拽预览 | 命中 path / 选中 path / 预览外框平移 / **预览点集平移** / 拖拽中**不写文档** | `mode=drag` / `["p1"]` / `x=140,y=120` / `[140,120,240,170,340,120]` / 文档未变 |
+| 补丁 | `pointerUp` 返回一个补丁 / 补丁带平移后的点集 / 补丁外框与点集一致 | `[140,120,240,170,340,120]` |
+| 写回文档 | 应用成功 / **文档点集已平移** / 外框已平移 / `version+1` / **`pathPointsStats` 不漂移** | `applied=1` / 点集一致 / `x=140,y=120` / `version=2` / `totalPoints` 前后均 **3** |
+| 撤销 / 重做 | 撤销**还原点集** / 撤销还原外框 / **只占 1 个撤销步** / 重做重新平移 | 点集回到 `[100,100,200,150,300,100]` / `depth=1` |
+| 非 path | rect 拖动补丁**无 points** / 文档里**不出现 points 字段** / rect 正常平移 | `undefined` / `undefined` |
+| 多选 | 框选选中两个 / 一次拖动两个补丁 / path 点集平移 / path 外框平移 / rect 无 points / **一次事务 = 一步撤销** / 撤销两者都还原 | `depth 0→1` / 点集回到 `[110,130,250,150,390,130]` |
+| 跨 doc 同步 | 对端收到平移后的点集 / 对端外框一致 / 对端场景里的点集一致 | 点集一致 / `x=140,y=120` |
+| 已知限制 | resize 补丁**不带 points** / resize 后墨迹**原样不动** | `points: undefined` / 点集不变 |
+
+#### A.31.4 真 Chrome 端到端（CDP，真实指针事件）
+
+| 断言 | 实测 |
+|---|---|
+| 拖动前 | `points=[200,200,260,240,320,200], x=200, y=200, version=1` |
+| 真实鼠标「按下 → 移动 → 松开」（+90,+60） | `points=[290,260,350,300,410,260], x=290, y=260, version=2` |
+| 外框位移 / **点集位移** | `(90, 60)` / `(90, 60)`（两者一致） |
+| `Ctrl+Z` | `points` 与 `x/y` **一起**回到 `[200,200,260,240,320,200], x=200, y=200, version=1` |
+
+#### A.31.5 像素级差分（空房间，客观佐证）
+
+在**新开的空房间**（画布上只有本地这一条笔画，其余像素全是背景 `#0c0f13`）里，
+用 `getImageData` 数两个固定窗口里的非背景像素：
+
+| 时点 | 旧位置窗口 (198–322, 198–242) | 新位置窗口 (288–412, 258–302) |
+|---|---|---|
+| 拖动前 | **379** 像素 | **0** 像素 |
+| 拖动后 | **0** 像素 | **866** 像素 |
+
+⇒ 墨迹**整体平移**到新位置，旧位置**已清空**（不是「旧墨迹留在原地、新墨迹叠上去」）。
+
+#### A.31.6 全量回归（串行单跑，2027-01-01）
+
+M18 改动后跑完整门禁套件，**串行单跑**（不并发、不与 `npm run build` 并行），
+**20/20 项 exit=0，全部 PASS**，**既有阈值一律未放宽**：
+
+| 脚本 | 断言 | 耗时 | 结果 |
+|---|---|---|---|
+| `smoke:m16`（新增 · 笔画拖动） | **43** | 1.3s | PASS |
+| `smoke:m15`（删除 / 墓碑） | 27 | 1.0s | PASS |
+| `smoke:m2` | — | 1.1s | PASS |
+| `smoke:m5` | 48 | 1.0s | PASS |
+| `smoke:m5c` | 47 | 1.0s | PASS |
+| `smoke:m13` | 16 | 1.0s | PASS（16/16） |
+| `smoke:m14` | 14 | 1.0s | PASS（**14/14**，Node 侧 `npm run smoke:m14`） |
+| `smoke:compiled` | — | 4.2s | PASS |
+| `smoke:m1` | — | 9.6s | PASS |
+| `smoke:m7` | 30 | 11.9s | PASS |
+| `smoke:m8` | 28 | 11.9s | PASS |
+| `smoke:m9` | 60 | 29.4s | PASS |
+| `smoke:m10` | 90 | 18.8s | PASS |
+| `smoke:m11` | 71 | 27.1s | PASS |
+| `smoke:m12` | 235 | 6.2s | PASS |
+| `smoke:m5f` | 19 | 377.3s | PASS |
+| `smoke:m5g-reconnect` | 14 | 132.8s | PASS |
+| `smoke:m5g-catchup` | 15 | 7.4s | PASS |
+| `smoke:m5g-malicious` | 24 | 10.2s | PASS |
+| `smoke:release` | 14 | 7.8s | PASS |
+
+日志：回归脚本日志末行为 `REGRESSION DONE`，`FAILED:` 一行**为空**（无任何失败项）。
+
+> **说明**：上表是 `package.json` 里 **npm 脚本（Node 侧）** 的全部结果；M14 的浏览器侧 9 条（`tools/browser/run-m14-camera-e2e.mjs`，真 Chrome 像素级验证）与 M15 / M17 的浏览器侧断言属于**单独跑的 e2e**，本轮回归脚本未包含，故此处只列 Node 侧实测计数；M16 的浏览器侧结果见 A.31.4 / A.31.5。
 
 ## 附录 B：引用来源
 

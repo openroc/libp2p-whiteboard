@@ -6,7 +6,7 @@ node) and the shared content is merged automatically by the **Yjs CRDT**, so con
 
 > **English** | [中文](README.zh-CN.md)
 >
-> Technical design, protocol details, per-assertion measured output: **[docs/DESIGN.md](docs/DESIGN.md)** (v2.13)
+> Technical design, protocol details, per-assertion measured output: **[docs/DESIGN.md](docs/DESIGN.md)** (v2.14)
 > Development, build, verification and regression conventions: **[docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)**
 
 ---
@@ -19,6 +19,9 @@ node) and the shared content is merged automatically by the **Yjs CRDT**, so con
 - Shapes: **rectangle / ellipse / freehand pen / text**
 - Adjustable color and stroke width; text supports multiple lines
 - Select to move an element, or drag any of its 8 handles to resize
+- Freehand pen strokes move **with their ink** — dragging a stroke shifts the whole path, not just its box
+- Delete the selection: the top-bar "删除" (*Delete*) button, or the **`Delete`** / **`Backspace`** key
+  (multi-select supported, one undo step)
 
 **Collaborate**
 
@@ -112,7 +115,7 @@ Open **<http://127.0.0.1:8788/app>**.
 
 | Area | Contents |
 |---|---|
-| **Top bar** | Room id, member count, element count, connection state and state history; New room / Copy invite link / Undo / Redo / Reset view |
+| **Top bar** | Room id, member count, element count, connection state and state history; New room / Copy invite link / Undo / Redo / **Delete** / Reset view |
 | **Sidebar** | Tools, color and stroke width, text content, room connection, member list, chat, log |
 | **Canvas** | The drawing area; a hint strip at the bottom shows the current mouse/keyboard behavior |
 
@@ -156,6 +159,27 @@ Open **<http://127.0.0.1:8788/app>**.
 
 - `Ctrl+Z` undoes, `Ctrl+Shift+Z` redoes (the top-bar buttons do the same).
 - Only **your own** drawing / editing / deletion is affected — never anyone else's.
+
+### Moving and resizing
+
+- **Select** an element and drag it: the element moves as a whole. For a **freehand pen stroke** the ink
+  follows the pointer — the path points are translated together with the frame, so the stroke never detaches
+  from its bounding box.
+- Moving is **one undo step**: `Ctrl+Z` restores the element — a pen stroke's path included — exactly where it
+  was.
+- The 8 handles **resize the frame**. ⚠️ For pen strokes the frame resizes but the **ink is not scaled**:
+  the stroke keeps its original shape. This is a known v1 limitation.
+
+### Delete
+
+- **Select** elements on the canvas first (`Shift`-click for multi-select), then click the top-bar
+  **"删除"** (*Delete*) button, or press **`Delete`** / **`Backspace`**.
+- Deleting a multi-selection counts as **one undo step**: `Ctrl+Z` restores the whole selection.
+- On the protocol level a delete is a **tombstone** (`deleted: true`), not a physical erase: it syncs to
+  everyone in the room, and a node that was offline when the delete happened converges to "deleted" when
+  it comes back — elements never resurrect.
+- The top-bar element count only counts **live** (non-deleted) elements, and while a text box has
+  focus `Delete` / `Backspace` edits the text instead of deleting shapes.
 
 ---
 

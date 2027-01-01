@@ -2,7 +2,7 @@
 
 面向**开发者与维护者**。软件功能与使用方法见仓库根目录的 **[README.md](../README.md)**（英文）
 或 **[README.zh-CN.md](../README.zh-CN.md)**（中文）；
-技术方案正文与逐条实测输出见 **[DESIGN.md](DESIGN.md)**（v2.13）。
+技术方案正文与逐条实测输出见 **[DESIGN.md](DESIGN.md)**（v2.15）。
 
 本文汇总：**目录结构 · 构建与命令 · 里程碑与实测数字 · 回归记录 · 已知缺口 · 口径提醒**。
 
@@ -10,12 +10,29 @@
 
 ## 当前状态
 
-**M0–M14 全部落地**（M5 六轮、M6 两轮、M7–M12 六个里程碑于 2026-12-31 一次性交付；M13 交互与渲染修复、M14 相机对齐修复于 2026-12-31 收尾）。
+**M0–M18 全部落地**（M5 六轮、M6 两轮、M7–M12 六个里程碑于 2026-12-31 一次性交付；M13 交互与渲染修复、M14 相机对齐修复于 2026-12-31 收尾；M17 删除功能、M18 笔画拖动于 2026-12-31～2027-01-01 收尾）。
 
-最新提交 **`b66704b`**（fix(smoke): m5f 投放降到真实 UI 速率，修 CI 上 rate-limited 必现），
-其前 `24d94df`（feat: M13 交互与渲染修复、M14 相机对齐修复、M15 文档改版）；
-**均已推送到 GitHub**：https://github.com/openroc/libp2p-whiteboard （public，20 commits）。
-（`b66704b` 之后 DESIGN v2.13 的 CI 复验补记与本文件更新**尚未提交**。）
+最新提交 **`7f532b5`**（docs: v2.13 补记 CI 复验绿（run 52956909090），DEVELOPMENT 同步），
+其前 `b66704b`（fix(smoke): m5f 投放降到真实 UI 速率，修 CI 上 rate-limited 必现）、
+`24d94df`（feat: M13 交互与渲染修复、M14 相机对齐修复、M15 文档改版）；
+**均已推送到 GitHub**：https://github.com/openroc/libp2p-whiteboard （public）。
+**M17（删除功能）+ M18（笔画拖动：墨迹跟随）见本次提交**，DESIGN.md 同步到 **v2.15**。
+
+**M18 全量回归（2027-01-01，串行单跑）**：修复用户实测报障「使用笔画画的图形选择后移动，笔画没有跟着移动」。
+根因是源码层面的不一致 —— path 的 `points` 是**绝对世界坐标**（渲染与命中都按它算），
+而拖拽补丁只带 `x/y/w/h` → **外框动了、墨迹原地不动**。
+修法：**保持 `points` 的绝对坐标口径不变**，拖拽时把点集与 x/y 按**同一个 (dx,dy) 一起平移**。
+`npm run build` / `build:app` / `build:release` 均 exit 0；新增 `smoke:m16` **43/43**；
+既有回归 **20/20 项 exit=0**（`smoke:m15` 27 / `smoke:m13` 16/16 / `smoke:m14` 14/14 / `smoke:m12` 235/235 /
+`smoke:m11` 71/71 / `smoke:m10` 90/90 / `smoke:m9` 60/60 / `smoke:m8` 28/28 / `smoke:m7` 30/30 /
+`smoke:m5` 48 / `smoke:m5c` 47 / `smoke:m5f` 19/19 / `smoke:m5g-reconnect` 14 / `smoke:m5g-catchup` 15 /
+`smoke:m5g-malicious` 24 / `smoke:release` 14）—— **既有断言一条没被推翻，阈值一律未放宽**。
+真 Chrome 端到端（真实指针拖动 → 墨迹跟随 → `Ctrl+Z` 还原）+ **像素级差分**（旧位置 379→0、新位置 0→866 像素）。
+逐条结果见 DESIGN.md 的 **A.31**。
+**已知限制**：缩放手柄只改外框、**不缩放墨迹**（v1 不做，烟测有断言守着）。
+
+**M17 全量回归（2026-12-31，串行单跑）**：删除走**墓碑**（`deleted: true`）语义而非物理抹除；
+新增 `smoke:m15` **27 断言** + 真 Chrome 端 **12 断言**。详见 DESIGN.md 的 **A.30**。
 
 **GitHub CI 首跑（2026-12-31，run `52916983507`）**：`npm ci` + `npm run build` + 11 个烟测串行
 —— **`smoke:m1 / m7 / m8 / m9 / m10 / m11 / m12` 全绿**；**`smoke:m5f` FAIL 18/19**

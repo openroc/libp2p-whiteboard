@@ -55,6 +55,8 @@
     "smoke:m13-e2e": "npm run build && npm run build:app && node tools/browser/run-m13-ui-e2e.mjs --headless",
     "smoke:m14": "node tools/smoke/m14-camera-smoke.mjs",
     "smoke:m14-e2e": "npm run build && npm run build:app && node tools/browser/run-m14-camera-e2e.mjs --headless",
+    "smoke:m15": "node tools/smoke/m15-delete-smoke.mjs",
+    "smoke:m16": "node tools/smoke/m16-path-move-smoke.mjs",
     "smoke:webrtc": "npm run build && node tools/browser/build-browser-bundle.mjs && node tools/browser/run-webrtc-e2e.mjs --headless",
     "deploy:hub": "node tools/deploy/hub.mjs",
     "build:release": "node tools/release/build-release.mjs",

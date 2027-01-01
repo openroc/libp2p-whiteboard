@@ -178,6 +178,7 @@
       <span class="sep"></span>
       <button id="btnUndo" disabled>撤销</button>
       <button id="btnRedo" disabled>重做</button>
+      <button id="btnDelete" disabled title="删除选中的元素（也可按 Delete / Backspace）">删除</button>
       <button id="btnFit">复位视图</button>
     </div>
 
@@ -231,7 +232,7 @@
 
       <div id="stageWrap">
         <canvas id="stage"></canvas>
-        <div id="hint">滚轮缩放 · 空格/中键拖动平移 · 选择工具下拖动图形可移动</div>
+        <div id="hint">滚轮缩放 · 空格/中键拖动平移 · 选择工具下拖动图形可移动 · Delete 删除选中</div>
         <div id="toast"></div>
       </div>
     </div>
@@ -250,11 +251,11 @@
         createUndoController, LOCAL_ORIGIN,
         createBrowserNode, Libp2pYjsProvider, Awareness, multiaddr,
         parseInviteLink, buildInviteLink, deriveRoomMaterial, generateRoomKey,
-        readMembers, setLocalMember, applyElementPatches, openIndexedDbPersistence,
+        readMembers, setLocalMember, applyElementPatches, deleteElements, openIndexedDbPersistence,
         formatStatusBar, statusHistorySeries,
         createCamera, panCamera, zoomCameraAt, screenToWorld, worldToScreen,
         applyCameraTransform,
-        buildScene, createEditorState, pointerDown, pointerMove, pointerUp, resizeHandles,
+        buildScene, countLive, createEditorState, pointerDown, pointerMove, pointerUp, resizeHandles,
         WhiteboardRenderer, measureTextBox,
       } = WB
 
@@ -355,7 +356,25 @@
         return buildScene(doc, null, camera, cssW, cssH)
       }
 
+      // 选中状态 → 「删除」按钮的可用态与计数
+      //
+      // ⚠️ 选中集住在 editor.selection（render/interaction.ts），
+      //    页面这边只读它，不自己维护第二份。
+      let lastDelLabel = ''
+      function syncSelectionUi() {
+        const btn = $('btnDelete')
+        if (!btn) return
+        const n = editor.selection.length
+        btn.disabled = n === 0
+        const label = n > 1 ? `删除 (${n})` : '删除'
+        if (label !== lastDelLabel) {
+          btn.textContent = label
+          lastDelLabel = label
+        }
+      }
+
       function draw() {
+        syncSelectionUi()
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
         const s = scene()
         if (!s) {
@@ -369,6 +388,8 @@
           const p = editor.preview.get(el.id)
           if (!p) continue
           el.x = p.x; el.y = p.y; el.w = p.w; el.h = p.h
+          // path：墨迹按**绝对世界坐标**画，点集不平移的话笔画会原地不动
+          if (p.points) el.points = p.points
         }
         renderer.render(s, { background: '#0c0f13', canvasWidth: cssW, canvasHeight: cssH })
 
@@ -885,12 +906,34 @@
         draw()
       }, { passive: false })
 
+      // 键盘焦点是否落在**可输入**控件里
+      //
+      // ⚠️ 必须判：侧栏有群聊输入框（chatInput）、邀请链接框（invite）、
+      //    文字内容框（textInput）—— 在这些框里按 Delete 是在删字符，
+      //    不该把画布上的图形一起删掉。
+      function isTextInputFocused(target) {
+        if (!target || !target.tagName) return false
+        const tag = target.tagName
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true
+        return Boolean(target.isContentEditable)
+      }
+
       window.addEventListener('keydown', (ev) => {
         if (ev.code === 'Space') { spaceDown = true; ev.preventDefault() }
         if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'z') {
           ev.preventDefault()
           if (ev.shiftKey) undo?.redo(); else undo?.undo()
           draw()
+          return
+        }
+        // 删除选中的元素（Delete 键；Backspace 一并支持）
+        //
+        // ⚠️ 不带 Ctrl/Meta/Alt：Ctrl+Delete 之类留给浏览器/系统，
+        //    Ctrl+Z 已经上面处理过了。
+        if ((ev.key === 'Delete' || ev.key === 'Backspace') && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+          if (isTextInputFocused(ev.target)) return
+          ev.preventDefault()
+          deleteSelection()
         }
       })
       window.addEventListener('keyup', (ev) => {
@@ -924,6 +967,35 @@
         return true
       }
 
+      // ── 删除 ────────────────────────────────────────────────────────
+      //
+      // 语义：**墓碑删除**（deleted: true），不物理删条目 ——
+      // 这样离线/晚到的节点不会把元素「复活」（见 packages/app/src/editor.ts 的说明）。
+      //
+      // 一次交互 = 一次事务 = 一步撤销：
+      //   多选删除全在同一个 doc.transact 里写 → Ctrl+Z 一次全撤销。
+      function deleteSelection() {
+        if (!doc) return false
+        const ids = [...editor.selection]
+        if (!ids.length) {
+          toast('先用「选择」工具点中图形')
+          return false
+        }
+        const deleted = deleteElements(doc, ids)
+        if (!deleted.length) {
+          toast('选中的元素已被删除')
+          return false
+        }
+        // 选中集清空：墓碑元素已不在场景里，手柄不该再挂在上面
+        editor.selection = []
+        editor.preview.clear()
+        undo?.stopCapturing()
+        draw()
+        log(`删除 ${deleted.length} 个元素：${deleted.join(', ')}`)
+        toast(`已删除 ${deleted.length} 个元素（Ctrl+Z 可撤销）`)
+        return true
+      }
+
       // ── UI 绑定 ─────────────────────────────────────────────────────
       $('tools').addEventListener('click', (ev) => {
         const btn = ev.target.closest('button[data-tool]')
@@ -937,6 +1009,7 @@
       $('btnJoin').addEventListener('click', () => { joinFromInput().catch((e) => log('加入失败：' + String(e?.message ?? e))) })
       $('btnUndo').addEventListener('click', () => { undo?.undo(); draw() })
       $('btnRedo').addEventListener('click', () => { undo?.redo(); draw() })
+      $('btnDelete').addEventListener('click', () => { deleteSelection() })
       $('btnFit').addEventListener('click', () => { camera = createCamera(0, 0, 1); draw() })
       $('btnPersist').addEventListener('click', () => {
         persistEnabled = !persistEnabled
@@ -964,9 +1037,13 @@
       })
 
       // 元素数统计
+      //
+      // ⚠️ 用 countLive（活元素数）而不是 elementsMap(doc).size：
+      //    删除是墓碑删除，条目仍留在表里 —— 计数必须把墓碑排除，
+      //    否则删完图形数字不变，用户会以为没删掉。
       setInterval(() => {
         if (!doc) return
-        $('elemCount').textContent = String(elementsMap(doc).size)
+        $('elemCount').textContent = String(countLive(doc))
       }, 500)
 
       // ── 启动：URL 里带房间就自动加入 ───────────────────────────────
@@ -1010,7 +1087,16 @@
           for (const b of $('tools').querySelectorAll('button')) b.classList.toggle('on', b.dataset.tool === t)
         },
         elementCount: () => (doc ? elementsMap(doc).size : 0),
+        // 活元素数（排除墓碑）—— 顶栏「元素」显示的就是它
+        liveElementCount: () => (doc ? countLive(doc) : 0),
         elementIds: () => (doc ? [...elementsMap(doc).keys()] : []),
+        // 某个元素是否已被删除（墓碑）
+        elementDeleted: (id) => {
+          if (!doc) return false
+          const ymap = elementsMap(doc).get(id)
+          const el = ymap ? readElement(ymap) : null
+          return Boolean(el && el.deleted)
+        },
         geometry: (id) => {
           if (!doc) return null
           const ymap = elementsMap(doc).get(id)
@@ -1019,6 +1105,14 @@
           return el ? { x: el.x, y: el.y, w: el.w, h: el.h, type: el.type, version: el.version } : null
         },
         addElement,
+        // M17：删除（墓碑）
+        deleteSelection: () => deleteSelection(),
+        selection: () => [...editor.selection],
+        setSelection: (ids) => {
+          editor.selection = Array.isArray(ids) ? [...ids] : []
+          draw()
+          return editor.selection.length
+        },
         undoDepth: () => undo?.undoDepth() ?? 0,
         redoDepth: () => undo?.redoDepth() ?? 0,
         undo: () => { undo?.undo(); draw(); return true },

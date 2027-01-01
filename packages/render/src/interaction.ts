@@ -48,12 +48,22 @@ export interface Geometry {
   y: number
   w: number
   h: number
+  /**
+   * 路径点（世界坐标，扁平 `[x0,y0,x1,y1,...]`）——**只有 path 元素有**。
+   *
+   * ⚠️ path 的 `points` 是**绝对世界坐标**（渲染层、命中测试都按它画/算），
+   *    所以移动 path 时**必须把点一起平移**，否则墨迹会原地不动、
+   *    而包围盒（x/y/w/h）却跟着跑 —— 两者对不上。
+   */
+  points?: number[]
 }
 
 /**
  * 几何补丁：写回文档用的最小改动集。
  *
- * 只带几何四个字段——交互层不碰样式、层级、版本号。
+ * 只带几何字段——交互层不碰样式、层级、版本号。
+ *
+ * `points` 只在 path 元素上出现（拖动时带着平移后的点集一起写回）。
  */
 export interface ElementPatch {
   id: string
@@ -61,6 +71,8 @@ export interface ElementPatch {
   y: number
   w: number
   h: number
+  /** path 专用：平移后的点集（世界坐标） */
+  points?: number[]
 }
 
 /** 手柄的世界坐标位置 */
@@ -127,9 +139,31 @@ export function sceneElementById(scene: Scene, id: string): SceneElement | null 
   return null
 }
 
-/** 场景元素的几何 */
-export function geometryOf(el: Pick<SceneElement, 'x' | 'y' | 'w' | 'h'>): Geometry {
-  return { x: el.x, y: el.y, w: el.w, h: el.h }
+/**
+ * 场景元素的几何。
+ *
+ * path 元素会把点集一起带上（`points`）—— 因为 path 的墨迹是按**绝对世界坐标**
+ * 画的，只搬 x/y/w/h 的话墨迹不会跟着走。
+ */
+export function geometryOf(
+  el: Pick<SceneElement, 'x' | 'y' | 'w' | 'h'> & Partial<Pick<SceneElement, 'points'>>,
+): Geometry {
+  const geo: Geometry = { x: el.x, y: el.y, w: el.w, h: el.h }
+  if (el.points && el.points.length >= 4) geo.points = el.points.slice()
+  return geo
+}
+
+/**
+ * 把一组点平移 (dx, dy)（世界坐标）。
+ *
+ * 输入输出都是**扁平**数组 `[x0,y0,x1,y1,...]`，奇数长度（残缺的一对）会被忽略。
+ */
+export function translatePoints(points: readonly number[], dx: number, dy: number): number[] {
+  const out: number[] = []
+  for (let i = 0; i + 1 < points.length; i += 2) {
+    out.push(points[i]! + dx, points[i + 1]! + dy)
+  }
+  return out
 }
 
 /**
@@ -270,7 +304,10 @@ export function pointerMove(
     const dx = point.x - state.origin.x
     const dy = point.y - state.origin.y
     for (const [id, base] of state.base) {
-      state.preview.set(id, { x: base.x + dx, y: base.y + dy, w: base.w, h: base.h })
+      const moved: Geometry = { x: base.x + dx, y: base.y + dy, w: base.w, h: base.h }
+      // path：点集按同样的 (dx,dy) 平移，墨迹才会跟着走
+      if (base.points) moved.points = translatePoints(base.points, dx, dy)
+      state.preview.set(id, moved)
     }
     return state
   }
@@ -308,7 +345,10 @@ export function pointerUp(state: EditorState, scene: Scene): ElementPatch[] {
 
   if (state.mode === 'drag') {
     for (const [id, geo] of state.preview) {
-      patches.push({ id, x: geo.x, y: geo.y, w: geo.w, h: geo.h })
+      const patch: ElementPatch = { id, x: geo.x, y: geo.y, w: geo.w, h: geo.h }
+      // path：把平移后的点集一起写回（否则墨迹与包围盒脱节）
+      if (geo.points) patch.points = geo.points
+      patches.push(patch)
     }
   } else if (state.mode === 'resize') {
     const id = state.resizeTargetId

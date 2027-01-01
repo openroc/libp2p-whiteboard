@@ -152,6 +152,48 @@ npm run deploy:hub         # 枢纽部署工具：keygen / render / check
 > **改过 `app/index.html` 或 app 层源码后必须先 `npm run build:app`** ——
 > 页面加载的是构建产物 `app/wb-app.js`，不重建就跑测试会拿到旧 bundle。
 
+### 运行时排障：链接打不开 / 两端互不可见（本机实测）
+
+| 症状 | 实测原因 | 处理 |
+|---|---|---|
+| `http://127.0.0.1:8788/wb/<roomId>#...` 打不开 | 8788 没人监听（页面服务进程退出），或被**开发版** `tools/browser/serve.mjs` 占用——它把 `/wb/*` 映射到 M4 邀请链接测试页，页面能开但不是应用 | 停掉占用进程，改跑**发布版** `node tools/release/serve-release.mjs --port 8788`（它把 `/wb/*` 回退到应用页） |
+| 页面开了但房间里只有自己，日志刷 `awareness-publish-failed` | 链接只有 `#k=`，没有 `r=` / `p=` | 换用应用「复制邀请链接」产出的链接（自带 `r=`+`p=`） |
+| 两个浏览器都连上了中继，却互相看不见 | 中继只是 circuit relay（`packages/relay/src/index.ts` 明写：有限额 relay 与 GossipSub 不可兼得），只带 `r=` 时两端各连各的 | 链接必须带 `p=`（对方的 relay 中转地址）→ 对端经 relay 拨到你，双方才连通 |
+| 改了 URL 的 `#` 部分但页面没变 | 只改 fragment 不触发重载，应用只在启动时解析一次链接 | 整页刷新（`location.reload()` / F5） |
+| 之前分享出去的链接突然失效 | 重启 relay 会换 peerId，旧链接里的 `r=` / `p=` 指向不存在的节点 | 重新生成链接 |
+
+> 实测（2027-01-01，本机）：发布版服务（PID 30160）起于 8788，`/wb/uxh2i6tfuidxbgdt`
+> 返回标题「去中心化协作白板」200、`/wb-app.js` 200 / 805595 字节；两个浏览器各带
+> `p=`+`r=` 整页重载后 `members=2 / elems=3 / awarenessExchanges=2 / publishErrors=0`，
+> 双向同步成立。
+
+### 公网 relay 部署：`WB_RELAY_KEY_FILE`（身份固定）
+
+relay 的 peerId 会进客户端邀请链接的 `r=` 参数，而 `r=` 里的 `/p2p/<relayPeerId>`
+是对端经 relay 拨号的前提（应用把 relay 地址拼成 `<addr>/p2p-circuit/p2p/<自己的peerId>`
+写进 `p=`）。**relay 每次重启换 peerId ⇒ 已经发出去的链接全部作废**，这在公网部署下
+是硬伤（运维重启一次，用户手里的链接集体失效）。
+
+- 新增环境变量 `WB_RELAY_KEY_FILE`：身份密钥文件路径（protobuf 序列化的 Ed25519 私钥，
+  存成一行 hex；首启自动生成，POSIX 下权限 0600）。设置后**重启 peerId 不变**。
+- 实测（2027-01-01，本机）：同一 key 文件连续两次启动，peerId 均为
+  `12D3KooWQfiBCHrJEW2Et58JgMMJF7BGobuQ7rEBuH2b2gKt9PAA`；不设该变量则每次随机。
+- 启动日志新增 `peerId:`、`identity:` 与 `client relay multiaddr` 三段，后者就是
+  **粘进白板页面 relay 输入框**的地址（把内网 IP 换成对外可达地址，`/p2p/<peerId>` 后缀不能删）。
+
+部署产物仍由仓库自带工具生成：
+
+```bash
+node tools/deploy/hub.mjs render --out-dir deploy   # systemd unit / docker-compose / Dockerfile / nginx / env 模板
+node tools/deploy/hub.mjs check --env-file /etc/libp2p-whiteboard/relay.env
+```
+
+> ⚠️ **面向浏览器的 relay 不能开 pnet**（口径更正）：`packages/net/src/browser-node.ts`
+> 从不传 `connectionProtector`，浏览器产物 `wb-app.js` 里 `preSharedKey` / `decodeV1PSK`
+> 出现次数均为 **0** —— 浏览器端根本没有 pnet 实现，一开 pnet 所有浏览器都连不上；
+> peerId 白名单对浏览器同样无效（浏览器每次会话换 peerId）。
+> 公开给浏览器的 relay 应把 `WB_RELAY_PNET_KEY` 与 `WB_RELAY_ALLOWED_PEERS` 都留空。
+
 ### 环境要求
 
 - Node >= 24.22.1（`node --version`）

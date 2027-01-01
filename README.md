@@ -203,6 +203,23 @@ source, run `npm run build:app` before reloading.
 **Both of us are in the room but see nothing from each other?**
 Check the sidebar log and the top-bar state: a wrong relay address, or two peers that are neither on
 the same network nor on a reachable path, is the usual cause.
+The invite link must carry **both** `r=` (the relay address) **and** `p=` (the other side's
+relay-circuit address). The relay is a **circuit relay only** — it forwards `p2p-circuit` connections
+but does not relay GossipSub messages, so two browsers that only know `r=` both sit on the relay and
+stay invisible to each other. The app puts both parameters into the link it generates, so always share
+the link produced by "复制邀请链接" / "Copy invite link".
+
+**I changed the link but the page still shows the old room?**
+Changing only the part after `#` does **not** reload the page, and the app parses the invite link once
+at startup. Reload the page (F5) after editing the fragment.
+
+**The shared invite link stopped working after I restarted the relay?**
+The relay prints a **new peer id** on every start, so the `r=` and `p=` addresses baked into links
+shared earlier point at a peer that no longer exists. Generate a fresh link from the app.
+
+**The sidebar log keeps printing `awareness-publish-failed` / `publish-failed`?**
+That is `NoPeersSubscribedToTopic`: you are alone in the room, so the topic has no subscriber to
+publish to. It stops as soon as a second browser joins through a link that carries `p=`. Harmless.
 
 **The vertical scrollbar is thick and always visible on a small screen?**
 It has been narrowed to 7px and now hides itself when idle; it appears when the pointer moves over

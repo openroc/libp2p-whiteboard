@@ -183,13 +183,16 @@ services:
       WB_RELAY_WS_PORT: "${wsPort}"
       WB_RELAY_STATS_PORT: "${statsPort}"
       WB_RELAY_STATS_HOST: "${statsHost}"
+      # 身份密钥（决定 peerId 是否稳定）—— 挂在可写卷上，容器首启自动生成
+      WB_RELAY_KEY_FILE: "/etc/libp2p-whiteboard/relay.key"
     ports:
       - "${tcpPort}:${tcpPort}/tcp"   # 原生节点（libp2p TCP）
       - "${wsPort}:${wsPort}/tcp"     # 浏览器（WebSocket）
       # ⚠️ 监控端点默认**不要**对公网暴露；要开就绑 127.0.0.1 并用 nginx 反代 + token
       - "127.0.0.1:${statsPort}:${statsPort}/tcp"
     volumes:
-      - ../swarm.key:/etc/libp2p-whiteboard/swarm.key:ro
+      # 身份密钥卷需要可写（首启自动生成）；生产上建议 bind 到宿主机目录
+      - ../relay-key:/etc/libp2p-whiteboard
     read_only: true
     cap_drop:
       - ALL
@@ -251,10 +254,23 @@ WB_RELAY_STATS_TOKEN=
 
 # ---- 接入鉴权（两道闸，可叠加）----
 # 共享密钥文件路径（pnet）。空 = 不启用。
-# ⚠️ 浏览器每次会话生成新密钥，peerId 白名单对它无效 → 浏览器场景必须用 pnet。
+# ⚠️⚠️ **面向浏览器的 relay 绝对不能开 pnet**：
+#    浏览器端根本没有实现 pnet —— packages/net/src/browser-node.ts 从不传
+#    connectionProtector，浏览器产物 wb-app.js 里 preSharedKey / decodeV1PSK
+#    出现次数均为 0。一开 pnet，所有浏览器都连不上（握手阶段直接失败）。
+# ⚠️ peerId 白名单对浏览器同样无效：浏览器每次会话都换 peerId。
+# ⇒ 面向浏览器的公开 relay：这两道闸都留空，防护交给防火墙与限流。
 WB_RELAY_PNET_KEY=
 # peerId 白名单（逗号分隔）。空 = 不启用。
 WB_RELAY_ALLOWED_PEERS=
+
+# ---- 身份（peerId 稳定性）----
+# relay 身份密钥文件路径。**公网部署强烈建议必配**：
+# relay 的 peerId 会进客户端邀请链接的 r= 参数，而 r= 里的 /p2p/<relayPeerId>
+# 是对端经 relay 拨号的前提。身份固定 ⇒ relay 重启后 peerId 不变 ⇒
+# 已经发出去的邀请链接不会集体作废。
+# 文件不存在时自动生成（POSIX 下权限 0600）。
+WB_RELAY_KEY_FILE=/etc/libp2p-whiteboard/relay.key
 
 # ---- 预留与限额 ----
 WB_RELAY_MAX_RESERVATIONS=128
@@ -280,7 +296,8 @@ WB_BOOTSTRAP_PEERS=
 | \`Dockerfile\` / \`docker-compose.yml\` | 容器化部署用 |
 | \`nginx.conf\` | WebSocket 入口 + 监控端点反代片段 |
 | \`relay.env.example\` | 环境变量模板（复制后改成 \`relay.env\`） |
-| \`swarm.key\` | pnet 共享密钥（由 \`hub.mjs keygen\` 生成，**不要提交进仓库**） |
+| \`swarm.key\` | pnet 共享密钥（由 \`hub.mjs keygen\` 生成，**不要提交进仓库**；⚠️ 仅原生节点可用，浏览器端没有 pnet 实现） |
+| \`relay.key\` | relay 身份密钥（**首启自动生成**，不要提交进仓库；它决定 peerId 是否稳定） |
 
 ## 上线步骤（systemd）
 
@@ -290,16 +307,15 @@ sudo mkdir -p ${workdir}
 sudo rsync -a --exclude node_modules ../ ${workdir}/
 cd ${workdir} && npm ci && npm run build
 
-# 2. 生成共享密钥与配置
+# 2. 生成配置
+#    relay 身份密钥（relay.key）不需要手工生成：首启时按 WB_RELAY_KEY_FILE 自动创建。
 sudo mkdir -p /etc/libp2p-whiteboard
-sudo -u ${user} node tools/deploy/hub.mjs keygen --out /etc/libp2p-whiteboard/swarm.key
 sudo cp tools/deploy/relay.env.example /etc/libp2p-whiteboard/relay.env
-sudo chmod 600 /etc/libp2p-whiteboard/relay.env /etc/libp2p-whiteboard/swarm.key
+sudo chmod 600 /etc/libp2p-whiteboard/relay.env
 sudo chmod 700 /etc/libp2p-whiteboard
 
 # 3. 体检（只读，不起服务）
-node tools/deploy/hub.mjs check --env-file /etc/libp2p-whiteboard/relay.env \\
-  --key /etc/libp2p-whiteboard/swarm.key
+node tools/deploy/hub.mjs check --env-file /etc/libp2p-whiteboard/relay.env
 
 # 4. 起服务
 sudo cp tools/deploy/${serviceName}.service /etc/systemd/system/
@@ -308,17 +324,32 @@ sudo systemctl enable --now ${serviceName}
 sudo systemctl status ${serviceName}
 \`\`\`
 
-## 鉴权（两道闸）
+## 鉴权（两道闸，**面向浏览器时都别开**）
 
-1. **pnet 共享密钥**（对称，浏览器与原生节点都能用）
+1. **pnet 共享密钥**（对称）
    - relay 侧：\`WB_RELAY_PNET_KEY=/etc/libp2p-whiteboard/swarm.key\`
    - 客户端：把**同一份**密钥文件交给节点（浏览器通过 URL 参数或构建期注入）。
    - 效果：密钥不匹配的节点在握手阶段就失败，连不上 relay。
+   - ⚠️ **当前浏览器端没有 pnet 实现**（\`packages/net/src/browser-node.ts\` 从不传
+     \`connectionProtector\`；浏览器产物 \`wb-app.js\` 里 \`preSharedKey\`/\`decodeV1PSK\`
+     出现次数均为 0）—— 给面向浏览器的 relay 开 pnet = **所有浏览器都连不上**。
 2. **peerId 白名单**（非对称）
    - relay 侧：\`WB_RELAY_ALLOWED_PEERS=<peerId1>,<peerId2>\`
    - 实现在 \`ConnectionGater.denyInboundEncryptedConnection\`（安全握手之后才调用，
      此时 peerId 已确定）。
-   - 限制：要求对端 peerId **固定**；浏览器每次会话新生成密钥时无效 → 改用 pnet。
+   - 限制：要求对端 peerId **固定**；浏览器每次会话新生成密钥 → 对浏览器无效。
+
+⇒ **公开给浏览器的 relay**：两道闸都留空（\`WB_RELAY_PNET_KEY=\`、
+\`WB_RELAY_ALLOWED_PEERS=\`），防护交给防火墙与限流。
+
+## 身份（peerId 稳定性）
+
+- \`WB_RELAY_KEY_FILE=/etc/libp2p-whiteboard/relay.key\`
+- relay 的 peerId 会进客户端邀请链接的 \`r=\` 参数，而 \`r=\` 里的
+  \`/p2p/<relayPeerId>\` 是对端经 relay 拨号的前提（应用把 relay 地址拼成
+  \`<addr>/p2p-circuit/p2p/<自己的peerId>\` 写进 \`p=\`）。
+- **不配这个文件 ⇒ 每次重启换 peerId ⇒ 已发出去的链接全部作废。**
+- 文件首启自动生成（POSIX 下 0600）；备份好它，丢了就等于换了一个 relay。
 
 ## 监控
 
@@ -333,6 +364,18 @@ sudo systemctl status ${serviceName}
 - \`WB_RELAY_APPLY_DEFAULT_LIMIT\` 默认关闭，**不要**随手打开：
   带限额的 relayed connection 会让 GossipSub 完全失效。
 - 升级前先停服务，确认没有进程占用安装目录（Windows 上尤其容易踩到）。
+
+## 客户端怎么填 relay 地址
+
+1. 服务启动日志会打印 \`client relay multiaddr (粘到白板页面的 relay 输入框…)\`，
+   形如 \`/ip4/192.168.0.5/tcp/9002/ws/p2p/12D3KooW…\`。
+2. 把内网/0.0.0.0 换成**对外可达的地址**（公网 IP 或域名）。
+   **\`/p2p/<relayPeerId>\` 后缀不能删** —— 对端经 relay 拨号要求地址里同时带
+   relay 与 destination 两个 peerId。
+3. 把这串填进白板页面的 relay 输入框 → 生成邀请链接（链接里带 \`r=\` 与 \`p=\`）。
+4. 页面走 https 时必须用 \`wss://\`（\`/dns4/<域名>/tcp/443/wss/p2p/<peerId>\`），
+   否则浏览器混合内容策略会拦掉明文 ws；本片段的 nginx 就是干这个的。
+5. 两端浏览器都要一直开着：\`p=\` 指向发起方浏览器的电路地址，它一重载链接即失效。
 `
 
   return {
@@ -450,7 +493,42 @@ function cmdCheck() {
       }
     }
   } else {
-    add('pnet-key-file-exists', true, '未配置 WB_RELAY_PNET_KEY → 不启用 pnet（浏览器场景需注意）', 'warn')
+    add(
+      'pnet-key-file-exists',
+      true,
+      '未配置 WB_RELAY_PNET_KEY → 不启用 pnet（面向浏览器的 relay 就该如此：浏览器端没有 pnet 实现，开了谁都连不上）',
+      'warn',
+    )
+  }
+
+  // 身份密钥（peerId 稳定性）
+  const idPath = String(env.WB_RELAY_KEY_FILE ?? '').trim()
+  if (idPath.length > 0) {
+    const p = path.resolve(idPath)
+    const exists = fs.existsSync(p)
+    add(
+      'relay-identity-key',
+      true,
+      exists
+        ? `WB_RELAY_KEY_FILE=${p}（已存在 ⇒ peerId 固定）`
+        : `WB_RELAY_KEY_FILE=${p}（尚不存在，首启会自动生成 ⇒ peerId 固定）`,
+    )
+    if (exists) {
+      const content = fs.readFileSync(p, 'utf8')
+      const hex = content
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter((l) => l.length > 0 && !l.startsWith('#'))
+        .join('')
+      add('relay-identity-key-format', /^[0-9a-fA-F]+$/.test(hex), /^[0-9a-fA-F]+$/.test(hex) ? 'hex 文本格式正确' : '不是预期的 hex 文本格式')
+    }
+  } else {
+    add(
+      'relay-identity-key',
+      false,
+      '未配置 WB_RELAY_KEY_FILE → 每次重启换 peerId，已发出去的邀请链接会全部失效（公网部署应必配）',
+      'warn',
+    )
   }
 
   // peerId 白名单

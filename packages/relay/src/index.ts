@@ -24,7 +24,10 @@
  * - `WB_RELAY_STATS_TOKEN`（访问令牌，走 `x-wb-token` 头或 `?token=`）
  * - `WB_RELAY_ALLOWED_PEERS`（逗号分隔的 peerId 白名单；空 = 不启用）
  * - `WB_RELAY_PNET_KEY`（pnet 共享密钥文件路径；空 = 不启用）
+ * - `WB_RELAY_KEY_FILE`（**身份密钥文件路径**；空 = 每次启动随机身份）
  */
+import fs from 'node:fs'
+import path from 'node:path'
 import { createLibp2p } from 'libp2p'
 import { identify } from '@libp2p/identify'
 import { noise } from '@libp2p/noise'
@@ -34,6 +37,8 @@ import { webSockets } from '@libp2p/websockets'
 import { circuitRelayServer } from '@libp2p/circuit-relay-v2'
 import { bootstrap } from '@libp2p/bootstrap'
 import { preSharedKey } from '@libp2p/pnet'
+import { generateKeyPair, privateKeyFromProtobuf, privateKeyToProtobuf } from '@libp2p/crypto/keys'
+import type { PrivateKey } from '@libp2p/interface'
 import { RelayMeter } from './meter.js'
 import { startStatsServer } from './stats-server.js'
 import { createPeerAllowlistGater, parseAllowedPeers, readSwarmKeyFile } from './auth.js'
@@ -74,6 +79,55 @@ const pnetKeyPath = (process.env.WB_RELAY_PNET_KEY ?? '').trim()
 const connectionProtector =
   pnetKeyPath.length > 0 ? preSharedKey({ psk: readSwarmKeyFile(pnetKeyPath) }) : undefined
 
+// ---------- 身份（peerId 稳定性）----------
+/**
+ * 身份密钥文件路径。为空 = 每次启动都是随机身份（libp2p 默认行为）。
+ *
+ * 为什么公网部署必须配它：relay 的 peerId 会进客户端邀请链接的 `r=` 参数，
+ * 而 `r=` 里的 `/p2p/<relayPeerId>` 是对端经 relay 拨号的前提
+ * （应用把 relay 地址拼成 `<addr>/p2p-circuit/p2p/<自己的peerId>` 写进 `p=`）。
+ * 身份随重启变化 ⇒ 已经发出去的 `r=` / `p=` 链接全部作废。
+ *
+ * 文件格式：纯文本，一行 hex —— protobuf 序列化的 Ed25519 私钥。
+ * 文件不存在时自动生成（POSIX 下权限 0600）。
+ */
+const KEY_FILE = (process.env.WB_RELAY_KEY_FILE ?? '').trim()
+
+async function loadIdentity(keyFile: string): Promise<PrivateKey> {
+  if (fs.existsSync(keyFile)) {
+    const text = fs.readFileSync(keyFile, 'utf8')
+    const hex = text
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l.length > 0 && !l.startsWith('#'))
+      .join('')
+    if (!/^[0-9a-fA-F]+$/.test(hex)) {
+      throw new Error(`身份密钥文件格式不对（期望 hex 文本）：${keyFile}`)
+    }
+    const bytes = new Uint8Array(Buffer.from(hex, 'hex'))
+    if (bytes.byteLength === 0) {
+      throw new Error(`身份密钥文件为空：${keyFile}`)
+    }
+    return privateKeyFromProtobuf(bytes)
+  }
+  const key = await generateKeyPair('Ed25519')
+  const hex = Buffer.from(privateKeyToProtobuf(key)).toString('hex')
+  const abs = path.resolve(keyFile)
+  fs.mkdirSync(path.dirname(abs), { recursive: true })
+  fs.writeFileSync(
+    abs,
+    `# libp2p-whiteboard relay identity (Ed25519 private key, protobuf, hex)\n${hex}\n`,
+    { encoding: 'utf8', mode: 0o600 },
+  )
+  if (process.platform !== 'win32') {
+    fs.chmodSync(abs, 0o600)
+  }
+  console.log(`已生成新的 relay 身份密钥：${abs}`)
+  return key
+}
+
+const identity = KEY_FILE.length > 0 ? await loadIdentity(KEY_FILE) : undefined
+
 // ---------- 计量 ----------
 const meter = new RelayMeter(Number(process.env.WB_RELAY_METER_INTERVAL_MS ?? 1000))
 meter.start()
@@ -89,6 +143,7 @@ const node = await createLibp2p({
   // ⚠️ bootstrap({ list: [] }) 构造期即抛 "Bootstrap requires a list of peer addresses"，
   // 所以只有拿到非空地址列表时才启用它。
   peerDiscovery: bootstrapPeers.length > 0 ? [bootstrap({ list: bootstrapPeers })] : [],
+  ...(identity != null ? { privateKey: identity } : {}),
   ...(connectionProtector != null ? { connectionProtector } : {}),
   ...(peerAllowlistGater != null ? { connectionGater: peerAllowlistGater } : {}),
   services: {
@@ -132,10 +187,26 @@ relayNode.addEventListener('connection:close', (evt) => {
 await node.start()
 
 console.log('whiteboard relay started')
+console.log('peerId:', node.peerId.toString())
 console.log('multiaddrs:')
 for (const addr of node.getMultiaddrs()) {
   console.log('  ', addr.toString())
 }
+console.log(
+  `identity: ${
+    identity != null
+      ? `persistent(${KEY_FILE}) —— 身份固定，重启后 peerId 不变`
+      : 'random —— 未设 WB_RELAY_KEY_FILE，重启后 peerId 会变，已发出去的邀请链接会全部失效'
+  }`,
+)
+const wsAddr = node
+  .getMultiaddrs()
+  .filter((a) => a.toString().includes('/ws'))
+  .map((a) => a.toString())
+console.log(
+  'client relay multiaddr (粘到白板页面的 relay 输入框；把 0.0.0.0/内网 IP 换成对外可达地址):',
+)
+for (const a of wsAddr) console.log('  ', a)
 console.log(
   `auth: pnet=${connectionProtector != null ? `on(${pnetKeyPath})` : 'off'} allowlist=${
     peerAllowlistGater != null ? `on(${allowedPeers.size} peers)` : 'off'

@@ -9,7 +9,11 @@
  *   /wb/<roomId> → web/index.html（邀请链接的 SPA 回退）
  *   其余         → web/ 下同名文件（不存在 → 404）
  *
- * 用法：node tools/release/serve-release.mjs [--port 8788]
+ * 用法：node tools/release/serve-release.mjs [--port 8788] [--host 127.0.0.1]
+ *
+ * `--host` 默认仍是 127.0.0.1（只本机可达）；要对外暴露白板页面时
+ * 显式传 `--host 0.0.0.0`。⚠️ 页面本身没有鉴权，任何能连到该端口的人
+ * 都能打开并新建房间 —— 只在可信网络里这么开。
  */
 import http from 'node:http'
 import fs from 'node:fs/promises'
@@ -22,6 +26,8 @@ const repoRoot = path.resolve(here, '..', '..')
 const argv = process.argv.slice(2)
 const portIdx = argv.indexOf('--port')
 const port = portIdx >= 0 ? Number(argv[portIdx + 1]) : 8788
+const hostIdx = argv.indexOf('--host')
+const host = hostIdx >= 0 ? String(argv[hostIdx + 1] ?? '127.0.0.1') : '127.0.0.1'
 const outIdx = argv.indexOf('--out')
 const webRoot = path.resolve(repoRoot, outIdx >= 0 ? argv[outIdx + 1] : 'release', 'web')
 
@@ -78,9 +84,9 @@ const server = http.createServer(async (req, res) => {
   }
 })
 
-server.listen(port, '127.0.0.1', () => {
+server.listen(port, host, () => {
   const address = server.address()
   const actual = typeof address === 'object' && address ? address.port : port
-  console.log(`LISTENING http://127.0.0.1:${actual}/`)
+  console.log(`LISTENING http://${host}:${actual}/`)
   console.log(`webRoot=${webRoot}`)
 })

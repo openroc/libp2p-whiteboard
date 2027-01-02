@@ -233,6 +233,7 @@ the sidebar.
 |---|---|
 | **[docs/DESIGN.md](docs/DESIGN.md)** | Full technical design: feasibility corrections, dependency version matrix, Provider implementation, room discovery, security, performance, acceptance criteria, **all measured output** |
 | **[docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)** | Development guide: directory layout, build, full command list, milestones and measured numbers, regression records, known gaps and conventions |
+| **[docs/STRESS-TEST.md](docs/STRESS-TEST.md)** | Stress-test report: canvas element capacity, measured render/memory/sync ceilings, bottleneck analysis and improvement priorities |
 
 ## License
 

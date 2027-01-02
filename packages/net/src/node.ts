@@ -16,7 +16,7 @@
  * 浏览器端注意：@libp2p/tcp 与 circuitRelayServer 是 Node 专用，
  * 浏览器只能用 webSockets / webRTC / circuitRelayTransport。
  */
-import { createLibp2p, type Libp2p } from 'libp2p'
+import { createLibp2p, type Libp2p, type ServiceFactoryMap } from 'libp2p'
 import type { ServiceMap } from '@libp2p/interface'
 import { identify, type Identify } from '@libp2p/identify'
 import { gossipsub, type GossipSub } from '@libp2p/gossipsub'
@@ -85,6 +85,85 @@ export interface NodeOptions {
   listen?: string[]
   /** 发现模块开关 */
   discovery?: DiscoveryConfig
+  /**
+   * libp2p 连接管理器覆盖项（**压测脚手架专用**）。
+   *
+   * ⚠️ 默认**不传** → libp2p 用自己的默认入站限流
+   * （`INBOUND_CONNECTION_THRESHOLD = 5`，**按远端源 IP、每 1 秒窗口**计）。
+   * 同机多节点压测时所有连接的源 IP 相同（Windows 一律 `127.0.0.1`），
+   * 5/s 的入站桶会把绝大多数连接拒掉，表现为「后加入的节点全被隔离」。
+   * 详见 docs/DESIGN.md A.19.4 坑 1。
+   *
+   * 所以：**产品默认值一个字没改**，只有压测脚本显式抬高阈值。
+   */
+  connectionManager?: {
+    /** 每秒允许的入站连接数（按源 IP 计）；不传 = libp2p 默认 5 */
+    inboundConnectionThreshold?: number
+    /**
+     * 允许**同时**处于升级中的入站连接数（默认 10）。
+     *
+     * ⚠️ 同机多节点压测时，N 个节点会**同时**拨向同一个 hub，
+     *    默认的 10 会把第 11 个起的入站握手直接拒掉（`ConnectionDeniedError`），
+     *    表现为「连接反复被拒 → gossipsub 反复 removePeer → 订阅集被清空 → 房间不成立」。
+     *    与上面的入站速率桶是**两个**独立的闸门，两个都要抬。
+     */
+    maxIncomingPendingConnections?: number
+  }
+  /**
+   * GossipSub 选项覆盖项（**压测脚手架专用**）。
+   *
+   * ⚠️ 默认**不传** → gossipsub 用自己的默认 peer score 参数。
+   *
+   * 同机多节点压测时，所有节点共享**同一个源 IP**（Windows 一律 `127.0.0.1`），
+   * 于是 gossipsub 的 **P6 IP-colocation 因子**开始扣分：
+   * 同 IP 的对端数超过 `IPColocationFactorThreshold`（默认 10）后，
+   * 扣分 = `(同IP对端数 - 阈值)² × IPColocationFactorWeight(-5)`。
+   * 14 个同 IP 对端时扣分就已经是 -80 == `graylistThreshold`，
+   * 再多就**整包丢弃**该对端的 RPC（`received message from unacceptable peer`）——
+   * 订阅 SUBSCRIBE 也在 RPC 里，于是**订阅关系建立不起来**、房间成员数恒为 0~3。
+   *
+   * 所以：**产品默认值一个字没改**，只有压测脚本显式抬阈值。
+   */
+  gossipsub?: {
+    /**
+     * peer score 参数覆盖（同机压测用）。
+     * `IPColocationFactorThreshold` = 同 IP 对端数超过多少才开始扣分。
+     */
+    scoreParams?: {
+      IPColocationFactorThreshold?: number
+      IPColocationFactorWeight?: number
+    }
+  }
+  /**
+   * 是否注册 kad-dht（**压测脚手架专用开关**，默认 `true` = 保持既有行为）。
+   *
+   * ⚠️ 同机多节点压测时，kad-dht 是纯噪音：
+   *    它会在后台自己把节点两两连起来（`error pinging old contact ... Can not dial self`），
+   *    与压测脚本**手工建立的全网状连接**抢连接、抢拨号队列，
+   *    让「每对只拨一次」这条前提不再成立、也拖慢整轮压测。
+   *
+   * 所以：**产品默认值一个字没改**（不传 = 注册 kad-dht），
+   * 只有压测脚本显式传 `dht: false` 才关掉。
+   */
+  dht?: boolean
+  /**
+   * ping 协议选项（默认保持 @libp2p/ping 的规范值）。
+   *
+   * `@libp2p/ping` 的 `MAX_OUTBOUND_STREAMS = 1`（libp2p ping 规范：拨号方对每个
+   * 对端最多保留一条出站 ping 流）。当同一对端上出现**两条并发**出站 ping 流时，
+   * libp2p 会在 `connection.ts` 里抛
+   * `TooManyOutboundProtocolStreamsError("Too many outbound protocol streams ... 2/1")`
+   * 并 abort 掉那条流；而 `connection-monitor` 会把这个错误当成「ping 失败」，
+   * 在 `abortConnectionOnPingFailure`（默认 true）下直接 `conn.abort(err)`——
+   * **整条连接被掐掉**，不是只丢一个流。
+   *
+   * 同机多节点压测 / 大房间场景下，connection-monitor 的 10s 心跳 ping 与
+   * kad-dht 的 contact ping 很容易撞在一起，于是连接成片消失。
+   */
+  ping?: {
+    /** 允许同时存在的出站 ping 流数；不传 = @libp2p/ping 默认 1 */
+    maxOutboundStreams?: number
+  }
 }
 
 export async function createNode(options: NodeOptions): Promise<WhiteboardNode> {
@@ -100,15 +179,21 @@ export async function createNode(options: NodeOptions): Promise<WhiteboardNode> 
   if (options.role === 'node') {
     const services = {
       identify: identify(),
-      ping: ping(),
-      pubsub: gossipsub(),
-      dht: kadDHT({
-        protocol: '/ipfs/lan/kad/1.0.0',
-        peerInfoMapper: removePublicAddressesMapper,
-        clientMode: false,
-      }),
+      ping: ping(options.ping ?? {}),
+      pubsub: gossipsub(options.gossipsub?.scoreParams ? { scoreParams: options.gossipsub.scoreParams } : {}),
+      // ⚠️ `dht: false` 只在压测里用：关掉 kad-dht 后 services 里就没有 dht 这个键，
+      //    createLibp2p 只会注册**实际存在**的服务。类型上用断言补齐（NodeServiceMap）。
+      ...(options.dht === false
+        ? {}
+        : {
+            dht: kadDHT({
+              protocol: '/ipfs/lan/kad/1.0.0',
+              peerInfoMapper: removePublicAddressesMapper,
+              clientMode: false,
+            }),
+          }),
       dcutr: dcutr(),
-    }
+    } as unknown as ServiceFactoryMap<NodeServiceMap>
     const peerDiscovery = [
       ...(options.discovery?.mdns === false ? [] : [mdns()]),
       // ⚠️ bootstrap({ list: [] }) 会在构造期直接抛
@@ -135,13 +220,14 @@ export async function createNode(options: NodeOptions): Promise<WhiteboardNode> 
       streamMuxers: [yamux()],
       services,
       peerDiscovery,
+      ...(options.connectionManager ? { connectionManager: options.connectionManager } : {}),
     })
   }
 
   // 浏览器没有 mDNS / DHT 能力，靠 relay + 邀请链接 + pubsub-peer-discovery
   const services = {
     identify: identify(),
-    ping: ping(),
+    ping: ping(options.ping ?? {}),
     pubsub: gossipsub(),
   }
   const peerDiscovery = [

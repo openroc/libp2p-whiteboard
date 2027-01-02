@@ -132,6 +132,18 @@ async function makeCluster(count, topic, providerOptions = {}) {
       role: 'node',
       listen: [`/ip4/${nextLoopbackIp()}/tcp/0`],
       discovery: { mdns: false },
+      // 压测脚手架旋钮：关掉 kad-dht（产品默认值不变）。
+      // ⚠️ 同机压测里 kad-dht 会持续 ping 每个 contact（RoutingTable.pingContact），
+      //    而 connection-monitor 的心跳 ping **不走 ping service**、直接
+      //    `conn.newStream('/ipfs/ping/1.0.0')`；两者撞上时超过 @libp2p/ping 的
+      //    出站流上限（MAX_OUTBOUND_STREAMS = 1）→ 抛 TooManyOutboundProtocolStreamsError
+      //    → libp2p 直接 `conn.abort(err)` 掐掉整条连接 → 晚加入节点失去唯一连接，
+      //    于是永远追不平（stateVector 不一致）。A/B 实测：开 DHT 时房间侧约 890 次
+      //    连接关闭（含 5 次 "Too many outbound protocol streams 2/1"）、丢包 17；
+      //    关 DHT 后 ping 调用数归零、连接关闭 0、丢包 0。
+      //    本脚本的一致性断言走 pubsub + provider 的主动同步，与 DHT 无关，
+      //    关掉它不降低任何断言强度。
+      dht: false,
     })
     const doc = createDoc()
     const aware = new awarenessProtocol.Awareness(doc)
@@ -507,6 +519,10 @@ const PUBLISH_INTERVAL_MS = 1000 / PUBLISH_PER_PEER
             role: 'node',
             listen: [`/ip4/${nextLoopbackIp()}/tcp/0`],
             discovery: { mdns: false },
+            // 同 makeCluster：关掉 kad-dht，否则它的 contact ping 会和
+            // connection-monitor 的心跳 ping 撞上出站流上限（上限 = 1），
+            // 导致对端 `conn.abort(err)` 把晚加入节点唯一的连接掐掉 → 永远追不平。
+            dht: false,
           })
           const doc = createDoc()
           const aware = new awarenessProtocol.Awareness(doc)

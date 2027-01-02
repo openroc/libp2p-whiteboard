@@ -58,6 +58,10 @@
     "smoke:m15": "node tools/smoke/m15-delete-smoke.mjs",
     "smoke:m16": "node tools/smoke/m16-path-move-smoke.mjs",
     "smoke:m17": "node tools/smoke/m17-identity-smoke.mjs",
+    "smoke:m18": "node tools/smoke/m18-awareness-smoke.mjs",
+    "smoke:m19": "node tools/smoke/m19-50peer-smoke.mjs",
+    "smoke:m20-e2e": "npm run build && npm run build:app && node tools/browser/run-m20-features-e2e.mjs --headless",
+    "e2e:two-machine": "node tools/browser/run-two-machine-e2e.mjs",
     "smoke:webrtc": "npm run build && node tools/browser/build-browser-bundle.mjs && node tools/browser/run-webrtc-e2e.mjs --headless",
     "deploy:hub": "node tools/deploy/hub.mjs",
     "build:release": "node tools/release/build-release.mjs",
@@ -94,6 +98,7 @@
     "yjs": "13.6.33"
   },
   "devDependencies": {
+    "@multiformats/multiaddr": "13.0.3",
     "@types/node": "26.6.12",
     "esbuild": "^0.28.2",
     "fake-indexeddb": "^6.2.9",

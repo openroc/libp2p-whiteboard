@@ -506,6 +506,53 @@ export function writeElementDetailed(
 }
 
 /**
+ * 就地改写某个**文字元素**的文本。
+ *
+ * 为什么不能靠 `writeElement()` 改文字：
+ *   1. 那里是 `if (element.text)` 的**假值判断** —— 空字符串写不进去
+ *      （旧文字会留着，用户以为没删掉）；
+ *   2. `writeElement()` 把字符串归一化成**新的 Y.Text 对象**，
+ *      等于整段重写 —— 字符级协同就失效了（两人同时改同一段字会互相覆盖）。
+ *
+ * 这里**原地改 Y.Text 的内容**（delete + insert），保留同一个 Y.Text 实例：
+ * 对端收到的是字符级增量，合并语义与协作输入框一致。
+ *
+ * @param doc 文档
+ * @param elementId 目标元素 id
+ * @param text 新文本（空串 = 清空）
+ * @param origin 事务 origin（本地编辑传 LOCAL_ORIGIN，撤销栈才管得到）
+ * @returns 是否写入成功（元素不存在 / 已删除 / 不是文字元素 → false）
+ */
+export function writeElementText(
+  doc: Y.Doc,
+  elementId: string,
+  text: string,
+  origin?: unknown,
+): boolean {
+  const map = elementsMap(doc)
+  const ymap = map.get(elementId) as Y.Map<unknown> | undefined
+  if (!ymap) return false
+  const element = readElement(ymap)
+  if (!element || element.deleted) return false
+  if (element.type !== 'text') return false
+
+  const value = String(text ?? '')
+  doc.transact(() => {
+    let ytext = ymap!.get('text')
+    if (!(ytext instanceof Y.Text)) {
+      ytext = new Y.Text()
+      ymap!.set('text', ytext)
+    }
+    const t = ytext as Y.Text
+    t.delete(0, t.length)
+    if (value.length > 0) t.insert(0, value)
+    ymap!.set('version', element.version + 1)
+    ymap!.set('updatedAt', Date.now())
+  }, origin)
+  return true
+}
+
+/**
  * 路径点数的统计快照（增量维护，O(#路径元素)）。
  *
  * 「#路径元素」通常远小于「#元素总数」——普通白板里绝大多数元素是矩形/文本，

@@ -16,6 +16,7 @@
 export * from './browser-node.js'
 export * from './discovery.js'
 export * from './guard.js'
+export * from './awareness.js'
 export * from './provider.js'
 export * from './errors.js'
 // 固定身份（持久化 peerId）—— 页面层用它把私钥从 localStorage 取出来交给节点
@@ -53,6 +54,7 @@ export {
   MAX_ELEMENT_COUNT,
   MAX_PATH_POINTS,
   ANTI_ENTROPY_INTERVAL_MS,
+  AWARENESS_REFRESH_INTERVAL_MS,
   AWARENESS_TIMEOUT_MS,
   ORIGIN,
   deriveTopic,
@@ -101,6 +103,7 @@ export {
   stylesMap,
   metaMap,
   writeElement,
+  writeElementText,
   writeStyle,
   readStyle,
   styleOf,

@@ -78,3 +78,12 @@ jobs:
 
       - name: 烟测 · M16（笔画拖动 / 墨迹跟随）
         run: npm run smoke:m16
+
+      - name: 烟测 · M17（固定身份 / 断线自愈 / 顶栏状态）
+        run: npm run smoke:m17
+
+      - name: 烟测 · M18（awareness 成员双向一致）
+        run: npm run smoke:m18
+
+      - name: 端到端 · M20（空间索引 + 文字编辑 / 复制粘贴 / 导出 PNG / 图层顺序）
+        run: npm run smoke:m20-e2e

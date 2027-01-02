@@ -110,6 +110,13 @@ export {
   LOCAL_ORIGIN,
   type UndoController,
   type UndoOptions,
+  // 空间索引：doc 变化 → 索引变化 的接线（app 层挂上它，
+  // 渲染层就能按视口剔除，而不是每帧全表遍历）。
+  SpatialIndex,
+  attachElementIndex,
+  type ElementIndexHandle,
+  type SpatialItem,
+  type Rect,
 } from '@libp2p-whiteboard/core/browser'
 
 // net 的浏览器入口：节点、Provider、Awareness、multiaddr、房间材料
@@ -124,6 +131,7 @@ export {
   stylesMap,
   metaMap,
   writeElement,
+  writeElementText,
   writeStyle,
   readElement,
   readStyle,

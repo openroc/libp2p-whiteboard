@@ -213,6 +213,7 @@ node tools/browser/serve.mjs --port 8788
 |---|---|
 | **[docs/DESIGN.md](docs/DESIGN.md)** | 完整技术方案：可行性修正、依赖版本矩阵、Provider 实现、房间发现、安全、性能、验收指标、**全部实测输出** |
 | **[docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)** | 开发指南：目录结构、构建、完整命令清单、里程碑与实测数字、回归记录、已知缺口与口径提醒 |
+| **[docs/STRESS-TEST.md](docs/STRESS-TEST.md)** | 压力测试报告：画布元素容量、渲染/内存/同步各层实测天花板、瓶颈定位与改进优先级 |
 
 ## 开源许可
 

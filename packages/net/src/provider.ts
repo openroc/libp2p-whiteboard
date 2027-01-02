@@ -29,6 +29,7 @@ import {
   ORIGIN,
   MAX_UPDATE_BYTES,
   ANTI_ENTROPY_INTERVAL_MS,
+  AWARENESS_REFRESH_INTERVAL_MS,
   BulkAssembler,
   BULK_CHUNK_BYTES,
   BULK_THRESHOLD_BYTES,
@@ -58,6 +59,7 @@ import {
   type Origin,
 } from '@libp2p-whiteboard/core'
 import { RoomGuard, type GuardOptions, type GuardRejectReason } from './guard.js'
+import { applyAwarenessKeepAlive } from './awareness.js'
 import {
   emptyErrorCounts,
   type ErrorReporter,
@@ -111,6 +113,10 @@ export interface ProviderMetrics {
   peerSyncErrors: number
   /** 主动与对端交换全量 awareness 的次数 */
   awarenessExchanges: number
+  /** awareness 兜底刷新（provider 定时器）的执行轮数 */
+  awarenessRefreshRuns: number
+  /** awareness 兜底刷新里**失败**的对端数（对端数 - 成功数） */
+  awarenessRefreshErrors: number
   /** 因守卫拒绝的消息条数（按原因分类） */
   rejected: Record<GuardRejectReason, number>
   /** 走 bulk 分片通道发出的传输次数 */
@@ -190,6 +196,16 @@ export interface ProviderOptions extends GuardOptions {
   initialSyncBackoffMs?: number
   /** 是否在同步差量的同时交换全量 awareness（默认开） */
   awarenessExchange?: boolean
+  /**
+   * awareness 兜底刷新的间隔（毫秒），默认 10s；传 0 表示关闭。
+   *
+   * 每轮会做两件事（见 `refreshAwareness`）：
+   *   1. 把本地 awareness 重新 publish 一次（幂等续期），并把本地 clock 往前推一格；
+   *   2. 与房间内已知 peer 逐个做一次**全量** awareness 交换（点对点流，不依赖 gossipsub）。
+   */
+  awarenessRefreshIntervalMs?: number
+  /** 单次 awareness 全量交换的超时（毫秒），默认 min(syncTimeoutMs, 5s) */
+  awarenessExchangeTimeoutMs?: number
   /** 错误上报回调：Provider 每次出错都会调一次（默认不回调 = 保持静默） */
   onError?: ErrorReporter
   /** 元素数配额（默认 `MAX_ELEMENT_COUNT` = 20 万）；传 0 或负数 = 不限制 */
@@ -495,6 +511,8 @@ export class Libp2pYjsProvider {
     peerSyncs: 0,
     peerSyncErrors: 0,
     awarenessExchanges: 0,
+    awarenessRefreshRuns: 0,
+    awarenessRefreshErrors: 0,
     rejected: {
       'missing-key': 0,
       'missing-signature': 0,
@@ -586,6 +604,10 @@ export class Libp2pYjsProvider {
   private readonly initialSyncAttempts: number
   private readonly initialSyncBackoffMs: number
   private readonly awarenessExchange: boolean
+  /** awareness 兜底刷新的间隔（毫秒）；<= 0 = 关闭 */
+  private readonly awarenessRefreshIntervalMs: number
+  /** 单次 awareness 全量交换的超时（毫秒） */
+  private readonly awarenessExchangeTimeoutMs: number
   /** 错误上报回调（可选） */
   private readonly onError?: ErrorReporter
   /** 元素数配额（<= 0 表示不限制） */
@@ -611,6 +633,10 @@ export class Libp2pYjsProvider {
   /** 上一次已上报的「超限路径条数」（用于只报增量，避免重复刷屏） */
   private lastOversizedPaths = 0
   private antiEntropyTimer: ReturnType<typeof setInterval> | null = null
+  /** awareness 兜底刷新的定时器（stop 时要清掉） */
+  private awarenessRefreshTimer: ReturnType<typeof setInterval> | null = null
+  /** awareness 兜底刷新是否正在执行（避免轮次重叠） */
+  private awarenessRefreshInFlight = false
   private initialSyncTimer: ReturnType<typeof setTimeout> | null = null
   /** 已完成过一次主动同步的 peer，避免重复拨号 */
   private readonly syncedPeers = new Set<string>()
@@ -702,6 +728,10 @@ export class Libp2pYjsProvider {
     this.initialSyncAttempts = options.initialSyncAttempts ?? 6
     this.initialSyncBackoffMs = options.initialSyncBackoffMs ?? 400
     this.awarenessExchange = options.awarenessExchange ?? true
+    this.awarenessRefreshIntervalMs =
+      options.awarenessRefreshIntervalMs ?? AWARENESS_REFRESH_INTERVAL_MS
+    this.awarenessExchangeTimeoutMs =
+      options.awarenessExchangeTimeoutMs ?? Math.min(this.syncTimeoutMs, 5_000)
     this.onError = options.onError
     this.maxElementCount = options.maxElementCount ?? MAX_ELEMENT_COUNT
     this.maxPathPoints = options.maxPathPoints ?? MAX_PATH_POINTS
@@ -877,7 +907,7 @@ export class Libp2pYjsProvider {
         if (!this.acceptMessage(detail, 'awareness')) return
         if (detail.from && this.rejectedPeers.has(String(detail.from))) return
         if (detail.from) this.sweeper.touch(String(detail.from))
-        awarenessProtocol.applyAwarenessUpdate(
+        applyAwarenessKeepAlive(
           this.awareness,
           toBytes(detail.data),
           ORIGIN.GOSSIPSUB_AWARENESS,
@@ -986,7 +1016,7 @@ export class Libp2pYjsProvider {
               this.metrics.rejected['payload-too-large']++
               return
             }
-            awarenessProtocol.applyAwarenessUpdate(this.awareness, frame, ORIGIN.STREAM)
+            applyAwarenessKeepAlive(this.awareness, frame, ORIGIN.STREAM)
           }
         }
       } catch (err) {
@@ -1118,6 +1148,7 @@ export class Libp2pYjsProvider {
     }
 
     this.startAntiEntropy()
+    this.startAwarenessRefresh()
     this.startHeartbeat()
     this.startSweeper()
     this.scheduleInitialSync()
@@ -1129,6 +1160,10 @@ export class Libp2pYjsProvider {
     if (this.antiEntropyTimer !== null) {
       clearInterval(this.antiEntropyTimer)
       this.antiEntropyTimer = null
+    }
+    if (this.awarenessRefreshTimer !== null) {
+      clearInterval(this.awarenessRefreshTimer)
+      this.awarenessRefreshTimer = null
     }
     if (this.initialSyncTimer !== null) {
       clearTimeout(this.initialSyncTimer)
@@ -2347,40 +2382,200 @@ export class Libp2pYjsProvider {
    * 方向是双向的：我们先把自己的全量状态推过去，再读对方的全量状态。
    * 对端的 awareness 流 handler 在被拨通时就会主动推全量状态，
    * 因此这里只要读一帧即可。
+   *
+   * ⚠️ 流必须**显式关掉**：这条流是「一次性」的（读完一帧就没用了），
+   * 不关的话每次兜底刷新都会漏一条流（libp2p 虽有 idle timeout 兜底，
+   * 但那是 30s 级别的资源占用，不该依赖）。
    */
   async exchangeAwarenessWith(peerId: any, timeoutMs = this.syncTimeoutMs): Promise<boolean> {
     const stream = await this.node.dialProtocol(peerId, AWARE_PROTOCOL)
-    this.sendFullAwareness(stream)
+    try {
+      this.sendFullAwareness(stream)
 
-    const reader = new FrameReader()
-    const iterator = stream[Symbol.asyncIterator]() // 迭代器只建一次，否则会丢缓冲
-    const deadline = Date.now() + timeoutMs
-    let got = false
-    while (!got && Date.now() < deadline) {
-      let result: any
-      try {
-        const timer = new Promise<null>((resolve) =>
-          setTimeout(() => resolve(null), Math.max(0, deadline - Date.now())),
-        )
-        result = await Promise.race([iterator.next(), timer])
-      } catch {
-        break // 对端重置/关闭
+      const reader = new FrameReader()
+      const iterator = stream[Symbol.asyncIterator]() // 迭代器只建一次，否则会丢缓冲
+      const deadline = Date.now() + timeoutMs
+      let got = false
+      /**
+       * 还没结束的 `iterator.next()`。
+       *
+       * ⚠️ 超时那一轮会**放弃**这次 next()，但那个 promise 还挂着。
+       *    等流被关掉时它会 reject（reason 可能是 libp2p 的 close 事件对象），
+       *    而此时已经没人 await 它 → **未捕获 rejection**（Node 默认直接打死进程）。
+       *    所以必须留着它，循环结束后显式吞掉。
+       */
+      let pendingNext: Promise<any> | null = null
+      while (!got && Date.now() < deadline) {
+        let result: any
+        let timer: ReturnType<typeof setTimeout> | null = null
+        try {
+          // iterator.next() 没有新数据时会一直挂着，因此必须用 race 加超时保护
+          const timerPromise = new Promise<null>((resolve) => {
+            timer = setTimeout(() => resolve(null), Math.max(0, deadline - Date.now()))
+          })
+          this.unrefTimer(timer) // Node 下别让超时定时器吊住进程退出
+          const nextPromise = iterator.next()
+          pendingNext = nextPromise
+          result = await Promise.race([nextPromise, timerPromise])
+          // 本轮 next() 已经落地（成功或失败），不再是「悬空」的 promise
+          if (pendingNext === nextPromise) pendingNext = null
+        } catch {
+          break // 对端重置/关闭
+        } finally {
+          // 定时器必须清掉：否则每轮循环都会留一个 pending 的 setTimeout
+          if (timer !== null) clearTimeout(timer)
+        }
+        if (result === null || result.done) break
+        reader.push(toBytes(result.value))
+        for (const frame of reader.frames()) {
+          if (frame.length === 0) continue
+          applyAwarenessKeepAlive(this.awareness, frame, ORIGIN.STREAM)
+          got = true
+        }
       }
-      if (result === null || result.done) break
-      reader.push(toBytes(result.value))
-      for (const frame of reader.frames()) {
-        if (frame.length === 0) continue
-        awarenessProtocol.applyAwarenessUpdate(this.awareness, frame, ORIGIN.STREAM)
-        got = true
+      if (pendingNext !== null) {
+        // 悬空的 next()：流关闭时它会 reject，必须显式吞掉，否则进程被未捕获 rejection 带走
+        pendingNext.catch(() => {})
       }
+      return got
+    } finally {
+      await this.closeStreamQuietly(stream)
     }
-    return got
+  }
+
+  /**
+   * 安静地关掉一条流。
+   *
+   * ⚠️ **必须 await**，否则会打死进程：
+   *   libp2p 的 `close()` 内部用 `pEvent(this, 'idle'|'drain', { rejectionEvents: ['close'] })`
+   *   —— 流在关闭过程中被对端重置/断开时，这个 promise 会**以 close 事件对象为 reason reject**。
+   *   不 await 的话，rejection 就成了「未捕获的 promise rejection」，
+   *   Node 默认行为是 `ERR_UNHANDLED_REJECTION` **直接终止进程**。
+   *   （M5f 回归实测：awareness 兜底刷新关流时把整个烟测进程带走了。）
+   *
+   * 同时加超时兜底：对端异常时 close() 可能一直挂着，不能把调用方拖住。
+   *
+   * @param stream 要关闭的流
+   * @param timeoutMs 最长等待时间（毫秒），默认 2s
+   */
+  private async closeStreamQuietly(stream: AnyStream, timeoutMs = 2_000): Promise<void> {
+    try {
+      const closing = stream?.close?.()
+      if (!closing || typeof closing.then !== 'function') return
+      // close() 的 rejection 已被这里接住：吞掉「对端已走」这类预期错误
+      const settled = closing.catch(() => {})
+      let timer: ReturnType<typeof setTimeout> | null = null
+      try {
+        const timeout = new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, timeoutMs)
+        })
+        this.unrefTimer(timer)
+        await Promise.race([settled, timeout])
+      } finally {
+        if (timer !== null) clearTimeout(timer)
+      }
+    } catch {
+      // 忽略：关闭失败不影响结果
+    }
   }
 
   /** 让定时器不吊住 Node 进程退出 */
   private unrefTimer(timer: unknown): void {
     const t = timer as { unref?: () => void }
     t?.unref?.()
+  }
+
+  // ------------------------------------------------------------------
+  // awareness 兜底刷新（成员可见性的第二条腿）
+  //
+  // 为什么需要：gossipsub 的 awareness topic 是 **best-effort** 的，消息不重放。
+  // 发出时对方还没订阅 / 消息被守卫限流丢掉 → 对方就再也学不到本地的状态，
+  // 于是出现「CRDT 数据双向收敛（元素数一致）但成员数单向可见」的不对称。
+  // 这条兜底通路**不依赖 gossipsub**：走点对点 awareness 流。
+  // ------------------------------------------------------------------
+
+  /** 启动 awareness 兜底刷新定时器（start() 调用；stop() 里清掉） */
+  private startAwarenessRefresh(): void {
+    if (this.awarenessRefreshIntervalMs <= 0) return
+    this.awarenessRefreshTimer = setInterval(() => {
+      void this.refreshAwareness().catch(() => {
+        // 兜底刷新失败不能冒泡成未捕获异常（provider 已停止 / 节点已关闭）
+      })
+    }, this.awarenessRefreshIntervalMs)
+    this.unrefTimer(this.awarenessRefreshTimer)
+  }
+
+  /**
+   * 执行一轮 awareness 兜底刷新（provider 定时器每 10s 调一次；也可由 app 层手动调）。
+   *
+   * 两件事：
+   *   1. **本地续期**：把本地 awareness 的 clock 往前推一格并重新 publish 到
+   *      awareTopic。y-protocols 自己每 15s 续一次，但浏览器后台标签页的定时器
+   *      会被降频（最快 1 分钟一次），一旦超过 30s 的 TTL，
+   *      对端就会把本地成员当成掉线删掉 —— 这里用 10s 把它兜住。
+   *   2. **全量交换**：与房间内已知 peer 逐个做一次全量 awareness 交换
+   *      （点对点流）。这是**不依赖 gossipsub** 的兜底通道：
+   *      即使 gossipsub 那条通道的消息全丢了，双方仍能互见。
+   *
+   * @returns 本轮**成功**读到对端全量状态的对端数（0 = 没有对端或全部失败）
+   */
+  async refreshAwareness(): Promise<number> {
+    if (!this.running) return 0
+    // 上一轮还没跑完就跳过：避免慢对端把轮次叠成雪崩
+    if (this.awarenessRefreshInFlight) return 0
+    this.awarenessRefreshInFlight = true
+    try {
+      this.metrics.awarenessRefreshRuns++
+      const peers = this.roomPeers()
+      // 房间里没人时不做续期：publish 会因为「没有订阅者」而失败，
+      // 白白在错误日志里刷屏（单人房间最常见）。
+      if (peers.length > 0) this.renewLocalAwareness()
+
+      let exchanged = 0
+      const results = await Promise.all(
+        peers.map(async (peer) => {
+          try {
+            return await this.exchangeAwarenessWith(peer, this.awarenessExchangeTimeoutMs)
+          } catch (err) {
+            this.report('awareness', 'exchange-failed', 'awareness 全量交换失败', {
+              peer: String(peer),
+              detail: err,
+            })
+            return false
+          }
+        }),
+      )
+      for (const ok of results) {
+        if (ok) {
+          this.metrics.awarenessExchanges++
+          exchanged++
+        }
+      }
+      this.metrics.awarenessRefreshErrors += peers.length - exchanged
+      return exchanged
+    } finally {
+      this.awarenessRefreshInFlight = false
+    }
+  }
+
+  /**
+   * 本地 awareness 续期：把本地 clock 往前推一格（内容不变）。
+   *
+   * 走 y-protocols 自己的 `setLocalState` 通道：它会 emit 'update'，
+   * 于是 provider 既有的 awareness 广播逻辑会把本地状态重新 publish 到
+   * awareTopic —— **不需要**在这里重复实现一遍 publish。
+   *
+   * ⚠️ 状态**内容**不变，所以 y-protocols 不会 emit 'change'，
+   * 应用层的成员栏不会因此重渲染。
+   */
+  private renewLocalAwareness(): void {
+    const state = this.awareness.getLocalState?.()
+    if (state === null || state === undefined) return
+    try {
+      this.awareness.setLocalState(state)
+    } catch {
+      // 忽略：awareness 已被销毁（app 层离开房间）时不该影响主流程
+    }
   }
 
   /**
@@ -2559,6 +2754,12 @@ export class Libp2pYjsProvider {
     let ourDiffBytes = 0
     let firstFrameSeen = false
     const deadline = Date.now() + timeoutMs
+    /**
+     * 还没结束的 `iterator.next()`（详见 exchangeAwarenessWith 里的同名变量）：
+     * 超时那一轮会放弃这次 next()，但 promise 还挂着；等流被关掉时它会 reject，
+     * 届时已无人 await → **未捕获 rejection**（Node 默认直接终止进程）。
+     */
+    let pendingNext: Promise<any> | null = null
 
     while (!(gotTheirStep2 && sentOurStep2) && Date.now() < deadline) {
       let chunk: Uint8Array
@@ -2568,7 +2769,10 @@ export class Libp2pYjsProvider {
         const timer = new Promise<null>((resolve) =>
           setTimeout(() => resolve(null), Math.max(0, deadline - Date.now())),
         )
-        const result: any = await Promise.race([iterator.next(), timer])
+        const nextPromise = iterator.next()
+        pendingNext = nextPromise
+        const result: any = await Promise.race([nextPromise, timer])
+        if (pendingNext === nextPromise) pendingNext = null
         if (result === null) break
         if (result.done) break
         chunk = result.value
@@ -2612,6 +2816,10 @@ export class Libp2pYjsProvider {
         }
         if (type === SYNC_MESSAGE.STEP2) gotTheirStep2 = true // 已收到对方的差量
       }
+    }
+    if (pendingNext !== null) {
+      // 悬空的 next()：流关闭时它会 reject，必须显式吞掉，否则进程被未捕获 rejection 带走
+      pendingNext.catch(() => {})
     }
     const result = { gotTheirStep2, sentOurStep2, theirStateVector, ourDiffBytes }
     // M10：判断断线期间的本地编辑是否已经送出去了

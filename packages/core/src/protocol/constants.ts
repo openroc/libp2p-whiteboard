@@ -38,6 +38,20 @@ export const MAX_PATH_POINTS = 20_000
 /** anti-entropy 兜底间隔（毫秒），见 DESIGN.md §3 同步模型 */
 export const ANTI_ENTROPY_INTERVAL_MS = 30_000
 
+/**
+ * awareness 兜底刷新间隔（毫秒）。
+ *
+ * awareness 是**瞬态**数据，走 best-effort 的 gossipsub 通道（消息不重放），
+ * 一旦那条通道上的消息被守卫限流丢掉 / 发出时对方还没订阅，
+ * 纯靠 gossipsub 是补不回来的。因此 provider 另有一条**不依赖 gossipsub**
+ * 的兜底通路：每 10s 与房间内已知 peer 做一次全量 awareness 交换
+ * （点对点 awareness 流），并把本地状态重新 publish 一次（幂等续期）。
+ *
+ * 取 10s 的理由：y-protocols 的 awareness TTL 是 30s（AWARENESS_TIMEOUT_MS），
+ * 10s 留了 3 倍余量；再快只会白白增加流与 publish 的开销。
+ */
+export const AWARENESS_REFRESH_INTERVAL_MS = 10_000
+
 /** Awareness 状态 TTL（毫秒）：超时后本地清空该用户状态 */
 export const AWARENESS_TIMEOUT_MS = 30_000
 

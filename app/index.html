@@ -158,6 +158,21 @@
         transition: opacity .18s; pointer-events: none;
       }
       #toast.show { opacity: 1; }
+      /* ── ⑥：文字就地编辑的浮层 ─────────────────────────────────────
+         盖在画布上的一层 textarea：位置跟着元素的屏幕坐标走，
+         字号按「世界字号 × 缩放」算，跟画出来的字对得上。 */
+      #textEditor {
+        position: absolute; display: none; z-index: 6;
+        background: rgba(16,19,23,.94); color: var(--fg);
+        border: 1px solid var(--accent); border-radius: 4px;
+        padding: 2px 4px; resize: none; overflow: hidden;
+        min-width: 60px; min-height: 18px;
+        box-shadow: 0 4px 14px rgba(0,0,0,.45);
+      }
+      /* ⑥：图层顺序按钮（作用在当前选中的元素上） */
+      #layerBox .row { margin-bottom: 4px; }
+      #layerBox .row button { flex: 1 1 0; }
+      #layerHint { color: var(--dim); font-size: 11px; margin: 2px 0 6px; }
     </style>
   </head>
   <body>
@@ -179,6 +194,9 @@
       <button id="btnUndo" disabled>撤销</button>
       <button id="btnRedo" disabled>重做</button>
       <button id="btnDelete" disabled title="删除选中的元素（也可按 Delete / Backspace）">删除</button>
+      <button id="btnCopyEls" title="复制选中的元素（Ctrl+C）">复制元素</button>
+      <button id="btnPaste" title="粘贴元素（Ctrl+V）">粘贴</button>
+      <button id="btnExportPng" title="把当前可见视口导出为 PNG">导出 PNG</button>
       <button id="btnFit">复位视图</button>
     </div>
 
@@ -200,6 +218,17 @@
         <h3>文字内容</h3>
         <div class="row">
           <textarea id="textInput" rows="2" placeholder="要写的字（可多行）。用「文字」工具在画布上点一下放置。"></textarea>
+        </div>
+
+        <h3>图层</h3>
+        <div id="layerBox">
+          <div class="row">
+            <button id="btnFront" title="把选中的元素提到最上层">置顶</button>
+            <button id="btnForward" title="选中的元素上移一层">上移</button>
+            <button id="btnBackward" title="选中的元素下移一层">下移</button>
+            <button id="btnBack" title="把选中的元素压到最底层">置底</button>
+          </div>
+          <div id="layerHint">作用在当前选中的元素上（双击文字可就地改字）。</div>
         </div>
 
         <h3>房间</h3>
@@ -232,7 +261,8 @@
 
       <div id="stageWrap">
         <canvas id="stage"></canvas>
-        <div id="hint">滚轮缩放 · 空格/中键拖动平移 · 选择工具下拖动图形可移动 · Delete 删除选中</div>
+        <textarea id="textEditor" spellcheck="false"></textarea>
+        <div id="hint">滚轮缩放 · 空格/中键拖动平移 · 选择工具下拖动图形可移动 · Delete 删除选中 · 双击文字可就地编辑</div>
         <div id="toast"></div>
       </div>
     </div>
@@ -247,7 +277,7 @@
       const WB = await import(new URL('wb-app.js', new URL(wbBase, location.origin)).href)
 
       const {
-        createDoc, stylesMap, writeElement, writeStyle, readElement, elementsMap,
+        createDoc, stylesMap, writeElement, writeElementText, writeStyle, readElement, elementsMap, styleOf,
         createUndoController, LOCAL_ORIGIN,
         createBrowserNode, Libp2pYjsProvider, Awareness, multiaddr,
         parseInviteLink, buildInviteLink, deriveRoomMaterial, generateRoomKey,
@@ -257,7 +287,8 @@
         createCamera, panCamera, zoomCameraAt, screenToWorld, worldToScreen,
         applyCameraTransform,
         buildScene, countLive, createEditorState, pointerDown, pointerMove, pointerUp, resizeHandles,
-        WhiteboardRenderer, measureTextBox,
+        WhiteboardRenderer, measureTextBox, hitTest, textFontSize,
+        SpatialIndex, attachElementIndex,
       } = WB
 
       const $ = (id) => document.getElementById(id)
@@ -274,6 +305,15 @@
       let node = null
       let undo = null
       let persistence = null
+      // ── 空间索引（渲染加速）────────────────────────────────────────
+      //
+      // ⚠️ 之前 buildScene(doc, null, ...) —— 没有索引 → 每帧**全表遍历**
+      //    所有元素再做包围盒剔除（1 万元素实测帧时间线性劣化）。
+      //    挂上索引后：元素数是 O(1)（index.size），视口剔除走 R-Tree。
+      //    索引由 doc 的观察者增量维护（core 的 attachElementIndex），
+      //    墓碑元素不进索引 → index.size 就是「活元素数」。
+      let index = null
+      let indexHandle = null
       const editor = createEditorState()
       let tool = 'select'
       let color = '#4c8dff'
@@ -389,7 +429,8 @@
       // ── 场景与绘制 ─────────────────────────────────────────────────
       function scene() {
         if (!doc) return null
-        return buildScene(doc, null, camera, cssW, cssH)
+        // 有索引走 R-Tree 视口剔除；没索引（还没进房间）退化为全量遍历
+        return buildScene(doc, index, camera, cssW, cssH)
       }
 
       // 选中状态 → 「删除」按钮的可用态与计数
@@ -505,6 +546,11 @@
         awareness = null
         try { await persistence?.destroy() } catch { /* 忽略 */ }
         persistence = null
+        // 空间索引：解除 doc 观察者（换房间时旧 doc 的监听不能留着）
+        try { indexHandle?.dispose() } catch { /* 忽略 */ }
+        indexHandle = null
+        try { index?.clear() } catch { /* 忽略 */ }
+        index = null
         selfPeerAddrs = []
         relayTargets = []
         relayPeerIds.clear()
@@ -744,6 +790,25 @@
         })
       }
 
+      /**
+       * 自己的「经 relay 的中转地址」，写进邀请链接的 p= 参数。
+       *
+       * ⚠️ libp2p 的 circuit 拨号要求地址里**同时**有 relay 的 peerId
+       *    与目标 peerId：
+       *      <relay>/p2p/<relayPeerId>/p2p-circuit/p2p/<targetPeerId>
+       *    只写 `<relay>/p2p-circuit/p2p/<target>` 会直接报
+       *    「address did not have both relay and destination PeerIDs」，
+       *    对端根本拨不到我们（实测：两个浏览器各连 relay、彼此不可见）。
+       *    而用户填的 relay 地址常常**不带** /p2p/<id>（只写 ip4/tcp/ws），
+       *    这时用**实测**到的 relay peerId 补上（relayPeerIds）。
+       */
+      function circuitAddrFor(addr, targetPeerId) {
+        const relayId = relayIdFor(addr)
+        if (!relayId) return '' // 还不知道 relay 的 peerId → 先不给地址
+        const base = relayPeerIdOf(addr) ? addr : `${addr}/p2p/${relayId}`
+        return `${base}/p2p-circuit/p2p/${targetPeerId}`
+      }
+
       /** 重新在 relay 上做电路预留，并刷新邀请框里的 p= */
       async function refreshSelfPeerAddrs() {
         if (!node) return
@@ -751,9 +816,13 @@
         for (const addr of relayTargets) {
           try {
             await node.components.transportManager.listen([multiaddr(`${addr}/p2p-circuit`)])
-            addrs.push(`${addr}/p2p-circuit/p2p/${node.peerId.toString()}`)
           } catch {
             // 已经在监听 / 预留失败 → 保留旧地址，别把邀请框清空
+          }
+          const circuit = circuitAddrFor(addr, node.peerId.toString())
+          if (circuit) {
+            addrs.push(circuit)
+          } else {
             const old = selfPeerAddrs.find((s) => s.startsWith(addr + '/p2p-circuit'))
             if (old) addrs.push(old)
           }
@@ -817,6 +886,11 @@
         $('roomId').textContent = roomId
 
         doc = createDoc()
+        // 空间索引：把 doc 的元素表接到 R-Tree 上（增量维护）。
+        // 放在 IndexedDB 恢复**之前**挂也没问题 —— 恢复是往 doc 里写元素，
+        // 观察者会立刻把它们补进索引。
+        index = new SpatialIndex()
+        indexHandle = attachElementIndex(doc, index)
         // 换房间 → 聊天流换一份（新 doc 的 'chat' 数组）
         chatArray = null
         chatOf()
@@ -881,11 +955,16 @@
         for (const addr of connected) {
           try {
             await node.components.transportManager.listen([multiaddr(`${addr}/p2p-circuit`)])
-            const circuit = `${addr}/p2p-circuit/p2p/${node.peerId.toString()}`
-            selfPeerAddrs.push(circuit)
-            log(`已在 relay 建立预留：${circuit}`)
           } catch (e) {
             log(`预留失败 ${addr}：${String(e?.message ?? e)}`)
+            continue
+          }
+          // ⚠️ 中转地址必须带 **relay 的 peerId**：<relay>/p2p/<relayId>/p2p-circuit/p2p/<自己>
+          //    否则对端拨不动（libp2p: address did not have both relay and destination PeerIDs）。
+          const circuit = circuitAddrFor(addr, node.peerId.toString())
+          if (circuit) {
+            selfPeerAddrs.push(circuit)
+            log(`已在 relay 建立预留：${circuit}`)
           }
         }
 
@@ -1141,8 +1220,14 @@
       let panLast = null
       let spaceDown = false
 
+      // 光标广播节流（毫秒）
+      const CURSOR_BROADCAST_MS = 100
+      let lastCursorBroadcast = 0
+
       canvas.addEventListener('pointerdown', (ev) => {
         ev.preventDefault()
+        // 正在就地编辑文字 → 先提交（点画布别的地方 = 结束编辑）
+        if (textEdit) commitTextEdit()
         canvas.setPointerCapture?.(ev.pointerId)
         const w = toWorld(ev)
         if (ev.button === 1 || spaceDown || (ev.button === 0 && tool === 'select' && ev.altKey)) {
@@ -1193,9 +1278,19 @@
           draw()
           return
         }
+        // 光标广播：**节流到 ~10Hz**
+        //
+        // ⚠️ pointermove 一秒能来上百次，每次都 setLocalStateField 就等于
+        //    每秒上百条 awareness 广播 —— 直接把 guard 的令牌桶打爆
+        //    （实测双机互看时对端 rate-limited 计数飙到 850 次）。
+        //    节流后广播频率与真实鼠标移动无关，只跟人眼能感知的频率有关。
         if (awareness) {
-          const w = toWorld(ev)
-          awareness.setLocalStateField('cursor', { x: w.x, y: w.y })
+          const now = performance.now()
+          if (now - lastCursorBroadcast >= CURSOR_BROADCAST_MS) {
+            lastCursorBroadcast = now
+            const w = toWorld(ev)
+            awareness.setLocalStateField('cursor', { x: w.x, y: w.y })
+          }
         }
         if (dragging) {
           pointerMove(editor, scene(), toWorld(ev))
@@ -1294,6 +1389,24 @@
           draw()
           return
         }
+        // 复制 / 粘贴选中的元素（Ctrl+C / Ctrl+V）
+        //
+        // ⚠️ 焦点在输入框（聊天、邀请链接、文字内容、就地编辑框）时**不劫持**：
+        //    那里 Ctrl+C/V 是浏览器/系统的文本复制粘贴语义。
+        if ((ev.ctrlKey || ev.metaKey) && !ev.altKey) {
+          const key = ev.key.toLowerCase()
+          if (key === 'c') {
+            if (isTextInputFocused(ev.target)) return
+            if (copySelection()) ev.preventDefault()
+            return
+          }
+          if (key === 'v') {
+            if (isTextInputFocused(ev.target)) return
+            ev.preventDefault()
+            pasteClipboard().catch((e) => log('粘贴失败：' + String(e?.message ?? e)))
+            return
+          }
+        }
         // 删除选中的元素（Delete 键；Backspace 一并支持）
         //
         // ⚠️ 不带 Ctrl/Meta/Alt：Ctrl+Delete 之类留给浏览器/系统，
@@ -1309,6 +1422,20 @@
       })
 
       // ── 元素写入 ────────────────────────────────────────────────────
+      //
+      // z（图层序）必须**严格递增**。
+      // ⚠️ 原来 z 直接取 `(Date.now() % 100000) / 100000`：同一毫秒里创建
+      //    的几个元素会拿到**完全相同**的 z → 排序键 (z,id) 退化成按 id 排 →
+      //    「上移一层」算不出有效的中间值 → 看起来没反应。
+      // 这里在时间戳之上叠一个本地单调计数，保证本机新建元素的 z 严格递增。
+      let lastLocalZ = 0
+      function nextLocalZ() {
+        const t = (Date.now() % 100000) / 100000
+        const z = t > lastLocalZ ? t : lastLocalZ + 1e-6
+        lastLocalZ = z
+        return z
+      }
+
       function addElement(partial) {
         const now = Date.now()
         const sid = ensureStyle(doc)
@@ -1317,7 +1444,7 @@
           type: partial.type,
           x: partial.x, y: partial.y, w: partial.w, h: partial.h,
           rotation: 0,
-          z: (Date.now() % 100000) / 100000,
+          z: nextLocalZ(),
           styleId: sid,
           version: 1,
           createdAt: now,
@@ -1332,6 +1459,7 @@
           return false
         }
         undo?.stopCapturing()
+        updateHeaderCount()
         return true
       }
 
@@ -1358,11 +1486,448 @@
         editor.selection = []
         editor.preview.clear()
         undo?.stopCapturing()
+        updateHeaderCount()
         draw()
         log(`删除 ${deleted.length} 个元素：${deleted.join(', ')}`)
         toast(`已删除 ${deleted.length} 个元素（Ctrl+Z 可撤销）`)
         return true
       }
+
+      // ── ⑥：产品功能面（复制粘贴 / 图层顺序 / 导出 PNG / 文字就地编辑）──
+      //
+      // 这一段统一遵守三条口径：
+      //   1. **一次交互 = 一个事务 = 一步撤销**（全部用 LOCAL_ORIGIN）；
+      //   2. **不改协议**：图层顺序复用已有的 `Element.z`（分数索引），
+      //      文字编辑复用已有的 Y.Text，复制粘贴复用已有的 writeElement；
+      //   3. **写文档前先读**：所有 z/几何改动都基于当前文档里的真值，
+      //      不依赖本地缓存（否则两端会打架）。
+
+      /** 读一个元素的**完整**内容（含 text / points）。
+       *  ⚠️ core 的 `readElement()` **不返回** text / points（那是渲染层
+       *     自己去 ymap 上取的），复制粘贴与就地编辑需要它们，所以这里补一层。 */
+      function readFullElement(id) {
+        if (!doc) return null
+        const ymap = elementsMap(doc).get(id)
+        if (!ymap) return null
+        const el = readElement(ymap)
+        if (!el || el.deleted) return null
+        const rawText = ymap.get('text')
+        const rawPoints = ymap.get('points')
+        const out = { ...el }
+        // Y.Text 有 insert/length；Y.Array 有 toArray；
+        // 普通字符串/数组都不满足这两个特征，所以不会误判。
+        if (rawText && typeof rawText.insert === 'function' && typeof rawText.length === 'number') {
+          out.text = rawText.toString()
+        }
+        if (rawPoints && typeof rawPoints.toArray === 'function') {
+          out.points = rawPoints.toArray()
+        }
+        return out
+      }
+
+      /** 文档里全部**活元素**，按 (z, id) 升序 —— 图层顺序的完整逻辑序。
+       *  ⚠️ 不能用 `scene().elements`：那是**视口剔除后**的集合，
+       *     画布外的元素不在里面，拿它排图层会错。 */
+      function liveElementsOrdered() {
+        if (!doc) return []
+        const out = []
+        for (const [, ymap] of elementsMap(doc).entries()) {
+          const el = readElement(ymap)
+          if (!el || el.deleted) continue
+          out.push(el)
+        }
+        out.sort((a, b) => (a.z - b.z) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+        return out
+      }
+
+      /** z 的安全间隙：至少 1e-6，且随量级放大（避免浮点精度不够用） */
+      function zGap(base) {
+        return Math.max(1e-6, Math.abs(base) * 1e-6 + 1e-6)
+      }
+
+      // ── ⑥-b：复制 / 粘贴 ───────────────────────────────────────────
+      //
+      // 剪贴板**以页面内快照为主**（同页复制粘贴零延迟、零权限），
+      // 同时顺手把 JSON 写进系统剪贴板（best effort），
+      // 这样跨标签页 / 跨窗口也能粘（读系统剪贴板可能因权限被拒 → 忽略即可）。
+      const CLIP_TAG = 'wb-clip-v1'
+      let elementClipboard = null
+
+      function copySelection() {
+        if (!doc) { toast('还没进房间'); return false }
+        const els = []
+        for (const id of editor.selection) {
+          const el = readFullElement(id)
+          if (el) els.push(el)
+        }
+        if (!els.length) {
+          toast('先用「选择」工具点中要复制的元素')
+          return false
+        }
+        elementClipboard = { els }
+        const payload = JSON.stringify({ tag: CLIP_TAG, els: els.map((el) => ({
+          type: el.type, x: el.x, y: el.y, w: el.w, h: el.h,
+          rotation: el.rotation ?? 0, z: el.z, styleId: el.styleId,
+          ...(el.text !== undefined ? { text: el.text } : {}),
+          ...(el.points !== undefined ? { points: el.points } : {}),
+        })) })
+        // best effort：剪贴板权限被拒也不影响页面内粘贴
+        try { navigator.clipboard?.writeText(payload).catch(() => {}) } catch { /* 忽略 */ }
+        toast(`已复制 ${els.length} 个元素`)
+        log(`复制 ${els.length} 个元素`)
+        return true
+      }
+
+      async function pasteClipboard() {
+        if (!doc) { toast('还没进房间'); return false }
+        let els = elementClipboard?.els ?? null
+        if (!els) {
+          // 页面内没有 → 试系统剪贴板（跨标签页粘贴）
+          try {
+            const raw = await navigator.clipboard.readText()
+            const parsed = JSON.parse(raw)
+            if (parsed && parsed.tag === CLIP_TAG && Array.isArray(parsed.els)) els = parsed.els
+          } catch { /* 权限被拒 / 不是我们的数据 → 忽略 */ }
+        }
+        if (!els || !els.length) {
+          toast('剪贴板里没有可粘贴的元素')
+          return false
+        }
+        const now = Date.now()
+        const order = liveElementsOrdered()
+        const topZ = order.length ? order[order.length - 1].z : 0
+        const gap = zGap(topZ)
+        const created = []
+        // 一个事务 = 一步撤销
+        doc.transact(() => {
+          for (let i = 0; i < els.length; i++) {
+            const src = els[i]
+            if (!src || typeof src.type !== 'string') continue
+            // 样式可能来自别的房间 → 本地没有就退回当前样式
+            const sid = src.styleId && styleOf(doc, src.styleId) ? src.styleId : ensureStyle(doc)
+            const id = 'e' + now.toString(36) + (seq++).toString(36)
+            const el = {
+              id,
+              type: src.type,
+              x: Number(src.x) + 24, y: Number(src.y) + 24,
+              w: Number(src.w) || 1, h: Number(src.h) || 1,
+              rotation: Number(src.rotation) || 0,
+              // 粘贴到最上层，彼此保持原相对顺序
+              z: topZ + (i + 1) * gap,
+              styleId: sid,
+              version: 1,
+              createdAt: now,
+              updatedAt: now,
+              ...(typeof src.text === 'string' ? { text: src.text } : {}),
+              ...(Array.isArray(src.points) ? { points: src.points } : {}),
+            }
+            if (writeElement(doc, el, LOCAL_ORIGIN)) created.push(id)
+          }
+        }, LOCAL_ORIGIN)
+        if (!created.length) {
+          toast('粘贴失败：元素被拒绝（非法或超配额）')
+          return false
+        }
+        editor.selection = created
+        editor.preview.clear()
+        undo?.stopCapturing()
+        updateHeaderCount()
+        draw()
+        toast(`已粘贴 ${created.length} 个元素（Ctrl+Z 可撤销）`)
+        log(`粘贴 ${created.length} 个元素`)
+        return true
+      }
+
+      // ── ⑥-d：图层顺序（复用 Element.z 分数索引）────────────────────
+      //
+      // 口径（自底向上 = 数组下标从小到大）：
+      //   - 「上移一层」= 选中块挪到**紧邻的上一个元素**之上（往顶层挪一格）；
+      //   - 「下移一层」= 挪到紧邻的下一个元素之下（往底层挪一格）；
+      //   - 「置顶/置底」= 选中块整体放到最上/最下；
+      //   - 选中块内部相对顺序保持不变；
+      //   - 一次交互 = 一个事务 = 一步撤销。
+      //
+      // ⚠️ **不能靠「相邻 z 的中值」直接插值**：
+      //    两台机器在同一毫秒创建元素、或同 z 的元素扎堆时，
+      //    (upper.z + above.z)/2 会恰好等于相邻值 → 排序不变 → 「上移」没反应。
+      //    正确做法：先算出**目标顺序**，再只给「顺序真的变了的那一段」重编号 z
+      //    （严格递增），并保证这一段仍夹在前后邻居之间：
+      //    - 撞值导致区间退化时，**扩大窗口**再试（必要时整表重编号）；
+      //    - 只重写窗口内的元素，不做全表重排。
+      //
+      // ⚠️ 全局 z 受协议限制（|z| ≤ 1e7），重编号后越界就拒绝并提示。
+      const Z_MIN_STEP = 1e-9
+
+      /** 给一组元素（**目标顺序**）分配严格递增的 z，夹在 prevZ / nextZ 之间。
+       *  @returns {Map<string, number>|null} null = 区间退化（撞值/精度不够），需要扩大窗口 */
+      function planZ(els, prevZ, nextZ) {
+        const n = els.length
+        let base, step
+        if (prevZ !== null && nextZ !== null) {
+          const room = nextZ - prevZ
+          if (!(room > 0)) return null
+          step = room / (n + 1)
+          if (!(step > Z_MIN_STEP)) return null
+          base = prevZ + step
+        } else if (prevZ !== null) {
+          step = Math.max(Math.abs(prevZ) * 1e-6, 1e-6)
+          base = prevZ + step
+        } else if (nextZ !== null) {
+          step = Math.max(Math.abs(nextZ) * 1e-6, 1e-6)
+          base = nextZ - (n + 1) * step
+        } else {
+          step = 1
+          base = 0
+        }
+        const zMap = new Map()
+        for (let i = 0; i < n; i++) {
+          const z = base + i * step
+          if (!(Math.abs(z) <= 1e7)) return null
+          zMap.set(els[i].id, z)
+        }
+        return zMap
+      }
+
+      function layerOp(op) {
+        if (!doc) { toast('还没进房间'); return false }
+        const sel = new Set(editor.selection)
+        if (!sel.size) { toast('先用「选择」工具点中元素'); return false }
+        const cur = liveElementsOrdered()
+        const selEls = cur.filter((e) => sel.has(e.id))
+        if (!selEls.length) { toast('选中的元素已不存在'); return false }
+        const k = selEls.length
+        const first = cur.indexOf(selEls[0])
+        const last = cur.indexOf(selEls[selEls.length - 1])
+        const maxZ = cur[cur.length - 1].z
+        const minZ = cur[0].z
+        const gapFor = (base) => Math.max(1e-6, Math.abs(base) * 1e-6 + 1e-6)
+        let zMap = null
+
+        if (op === 'front') {
+          // 整块放到所有元素之上：z 取「当前最大值 + 间隙」即可，
+          // 即使最大值有多个元素撞值也不影响（新的 z 严格大于它们）。
+          const gap = gapFor(maxZ)
+          zMap = new Map(selEls.map((e, j) => [e.id, maxZ + (j + 1) * gap]))
+        } else if (op === 'back') {
+          const gap = gapFor(minZ)
+          const base = minZ - k * gap
+          if (base < -1e7) { toast('无法置底：坐标超出范围'); return false }
+          zMap = new Map(selEls.map((e, j) => [e.id, base + j * gap]))
+        } else if (op === 'forward' || op === 'backward') {
+          const forward = op === 'forward'
+          // 「上移一层」= 挪到紧邻的上一个元素之上；
+          // 「下移一层」= 挪到紧邻的下一个元素之下。
+          const partner = forward ? cur[last + 1] : cur[first - 1]
+          if (!partner) { toast(forward ? '已经在最上层了' : '已经在最下层了'); return false }
+          // 目标顺序：把选中块摘出来，插到 partner 的前面（forward）/ 后面（backward）
+          const rest = cur.filter((e) => !sel.has(e.id))
+          const at = rest.indexOf(partner)
+          const target = forward
+            ? rest.slice(0, at + 1).concat(selEls, rest.slice(at + 1))
+            : rest.slice(0, at).concat(selEls, rest.slice(at))
+          const sStart = target.indexOf(selEls[0])
+          let wlo = sStart
+          let whi = sStart + k - 1
+          // 先只改选中块；区间退化（撞值/精度不够）就把相邻元素一起纳入重编号，
+          // 直到找到能放下这段严格递增 z 的区间。
+          for (;;) {
+            const prev = wlo > 0 ? target[wlo - 1] : null
+            const next = whi < target.length - 1 ? target[whi + 1] : null
+            const plan = planZ(target.slice(wlo, whi + 1), prev ? prev.z : null, next ? next.z : null)
+            if (plan) { zMap = plan; break }
+            if (forward && wlo > 0) { wlo--; continue }
+            if (!forward && whi < target.length - 1) { whi++; continue }
+            if (forward && whi < target.length - 1) { whi++; continue }
+            if (!forward && wlo > 0) { wlo--; continue }
+            break
+          }
+          if (!zMap) { toast('图层顺序未能修改（z 精度不足）'); return false }
+        } else {
+          return false
+        }
+
+        // ── 一个事务写完 = 一步撤销 ──
+        const now = Date.now()
+        const map = elementsMap(doc)
+        let changed = 0
+        doc.transact(() => {
+          for (const [id, z] of zMap) {
+            const ymap = map.get(id)
+            if (!ymap) continue
+            const curEl = readElement(ymap)
+            if (!curEl || curEl.deleted) continue
+            // ⚠️ 不带 text / points：writeElement 只在字段存在时写，
+            //    省略 → 原有内容原样保留（文字/路径不会被清空）。
+            writeElement(doc, { ...curEl, z, version: curEl.version + 1, updatedAt: now }, LOCAL_ORIGIN)
+            changed++
+          }
+        }, LOCAL_ORIGIN)
+        if (!changed) { toast('图层顺序未能修改'); return false }
+        undo?.stopCapturing()
+        updateHeaderCount()
+        draw()
+        log(`图层顺序：${op}（${changed} 个元素）`)
+        toast(`图层顺序已更新（${changed} 个元素，Ctrl+Z 可撤销）`)
+        return true
+      }
+
+      // ── ⑥-c：导出 PNG（当前可见视口口径）──────────────────────────
+      //
+      // 口径：**只导出当前视口能看到的内容**（相机位置/缩放原样带进去），
+      // 不是整张无限画布 —— 整张画布在 1 万元素时会有几百 MB 的位图。
+      // 导出分辨率 = 视口 CSS 尺寸 × devicePixelRatio（与屏幕上一致）。
+      function renderPngCanvas() {
+        const s = scene()
+        if (!s) return null
+        const off = document.createElement('canvas')
+        off.width = Math.max(1, Math.floor(cssW * dpr))
+        off.height = Math.max(1, Math.floor(cssH * dpr))
+        const octx = off.getContext('2d')
+        if (!octx) return null
+        // 与屏幕画布同一套变换：先按 dpr 缩放，再由渲染层切世界变换
+        octx.setTransform(dpr, 0, 0, dpr, 0, 0)
+        const r = new WhiteboardRenderer(octx)
+        r.render(s, { background: '#0c0f13', canvasWidth: cssW, canvasHeight: cssH })
+        return off
+      }
+
+      function exportPng() {
+        const off = renderPngCanvas()
+        if (!off) { toast('导出失败：还没有可导出的画面'); return null }
+        const name = `whiteboard-${roomId || 'room'}.png`
+        const finish = (blob) => {
+          if (!blob) { toast('导出失败：生成 PNG 失败'); return }
+          const url = URL.createObjectURL(blob)
+          const a = document.createElement('a')
+          a.href = url
+          a.download = name
+          document.body.appendChild(a)
+          a.click()
+          a.remove()
+          setTimeout(() => URL.revokeObjectURL(url), 5000)
+          toast(`已导出 ${off.width}×${off.height} PNG（当前视口）`)
+          log(`导出 PNG：${off.width}×${off.height}`)
+        }
+        if (off.toBlob) off.toBlob(finish, 'image/png')
+        else finish(null)
+        return off
+      }
+
+      // ── ⑥-a：文字就地编辑 ───────────────────────────────────────────
+      //
+      // 交互：双击文字元素 → 画布上浮出一个 textarea → Enter/失焦提交，
+      // Escape 取消。提交时**同一个事务**里改文字与包围盒（一步撤销）。
+      const textEditor = $('textEditor')
+      let textEdit = null   // { id, state:'editing'|'cancelled', original, el }
+
+      function positionTextEditor(el, style) {
+        const p = worldToScreen(camera, { x: el.x, y: el.y })
+        const scale = camera.scale
+        const size = textFontSize(style)
+        textEditor.style.left = `${p.x}px`
+        textEditor.style.top = `${p.y}px`
+        textEditor.style.width = `${Math.max(24, el.w * scale)}px`
+        textEditor.style.height = `${Math.max(14, el.h * scale)}px`
+        textEditor.style.fontSize = `${Math.max(6, size * scale)}px`
+        textEditor.style.fontFamily = style?.fontFamily ?? 'sans-serif'
+        textEditor.style.lineHeight = `${Math.max(8, size * 1.4 * scale)}px`
+        textEditor.style.color = style?.stroke ?? '#e8edf2'
+      }
+
+      function hideTextEditor() {
+        textEditor.style.display = 'none'
+        textEditor.value = ''
+      }
+
+      function beginTextEdit(id) {
+        if (!doc) return false
+        const el = readFullElement(id)
+        if (!el || el.type !== 'text') return false
+        if (textEdit) commitTextEdit()   // 已经在编辑别的 → 先提交
+        const style = styleOf(doc, el.styleId)
+        textEdit = { id, state: 'editing', original: el.text ?? '', el }
+        textEditor.value = textEdit.original
+        positionTextEditor(el, style)
+        textEditor.style.display = 'block'
+        textEditor.focus()
+        textEditor.select()
+        draw()
+        return true
+      }
+
+      function commitTextEdit() {
+        if (!textEdit) return false
+        const { id, state, original } = textEdit
+        const value = textEditor.value
+        textEdit = null
+        hideTextEditor()
+        if (state !== 'editing') { draw(); return false }   // 已取消 → 不提交
+        if (!doc) { draw(); return false }
+        if (value === original) { draw(); return false }
+        const ymap = elementsMap(doc).get(id)
+        const cur = ymap ? readElement(ymap) : null
+        if (!cur || cur.deleted) { draw(); return false }
+        const style = styleOf(doc, cur.styleId)
+        // 包围盒按**新文字**重算（与渲染层同一套测字口径），否则字会溢出方框
+        const box = measureTextSafe(value, style)
+        const now = Date.now()
+        doc.transact(() => {
+          // 文字走 writeElementText：原地改同一个 Y.Text（字符级协同不失效）
+          writeElementText(doc, id, value, LOCAL_ORIGIN)
+          // 尺寸走 writeElement：不带 text 字段 → 原来的 Y.Text 原样保留
+          writeElement(doc, {
+            ...cur,
+            w: Math.max(1, Math.ceil(box.w)),
+            h: Math.max(1, Math.ceil(box.h)),
+            version: cur.version + 1,
+            updatedAt: now,
+          }, LOCAL_ORIGIN)
+        }, LOCAL_ORIGIN)
+        undo?.stopCapturing()
+        draw()
+        toast('文字已更新（Ctrl+Z 可撤销）')
+        log('文字已就地更新：' + id)
+        return true
+      }
+
+      function cancelTextEdit() {
+        if (!textEdit) return false
+        textEdit.state = 'cancelled'
+        textEditor.value = textEdit.original
+        commitTextEdit()   // state = cancelled → 只收尾，不写文档
+        return true
+      }
+
+      textEditor.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter' && !ev.shiftKey) {
+          ev.preventDefault()
+          ev.stopPropagation()
+          commitTextEdit()
+          return
+        }
+        if (ev.key === 'Escape') {
+          ev.preventDefault()
+          ev.stopPropagation()
+          cancelTextEdit()
+        }
+      })
+      textEditor.addEventListener('blur', () => {
+        // 失焦提交；Escape 取消后 textEdit 已为 null → 这里不会再提交一次
+        if (textEdit && textEdit.state === 'editing') commitTextEdit()
+      })
+      // 防止编辑框里的 Ctrl+Z / Ctrl+C 冒泡到画布快捷键
+      textEditor.addEventListener('keyup', (ev) => ev.stopPropagation())
+
+      // 双击文字元素 → 就地编辑
+      canvas.addEventListener('dblclick', (ev) => {
+        if (tool !== 'select') return
+        const s = scene()
+        if (!s) return
+        const hit = hitTest(s, toWorld(ev), { includeTypes: ['text'] })
+        if (!hit) return
+        ev.preventDefault()
+        beginTextEdit(hit.id)
+      })
 
       // ── UI 绑定 ─────────────────────────────────────────────────────
       $('tools').addEventListener('click', (ev) => {
@@ -1378,6 +1943,17 @@
       $('btnUndo').addEventListener('click', () => { undo?.undo(); draw() })
       $('btnRedo').addEventListener('click', () => { undo?.redo(); draw() })
       $('btnDelete').addEventListener('click', () => { deleteSelection() })
+      // ⑥：复制 / 粘贴 / 导出
+      $('btnCopyEls').addEventListener('click', () => { copySelection() })
+      $('btnPaste').addEventListener('click', () => {
+        pasteClipboard().catch((e) => log('粘贴失败：' + String(e?.message ?? e)))
+      })
+      $('btnExportPng').addEventListener('click', () => { exportPng() })
+      // ⑥：图层顺序
+      $('btnFront').addEventListener('click', () => { layerOp('front') })
+      $('btnForward').addEventListener('click', () => { layerOp('forward') })
+      $('btnBackward').addEventListener('click', () => { layerOp('backward') })
+      $('btnBack').addEventListener('click', () => { layerOp('back') })
       $('btnFit').addEventListener('click', () => { camera = createCamera(0, 0, 1); draw() })
       $('btnPersist').addEventListener('click', () => {
         persistEnabled = !persistEnabled
@@ -1409,10 +1985,21 @@
       // ⚠️ 用 countLive（活元素数）而不是 elementsMap(doc).size：
       //    删除是墓碑删除，条目仍留在表里 —— 计数必须把墓碑排除，
       //    否则删完图形数字不变，用户会以为没删掉。
-      setInterval(() => {
+      //
+      // ⚠️ 但 countLive(doc) 是**全表遍历**（O(n)）：1 万元素时每 500ms
+      //    一次全表扫描，白白吃掉主线程时间。挂了空间索引之后，
+      //    索引里装的**就是**全部活元素（墓碑不进索引），
+      //    直接读 index.size 即可 —— O(1)。
+      //
+      // 计数**立刻**更新（增删/粘贴/改图层后马上刷新，不等下一个 500ms 周期），
+      // 500ms 轮询只作为兜底（远端同步进来的元素没有本地事件钩子）。
+      function updateHeaderCount() {
         if (!doc) return
-        $('elemCount').textContent = String(countLive(doc))
-      }, 500)
+        const n = index ? index.size : countLive(doc)
+        const node = $('elemCount')
+        if (node && node.textContent !== String(n)) node.textContent = String(n)
+      }
+      setInterval(updateHeaderCount, 500)
 
       // ── 启动：URL 里带房间就自动加入 ───────────────────────────────
       async function boot() {
@@ -1455,8 +2042,20 @@
           for (const b of $('tools').querySelectorAll('button')) b.classList.toggle('on', b.dataset.tool === t)
         },
         elementCount: () => (doc ? elementsMap(doc).size : 0),
-        // 活元素数（排除墓碑）—— 顶栏「元素」显示的就是它
-        liveElementCount: () => (doc ? countLive(doc) : 0),
+        // 活元素数（排除墓碑）—— 顶栏「元素」显示的就是它。
+        // ⚠️ 挂了空间索引后走 index.size（O(1)）；没索引时才回落到全表遍历。
+        liveElementCount: () => (doc ? (index ? index.size : countLive(doc)) : 0),
+        // 空间索引里的条目数（应与 liveElementCount 相等）
+        indexSize: () => (index ? index.size : -1),
+        // ⚠️ **独立基准**：直接数文档里的活元素（O(n)，全表遍历）。
+        //    liveElementCount() 优先读 index.size —— 用它自证索引正确是循环论证，
+        //    校验索引必须用这个独立口径（countLive）。
+        countLiveDoc: () => (doc ? countLive(doc) : 0),
+        // 一帧的场景统计（total 走索引 → O(1)）
+        sceneStats: () => {
+          const s = scene()
+          return s ? { total: s.stats.total, visible: s.stats.visible } : null
+        },
         elementIds: () => (doc ? [...elementsMap(doc).keys()] : []),
         // 某个元素是否已被删除（墓碑）
         elementDeleted: (id) => {
@@ -1510,6 +2109,32 @@
         chatMessages: () => chatMessages(),
         sendChat: (t) => sendChat(t),
         measureText: (t) => measureTextSafe(t, null),
+        // ── ⑥：产品功能面的测试接口 ───────────────────────────────────
+        // 复制粘贴
+        copySelection: () => copySelection(),
+        pasteClipboard: () => pasteClipboard(),
+        clipboardCount: () => (elementClipboard?.els?.length ?? 0),
+        elementSnapshot: (id) => {
+          const el = readFullElement(id)
+          if (!el) return null
+          return { id: el.id, type: el.type, x: el.x, y: el.y, w: el.w, h: el.h, z: el.z, text: el.text ?? null }
+        },
+        // 图层顺序
+        layerOp: (op) => layerOp(op),
+        layerOrder: () => liveElementsOrdered().map((e) => ({ id: e.id, z: e.z, type: e.type })),
+        // 导出 PNG（当前可见视口）
+        exportPngCanvas: () => {
+          const off = renderPngCanvas()
+          if (!off) return null
+          return { width: off.width, height: off.height, dataUrlLength: off.toDataURL('image/png').length }
+        },
+        exportPngDataUrl: () => renderPngCanvas()?.toDataURL('image/png') ?? null,
+        // 文字就地编辑
+        beginTextEdit: (id) => beginTextEdit(id),
+        textEditState: () => (textEdit ? { id: textEdit.id, state: textEdit.state, value: textEditor.value } : null),
+        commitTextEdit: () => commitTextEdit(),
+        cancelTextEdit: () => cancelTextEdit(),
+        textEditorVisible: () => textEditor.style.display !== 'none',
         draw,
       }
     </script>

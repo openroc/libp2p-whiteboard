@@ -83,6 +83,7 @@ tools/deploy/     枢纽节点生产化部署工具（keygen / render / check）
 app/index.html    应用本体页面（加载构建产物 app/wb-app.js）
 docs/DESIGN.md    方案正文 + 全部实测输出
 docs/DEVELOPMENT.md  本文件
+docs/STRESS-TEST.md  压力测试报告：画布元素容量与各层天花板实测
 ```
 
 分层原则：`core` 不依赖 `net`/`render`（可单测）；`net` 不依赖 `render`；`app` 负责编排。
